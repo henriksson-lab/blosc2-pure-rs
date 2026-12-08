@@ -2959,8 +2959,6 @@ fn shuffle_bit_eightelem(src: &[u8], dest: &mut [u8], size: usize, elem_size: us
 mod bitshuffle_simd {
     use super::{trans_bit_8x8, trans_bitrow_eight, trans_byte_bitrow, trans_byte_elem};
 
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86 as arch;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64 as arch;
 
@@ -3056,10 +3054,18 @@ mod bitshuffle_simd {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse2")]
     unsafe fn load_u64_sse2(ptr: *const u8) -> u64 {
         let vec = unsafe { arch::_mm_loadl_epi64(ptr as *const arch::__m128i) };
         arch::_mm_cvtsi128_si64(vec) as u64
+    }
+
+    #[cfg(target_arch = "x86")]
+    #[target_feature(enable = "sse2")]
+    unsafe fn load_u64_sse2(ptr: *const u8) -> u64 {
+        // The callers provide eight readable bytes, which need not be aligned.
+        unsafe { ptr.cast::<u64>().read_unaligned() }
     }
 }
 
