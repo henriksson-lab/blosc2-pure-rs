@@ -541,6 +541,38 @@ fn missing_decompress_input_fails_without_replacing_existing_output() {
 }
 
 #[test]
+fn commands_preserve_input_when_output_is_the_same_file() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let raw = dir.path().join("input.bin");
+    let frame = dir.path().join("data.b2frame");
+    fs::write(&raw, b"preserve these bytes").unwrap();
+    assert_success(run([
+        OsStr::new("compress"),
+        raw.as_os_str(),
+        frame.as_os_str(),
+    ]));
+
+    for (command, input) in [("compress", &raw), ("decompress", &frame)] {
+        let original = fs::read(input).unwrap();
+        let link = input.with_extension("alias");
+        fs::hard_link(input, &link).unwrap();
+        let url = repo_relative_file_url(input);
+        let path = input.as_os_str();
+        let url = OsStr::new(&url);
+        let url_paths = if command == "compress" {
+            (path, url)
+        } else {
+            (url, path)
+        };
+        for (src, dst) in [(path, path), (path, link.as_os_str()), url_paths] {
+            assert_failure_contains(run([OsStr::new(command), src, dst]), "same file");
+            assert_eq!(fs::read(input).unwrap(), original);
+            assert_eq!(fs::read(&link).unwrap(), original);
+        }
+    }
+}
+
+#[test]
 fn successful_commands_overwrite_existing_outputs() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input.bin");
@@ -663,7 +695,7 @@ fn decompress_rejects_file_url_output_like_c_fopen() {
 }
 
 #[test]
-fn compress_missing_output_parent_fails_before_opening_input() {
+fn compress_missing_output_parent_reports_failure() {
     // Rust-specific safety check: the C example does not check the schunk allocation result,
     // while the Rust CLI reports the destination initialization failure explicitly.
     let dir = tempfile::tempdir().unwrap();
@@ -775,7 +807,7 @@ fn decompression_uses_fixed_chunk_buffer_for_variable_chunk_frames() {
 }
 
 #[test]
-fn compress_missing_input_replaces_existing_output_with_empty_frame() {
+fn compress_missing_input_preserves_existing_output() {
     let dir = tempfile::tempdir().unwrap();
     let missing_input = dir.path().join("missing.bin");
     let output = dir.path().join("output.b2frame");
@@ -791,10 +823,7 @@ fn compress_missing_input_replaces_existing_output_with_empty_frame() {
         "Input file cannot be open.",
     );
 
-    let schunk = Schunk::open_frame_at(&output, 0).unwrap();
-    assert_eq!(schunk.nchunks(), 0);
-    assert_eq!(schunk.nbytes, 0);
-    assert_eq!(schunk.cbytes, 0);
+    assert_eq!(fs::read(output).unwrap(), b"old compressed contents");
 }
 
 #[test]
@@ -934,7 +963,7 @@ fn decompress_follows_existing_output_symlink_like_c_fopen_wb() {
 
 #[cfg(unix)]
 #[test]
-fn decompression_ignores_output_write_errors_like_c_fwrite() {
+fn decompression_reports_output_write_errors() {
     let dev_full = Path::new("/dev/full");
     if !dev_full.exists() {
         return;
@@ -951,15 +980,13 @@ fn decompression_ignores_output_write_errors_like_c_fwrite() {
         compressed.as_os_str(),
     ]));
 
-    assert_success_c_stats_stdout(
-        run([
-            OsStr::new("decompress"),
-            compressed.as_os_str(),
-            dev_full.as_os_str(),
-        ]),
-        "Decompression ratio: ",
-        "Decompression time: ",
-    );
+    let output = run([
+        OsStr::new("decompress"),
+        compressed.as_os_str(),
+        dev_full.as_os_str(),
+    ]);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Decompression time:"));
+    assert_failure_code_stderr_contains(output, 1, "Error:");
 }
 
 #[test]

@@ -23,7 +23,7 @@ use std::ffi::CString;
 use std::fs;
 use std::os::raw::c_void;
 use std::path::PathBuf;
-use zstd_pure_rs::decompress::zstd_ddict::{ZSTD_DDict_dictContent, ZSTD_createDDict};
+use zstd_pure_rs::prelude::{ZSTD_DDict_dictContent, ZSTD_createDDict};
 
 const ZSTD_DICT_MAGIC_LE: [u8; 4] = 0xEC30_A437u32.to_le_bytes();
 
@@ -2451,6 +2451,7 @@ fn test_b2nd_c_frame_rust_reads() {
     }
 }
 
+#[cfg(feature = "plugin-ndlz")]
 #[test]
 fn test_ndlz_b2nd_rust_frame_c_reads() {
     let _b = init_blosc2();
@@ -2523,6 +2524,7 @@ fn test_ndlz_b2nd_rust_frame_c_reads() {
     }
 }
 
+#[cfg(feature = "plugin-ndlz")]
 #[test]
 fn test_ndlz_b2nd_c_frame_rust_reads() {
     let _b = init_blosc2();

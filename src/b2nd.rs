@@ -1734,24 +1734,28 @@ pub fn b2nd_insert_axis_c(
     b2nd_insert_c(array, data, buffersize, axis, start)
 }
 
-/// C-name alias for [`B2ndArray::append_dense_buffer`].
+/// Append dense data or a full padded chunk using C-Blosc2 append semantics.
 pub fn b2nd_append(array: &mut B2ndArray, data: &[u8], axis: usize) -> Result<(), &'static str> {
+    // The C API accepts an entire padded chunk in addition to dense input.
+    if array.try_append_full_chunk(axis, None, data)? {
+        return Ok(());
+    }
     array.append_dense_buffer(axis, data)
 }
 
-/// C-style status adapter for [`B2ndArray::append_dense_buffer`].
+/// C-style status adapter for [`b2nd_append`].
 pub fn b2nd_append_c(array: &mut B2ndArray, data: &[u8], buffersize: i64, axis: usize) -> i32 {
     let data = match b2nd_checked_cbuffer_prefix(data, buffersize) {
         Ok(data) => data,
         Err(code) => return code,
     };
-    match array.append_dense_buffer(axis, data) {
+    match b2nd_append(array, data, axis) {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
         Err(_) => BLOSC2_ERROR_INVALID_PARAM,
     }
 }
 
-/// Signed-axis C-style status adapter for [`B2ndArray::append_dense_buffer`].
+/// Signed-axis C-style status adapter for [`b2nd_append`].
 pub fn b2nd_append_axis_c(array: &mut B2ndArray, data: &[u8], buffersize: i64, axis: i8) -> i32 {
     let axis = match usize::try_from(axis) {
         Ok(axis) => axis,
@@ -3059,10 +3063,10 @@ impl B2ndArray {
         meta.shape = self.meta.shape.clone();
         b2nd_validate_cparams_for_array(&cparams)?;
         if meta.chunkshape == self.meta.chunkshape && meta.blockshape == self.meta.blockshape {
-            return Ok(Self::from_parts(
-                meta,
-                self.schunk.copy_schunk_with_params(cparams, dparams)?,
-            ));
+            let copied =
+                self.schunk
+                    .copy_with_b2nd_metadata(cparams, dparams, Some(meta.serialize()?))?;
+            return Ok(Self::from_parts(meta, copied));
         }
 
         let fixed_metalayers = user_fixed_metalayers(&self.schunk);
@@ -3743,8 +3747,12 @@ impl B2ndArray {
     where
         F: FnOnce(&mut Self) -> Result<(), &'static str>,
     {
-        let mut snapshot = self.clone();
-        snapshot.schunk = self.schunk.transactional_snapshot();
+        let snapshot = Self {
+            meta: self.meta.clone(),
+            schunk: self.schunk.transactional_snapshot(),
+            attached_frame: self.attached_frame.clone(),
+            allow_oversized_chunks: self.allow_oversized_chunks,
+        };
         if let Err(err) = mutation(self) {
             let changed = self.transactional_public_state_changed(&snapshot);
             self.restore_transactional_public_state(snapshot);
@@ -3896,9 +3904,6 @@ impl B2ndArray {
     /// Append a dense row-major buffer to the end of one axis, deriving the
     /// appended extent from `data.len()` like C-Blosc2 `b2nd_append`.
     pub fn append_dense_buffer(&mut self, axis: usize, data: &[u8]) -> Result<(), &'static str> {
-        if self.try_append_full_chunk(axis, None, data)? {
-            return Ok(());
-        }
         let buffershape = self.axis_buffer_shape(axis, data.len())?;
         self.append(axis, &buffershape, data)
     }
@@ -3913,7 +3918,12 @@ impl B2ndArray {
             return Ok(false);
         }
         if let Some(buffershape) = buffershape {
-            if buffershape.len() != self.meta.ndim()
+            // Dense appends must fill a partial tail and span every trailing axis.
+            let rows = i64::from(self.meta.chunkshape[0]);
+            if rows <= 0
+                || self.meta.shape[0] % rows != 0
+                || buffershape.len() != self.meta.ndim()
+                || buffershape[1..] != self.meta.shape[1..]
                 || buffershape
                     .iter()
                     .zip(&self.meta.chunkshape)
@@ -5642,8 +5652,8 @@ mod tests {
         BLOSC2_MAX_FILTERS, BLOSC2_SPECIAL_NAN, BLOSC2_SPECIAL_UNINIT, BLOSC2_SPECIAL_VALUE,
         BLOSC2_SPECIAL_ZERO, BLOSC2_USER_DEFINED_CODECS_START, BLOSC2_USER_DEFINED_FILTERS_START,
         BLOSC2_VERSION_FORMAT_STABLE, BLOSC_BLOSCLZ, BLOSC_BLOSCLZ_VERSION_FORMAT,
-        BLOSC_DOBITSHUFFLE, BLOSC_DOSHUFFLE, BLOSC_EXTENDED_HEADER_LENGTH, BLOSC_FILTER_NDCELL,
-        BLOSC_LZ4, BLOSC_NEVER_SPLIT, BLOSC_NOFILTER, BLOSC_SHUFFLE, BLOSC_ZSTD,
+        BLOSC_DOBITSHUFFLE, BLOSC_DOSHUFFLE, BLOSC_EXTENDED_HEADER_LENGTH, BLOSC_LZ4,
+        BLOSC_NEVER_SPLIT, BLOSC_NOFILTER, BLOSC_SHUFFLE, BLOSC_ZSTD,
     };
     use crate::header::ChunkHeader;
     use crate::{codecs, filters};
@@ -6024,12 +6034,13 @@ mod tests {
         assert_eq!(CONTEXT_BACKWARD_B2ND_BLOCK0.load(Ordering::SeqCst), 8);
     }
 
+    #[cfg(feature = "plugin-ndcell")]
     #[test]
     fn test_b2nd_reopened_orthogonal_selection_passes_b2nd_metalayer() {
         let meta = B2ndMeta::new(vec![4, 4], vec![2, 2], vec![1, 2], "|u1", 0).unwrap();
         let data: Vec<u8> = (0..16u8).collect();
         let mut filter_pipeline = [BLOSC_NOFILTER; BLOSC2_MAX_FILTERS];
-        filter_pipeline[BLOSC2_MAX_FILTERS - 1] = BLOSC_FILTER_NDCELL;
+        filter_pipeline[BLOSC2_MAX_FILTERS - 1] = crate::constants::BLOSC_FILTER_NDCELL;
         let array = B2ndArray::from_dense_buffer(
             meta,
             &data,
@@ -7221,6 +7232,28 @@ mod tests {
             replacement.as_slice()
         );
         assert_eq!(dtype_only_changed.to_dense_buffer().unwrap(), raw_data);
+
+        let reopened =
+            B2ndArray::from_contiguous_frame(&dtype_only_changed.to_contiguous_frame()).unwrap();
+        assert_eq!(reopened.meta, dtype_only_changed.meta);
+        let mut longer = array.meta.clone();
+        longer.dtype = "uint8".into();
+        let copied = array
+            .copy_with_meta(longer.clone(), cparams.clone(), DParams::default())
+            .unwrap();
+        let encoded = longer.serialize().unwrap();
+        assert_eq!(
+            copied.schunk.cparams.b2nd_metalayer.as_ref(),
+            Some(&encoded)
+        );
+        assert_eq!(
+            copied.schunk.dparams.b2nd_metalayer.as_ref(),
+            Some(&encoded)
+        );
+        let reopened = B2ndArray::from_contiguous_frame(&copied.to_contiguous_frame()).unwrap();
+        assert_eq!(reopened.meta, longer);
+        assert_eq!(reopened.to_dense_buffer().unwrap(), raw_data);
+        assert_eq!(reopened.schunk.metalayer("fixed"), Some(&b"metadata"[..]));
 
         let dst_meta = B2ndMeta::new(vec![99, 99], vec![1, 3], vec![1, 1], "|u1", 0).unwrap();
         let copied = array
@@ -10629,6 +10662,24 @@ mod tests {
         opened.append(0, &[2], &[3, 4]).unwrap();
         let reopened = B2ndArray::open(&path).unwrap();
         assert_eq!(reopened.to_dense_buffer().unwrap(), vec![7, 8, 3, 4]);
+    }
+
+    #[test]
+    fn dense_append_fills_partial_tail_before_starting_a_new_chunk() {
+        let mut array = B2ndArray::from_dense_buffer(
+            B2ndMeta::new(vec![3], vec![2], vec![1], "|u1", 0).unwrap(),
+            &[1, 2, 3],
+            CParams {
+                typesize: 1,
+                ..Default::default()
+            },
+            DParams::default(),
+        )
+        .unwrap();
+        array.append(0, &[2], &[4, 5]).unwrap();
+        assert_eq!(array.to_dense_buffer().unwrap(), [1, 2, 3, 4, 5]);
+        array.append_dense_buffer(0, &[6, 7]).unwrap();
+        assert_eq!(array.to_dense_buffer().unwrap(), [1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]

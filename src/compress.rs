@@ -6548,7 +6548,13 @@ pub fn replace_aligned_blocks(
         .ok_or("Invalid dictionary size")?;
     let old_spans = read_block_payload_spans(chunk, &header, min_payload_start)?;
 
-    let default_dparams = DParams::default();
+    let block_dparams = DParams {
+        typesize: cparams.typesize,
+        nchunk: cparams.nchunk,
+        schunk: cparams.schunk,
+        b2nd_metalayer: cparams.b2nd_metalayer.clone(),
+        ..DParams::default()
+    };
     let delta_ref = if has_delta && first_block == 0 {
         Some(data[..blocksize.min(data.len())].to_vec())
     } else if has_delta {
@@ -6563,7 +6569,7 @@ pub fn replace_aligned_blocks(
             &header,
             Some(&vec![0u8; blocksize.min(nbytes)]),
             dict,
-            &default_dparams,
+            &block_dparams,
         )?;
         Some(block0)
     } else {
@@ -6609,7 +6615,7 @@ pub fn replace_aligned_blocks(
                 &header,
                 delta_ref.as_deref(),
                 dict,
-                &default_dparams,
+                &block_dparams,
             )?;
             block_data = old_block;
             let data_start = replacement_start - byte_start;
@@ -7734,8 +7740,7 @@ fn decompress_chunk_into_with_header(
                                     scratch1,
                                     scratch2,
                                     rayon::current_thread_index().unwrap_or(0) as i32,
-                                )?;
-                                Ok(())
+                                )
                             };
 
                             if maskout.is_none() {
@@ -8058,6 +8063,7 @@ mod tests {
 
     #[test]
     fn test_cbuffer_metadata_and_getitem() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let data: Vec<u8> = (0..256u32).flat_map(|i| i.to_le_bytes()).collect();
         let cparams = CParams {
             compcode: BLOSC_LZ4,
@@ -8388,6 +8394,7 @@ mod tests {
 
     #[test]
     fn test_getitem_zero_items_matches_c_ordering() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let data: Vec<u8> = (0..128u32).flat_map(u32::to_le_bytes).collect();
         let compressed = compress(
             &data,
@@ -9505,6 +9512,14 @@ mod tests {
         })
         .is_err());
         for filter in [BLOSC_FILTER_NDCELL, BLOSC_FILTER_NDMEAN] {
+            if !filters::is_static_global_filter_enabled(filter) {
+                assert!(blosc2_create_cctx(CParams {
+                    filters: [0, 0, 0, 0, 0, filter],
+                    ..cparams.clone()
+                })
+                .is_err());
+                continue;
+            }
             assert!(blosc2_create_cctx(CParams {
                 filters: [0, 0, 0, 0, 0, filter],
                 ..cparams.clone()
@@ -9537,6 +9552,14 @@ mod tests {
             BLOSC_FILTER_BYTEDELTA,
             BLOSC_FILTER_INT_TRUNC,
         ] {
+            if !filters::is_static_global_filter_enabled(filter) {
+                assert!(blosc2_create_cctx(CParams {
+                    filters: [0, 0, 0, 0, 0, filter],
+                    ..cparams.clone()
+                })
+                .is_err());
+                continue;
+            }
             assert!(blosc2_create_cctx(CParams {
                 filters: [0, 0, 0, 0, 0, filter],
                 filters_meta: [0, 0, 0, 0, 0, 4],
@@ -10062,6 +10085,7 @@ mod tests {
 
     #[test]
     fn test_dcontext_maskout_is_one_shot_and_leaves_blocks_untouched() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let data: Vec<u8> = (0..512u32).map(|i| (i & 0xff) as u8).collect();
         let cparams = CParams {
             compcode: BLOSC_LZ4,
@@ -10107,6 +10131,7 @@ mod tests {
 
     #[test]
     fn test_blosc2_decompress_ctx_consumes_maskout_on_error_returns() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let data: Vec<u8> = (0..512u32).map(|i| (i & 0xff) as u8).collect();
         let chunk = compress(
             &data,
@@ -10301,6 +10326,7 @@ mod tests {
 
     #[test]
     fn test_vl_context_calls_honor_maskout_without_consuming_state() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let data: Vec<u8> = (0..128u32).map(|i| (i & 0xff) as u8).collect();
         let regular = compress(
             &data,
@@ -10401,6 +10427,7 @@ mod tests {
 
     #[test]
     fn test_masked_vl_decompress_returns_full_block_sizes() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let blocks: [&[u8]; 3] = [b"a", b"masked-variable-block", b"tail"];
         let vlchunk = vlcompress(
             &blocks,
@@ -10582,6 +10609,7 @@ mod tests {
 
     #[test]
     fn test_dcontext_getitem_honors_postfilter() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let data: Vec<u8> = (0..128u8).collect();
         let cparams = CParams {
             compcode: BLOSC_LZ4,
@@ -10979,6 +11007,7 @@ mod tests {
 
     #[test]
     fn test_bounded_compress_ctx_uses_memcpy_last_chance_like_c() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let data: Vec<u8> = (0..96u32)
             .map(|i| ((i.wrapping_mul(1_103_515_245).wrapping_add(12_345)) >> 16) as u8)
             .collect();
@@ -11049,6 +11078,7 @@ mod tests {
 
     #[test]
     fn test_bounded_memcpy_last_chance_runs_prefilter_like_c() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let data: Vec<u8> = (0..96u32)
             .map(|i| ((i.wrapping_mul(1_103_515_245).wrapping_add(12_345)) >> 16) as u8)
             .collect();
@@ -11082,6 +11112,7 @@ mod tests {
 
     #[test]
     fn test_bounded_header_table_memcpy_fallback_flags_like_c() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let data: Vec<u8> = (0..96u32)
             .map(|i| ((i.wrapping_mul(1_103_515_245).wrapping_add(12_345)) >> 16) as u8)
             .collect();
@@ -13922,6 +13953,7 @@ mod tests {
 
     #[test]
     fn test_cparams_instr_codec_default_and_filter_context_forwarding() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let default_cparams = CParams::default();
         assert!(!default_cparams.instr_codec);
 
@@ -14410,12 +14442,12 @@ mod tests {
         let dict = embedded_codec_dictionary(&compressed, &header)
             .unwrap()
             .unwrap();
-        let ddict = zstd_pure_rs::decompress::zstd_ddict::ZSTD_createDDict(dict).unwrap();
-        let content = zstd_pure_rs::decompress::zstd_ddict::ZSTD_DDict_dictContent(&ddict);
+        let ddict = zstd_pure_rs::prelude::ZSTD_createDDict(dict).unwrap();
+        let content = zstd_pure_rs::prelude::ZSTD_DDict_dictContent(&ddict);
         assert!(content.len() <= 512);
         assert_eq!(
             &dict[..4],
-            &zstd_pure_rs::decompress::zstd_decompress::ZSTD_MAGIC_DICTIONARY.to_le_bytes()
+            &zstd_pure_rs::prelude::ZSTD_MAGIC_DICTIONARY.to_le_bytes()
         );
         assert_eq!(decompress(&compressed).unwrap(), data);
     }
@@ -14450,7 +14482,7 @@ mod tests {
         assert!(dict.len() <= BLOSC2_MAXDICTSIZE);
         assert_eq!(
             &dict[..4],
-            &zstd_pure_rs::decompress::zstd_decompress::ZSTD_MAGIC_DICTIONARY.to_le_bytes()
+            &zstd_pure_rs::prelude::ZSTD_MAGIC_DICTIONARY.to_le_bytes()
         );
         assert_eq!(decompress(&compressed).unwrap(), data);
     }
@@ -14468,10 +14500,10 @@ mod tests {
         let dict = train_zstd_dictionary(&samples, 200_000, &sample_sizes).unwrap();
         assert_eq!(
             &dict[..4],
-            &zstd_pure_rs::decompress::zstd_decompress::ZSTD_MAGIC_DICTIONARY.to_le_bytes()
+            &zstd_pure_rs::prelude::ZSTD_MAGIC_DICTIONARY.to_le_bytes()
         );
-        let ddict = zstd_pure_rs::decompress::zstd_ddict::ZSTD_createDDict(&dict).unwrap();
-        let content = zstd_pure_rs::decompress::zstd_ddict::ZSTD_DDict_dictContent(&ddict);
+        let ddict = zstd_pure_rs::prelude::ZSTD_createDDict(&dict).unwrap();
+        let content = zstd_pure_rs::prelude::ZSTD_DDict_dictContent(&ddict);
         assert!(!content.contains(&0xfe));
     }
 

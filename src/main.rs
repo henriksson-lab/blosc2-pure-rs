@@ -113,8 +113,7 @@ fn parse_chunksize(value: &str) -> Result<usize, String> {
 ///
 /// Reads the input file in `chunksize` segments, appends each as a chunk to a [`Schunk`]
 /// configured with `options`, streams the super-chunk frame to disk, and prints ratio and
-/// throughput statistics. Like the C example, the destination is created/truncated before the
-/// input is opened and before compression starts.
+/// throughput statistics. Read the first input chunk before replacing the destination.
 fn compress_file(input: &Path, output: &Path, options: CompressOptions) -> io::Result<()> {
     if options.chunksize == 0 {
         return Err(io::Error::new(
@@ -145,6 +144,19 @@ fn compress_file(input: &Path, output: &Path, options: CompressOptions) -> io::R
 
     let mut schunk = Schunk::new(cparams, dparams);
 
+    check_distinct_files(input, output)?;
+    let normalized = normalize_c_urlpath(output);
+    if normalized != output {
+        check_distinct_files(input, &normalized)?;
+    }
+    let start = Instant::now();
+
+    let mut finput =
+        File::open(input).map_err(|_| io::Error::other("Input file cannot be open."))?;
+    let mut buf = vec![0u8; options.chunksize];
+
+    let first_read = read_next_chunk(&mut finput, &mut buf)?;
+
     remove_existing_output_like_c(output);
     if c_frame_storage_output_still_exists(output) {
         return Err(io::Error::other(
@@ -153,13 +165,6 @@ fn compress_file(input: &Path, output: &Path, options: CompressOptions) -> io::R
     }
     write_frame_to_path(&schunk, output)?;
 
-    let start = Instant::now();
-
-    let mut finput =
-        File::open(input).map_err(|_| io::Error::other("Input file cannot be open."))?;
-    let mut buf = vec![0u8; options.chunksize];
-
-    let first_read = read_next_chunk(&mut finput, &mut buf)?;
     if first_read == 0 {
         schunk
             .append_buffer(&[])
@@ -229,6 +234,30 @@ fn write_frame_to_path(schunk: &Schunk, output: &Path) -> io::Result<()> {
     writer.flush()
 }
 
+/// Check existing files before removing or truncating the destination.
+/// Leave missing paths to the command's usual open/create error handling.
+fn check_distinct_files(input: &Path, output: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(input), fs::metadata(output)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    };
+    #[cfg(windows)]
+    let same = input.is_file() && output.is_file() && same_file::is_same_file(input, output)?;
+    #[cfg(not(any(unix, windows)))]
+    let same = matches!((input.canonicalize(), output.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    if same {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Input and output refer to the same file",
+        ));
+    }
+    Ok(())
+}
+
 fn remove_existing_output_like_c(output: &Path) {
     if fs::remove_file(output).is_err() {
         let _ = fs::remove_dir(output);
@@ -249,11 +278,12 @@ fn normalize_c_urlpath(path: &Path) -> Cow<'_, Path> {
 fn read_next_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut total_read = 0;
     while total_read < buf.len() {
-        let bytes_read = reader.read(&mut buf[total_read..])?;
-        if bytes_read == 0 {
-            break;
+        match reader.read(&mut buf[total_read..]) {
+            Ok(0) => break,
+            Ok(n) => total_read += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-        total_read += bytes_read;
     }
     Ok(total_read)
 }
@@ -267,6 +297,7 @@ fn read_next_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize>
 fn decompress_file(input: &Path, output: &Path, nthreads: Option<i16>) -> io::Result<()> {
     let mut schunk = open_frame_lazy_like_c_example(input)
         .map_err(|e| io::Error::other(format!("Failed to open frame: {e}")))?;
+    check_distinct_files(&normalize_c_urlpath(input), output)?;
     apply_lazy_decompression_nthreads_override(&mut schunk, nthreads);
 
     let start = Instant::now();
@@ -315,12 +346,11 @@ fn write_lazy_decompressed_chunks_direct(schunk: &LazySchunk, output: &Path) -> 
     let mut frame_file = schunk
         .open_reusable_frame_file()
         .map_err(|_| io::Error::other("Decompression error.  Error code: -1"))?;
-    let result = write_lazy_decompressed_chunks_c_style(schunk, &mut foutput, &mut frame_file);
-    let _ = foutput.flush();
-    result
+    write_lazy_decompressed_chunks(schunk, &mut foutput, &mut frame_file)?;
+    foutput.flush()
 }
 
-fn write_lazy_decompressed_chunks_c_style<W: Write>(
+fn write_lazy_decompressed_chunks<W: Write>(
     schunk: &LazySchunk,
     writer: &mut W,
     frame_file: &mut Option<File>,
@@ -339,7 +369,7 @@ fn write_lazy_decompressed_chunks_c_style<W: Write>(
         let dsize =
             compress::decompress_chunk_into_with_dparams(&chunk, &mut data, &schunk.dparams)
                 .map_err(|_| io::Error::other("Decompression error.  Error code: -1"))?;
-        let _ = writer.write(&data[..dsize]);
+        writer.write_all(&data[..dsize])?;
     }
     Ok(())
 }
@@ -348,13 +378,12 @@ fn write_lazy_decompressed_chunks_c_style<W: Write>(
 fn write_decompressed_chunks_direct(schunk: &Schunk, output: &Path) -> io::Result<()> {
     let mut foutput =
         File::create(output).map_err(|_| io::Error::other("Output file cannot be open."))?;
-    let result = write_decompressed_chunks_c_style(schunk, &mut foutput);
-    let _ = foutput.flush();
-    result
+    write_decompressed_chunks(schunk, &mut foutput)?;
+    foutput.flush()
 }
 
 #[cfg(test)]
-fn write_decompressed_chunks_c_style<W: Write>(schunk: &Schunk, writer: &mut W) -> io::Result<()> {
+fn write_decompressed_chunks<W: Write>(schunk: &Schunk, writer: &mut W) -> io::Result<()> {
     let mut data = vec![0u8; schunk.chunksize];
     for i in 0..schunk.nchunks() {
         let dsize = blosc2_schunk_decompress_chunk_c(schunk, i, &mut data, schunk.chunksize as i64);
@@ -363,7 +392,7 @@ fn write_decompressed_chunks_c_style<W: Write>(schunk: &Schunk, writer: &mut W) 
                 "Decompression error.  Error code: {dsize}"
             )));
         }
-        let _ = writer.write(&data[..dsize as usize]);
+        writer.write_all(&data[..dsize as usize])?;
     }
     Ok(())
 }
@@ -660,10 +689,15 @@ mod tests {
             data: Vec<u8>,
             pos: usize,
             max_read: usize,
+            interrupted: bool,
         }
 
         impl Read for ShortReader {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos == 3 && !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
                 if self.pos == self.data.len() {
                     return Ok(0);
                 }
@@ -678,6 +712,7 @@ mod tests {
             data: b"abcdefghijkl".to_vec(),
             pos: 0,
             max_read: 3,
+            interrupted: false,
         };
         let mut buf = [0u8; 8];
 
@@ -703,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn compress_initializes_destination_before_input_open_failure_like_c_example() {
+    fn compress_preserves_destination_on_input_open_failure() {
         let dir = tempfile::tempdir().unwrap();
         let missing_input = dir.path().join("missing.bin");
         let output = dir.path().join("out.b2frame");
@@ -718,10 +753,7 @@ mod tests {
 
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert_eq!(err.to_string(), "Input file cannot be open.");
-        let schunk = Schunk::open_frame_at(&output, 0).unwrap();
-        assert_eq!(schunk.nchunks(), 0);
-        assert_eq!(schunk.nbytes, 0);
-        assert_eq!(schunk.cbytes, 0);
+        assert_eq!(fs::read(output).unwrap(), b"old destination");
     }
 
     #[cfg(unix)]
@@ -780,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn decompression_uses_one_unchecked_write_per_chunk_like_c_fwrite() {
+    fn decompression_retries_partial_writes() {
         struct PartialWriter {
             written: Vec<u8>,
             max_per_write: usize,
@@ -808,9 +840,14 @@ mod tests {
             max_per_write: 3,
         };
 
-        write_decompressed_chunks_c_style(&schunk, &mut writer).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial-writes.b2frame");
+        std::fs::write(&path, schunk.to_contiguous_frame()).unwrap();
+        let lazy = Schunk::open_lazy_frame(&path).unwrap();
+        let mut frame = lazy.open_reusable_frame_file().unwrap();
+        write_lazy_decompressed_chunks(&lazy, &mut writer, &mut frame).unwrap();
 
-        assert_eq!(writer.written, b"abcghi");
+        assert_eq!(writer.written, b"abcdefghijkl");
     }
 
     #[test]
@@ -1034,8 +1071,7 @@ fn c_example_usage_for_wrong_arg_count(cli: &Cli) -> Option<&'static str> {
     }
 }
 
-/// CLI entry point: parses arguments, configures the rayon thread pool, and dispatches to the
-/// `compress` or `decompress` handler. Exits with status 1 on error.
+/// Dispatch to the selected command. The library manages worker pools.
 fn main() {
     let cli = parse_cli_like_c_examples();
     if let Some(usage) = c_example_usage_for_wrong_arg_count(&cli) {
@@ -1043,18 +1079,6 @@ fn main() {
         std::process::exit(-1);
     }
     print_version_info();
-
-    // Set rayon global thread pool based on nthreads from first subcommand
-    let nthreads = match &cli.command {
-        Commands::Compress { nthreads, .. } => Some(*nthreads),
-        Commands::Decompress { nthreads, .. } => *nthreads,
-    };
-    if let Some(nthreads) = nthreads.filter(|nthreads| *nthreads > 1) {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(nthreads as usize)
-            .build_global()
-            .ok(); // ignore if already set
-    }
 
     let result = match &cli.command {
         Commands::Compress {

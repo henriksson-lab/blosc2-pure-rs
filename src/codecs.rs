@@ -17,19 +17,9 @@ use std::ffi::{c_char, c_void, CStr};
 use std::sync::{OnceLock, RwLock};
 #[cfg(feature = "plugin-zfp")]
 use zfp_rs::{
-    types::ZFP_MAX_PREC, ZfpBitStream, ZfpConfig, ZfpDimensionality, ZfpField, ZfpFieldMut,
-    ZfpScalarType, ZfpStreamAlignment,
+    ZfpBitStream, ZfpConfig, ZfpDimensionality, ZfpField, ZfpFieldMut, ZfpScalarType,
+    ZfpStreamAlignment, ZFP_MAX_PREC,
 };
-use zstd_pure_rs::common::error::{ErrorCode, ERROR};
-use zstd_pure_rs::common::xxhash::XXH64_state_t;
-use zstd_pure_rs::decompress::zstd_ddict::{
-    ZSTD_DDict, ZSTD_DDict_dictBuffer, ZSTD_DDict_dictContent, ZSTD_DDict_entropyPresent,
-    ZSTD_createDDict, ZSTD_getDictID_fromDDict,
-};
-use zstd_pure_rs::decompress::zstd_decompress::{
-    ZSTD_decompressFrame_withOpStart, ZSTD_loadDEntropy,
-};
-use zstd_pure_rs::decompress::zstd_decompress_block::{ZSTD_DCtx, ZSTD_decoder_entropy_rep};
 use zstd_pure_rs::prelude::*;
 
 /// Opaque C-ABI prefilter callback slot in `blosc2_cparams`.
@@ -536,13 +526,10 @@ thread_local! {
     static LZ4_STREAM: RefCell<Option<Lz4Stream>> = const { RefCell::new(None) };
     static LZ4HC_STREAM: RefCell<Option<Lz4hcStream>> = const { RefCell::new(None) };
     static ZSTD_CCTX: RefCell<Option<Box<ZSTD_CCtx>>> = const { RefCell::new(None) };
+    // Cache one prepared dictionary per worker across blocks of the same chunk.
+    static ZSTD_CDICT: RefCell<Option<(Vec<u8>, Box<ZSTD_CDict>)>> = const { RefCell::new(None) };
     static ZSTD_DICT_DCTX: RefCell<Box<ZSTD_DCtx>> = RefCell::new(ZSTD_createDCtx());
-    static ZSTD_DCTX: RefCell<(Box<ZSTD_DCtx>, ZSTD_decoder_entropy_rep, XXH64_state_t)> =
-        RefCell::new((
-            ZSTD_createDCtx(),
-            ZSTD_decoder_entropy_rep::default(),
-            XXH64_state_t::default(),
-        ));
+    static ZSTD_DCTX: RefCell<Box<ZSTD_DCtx>> = RefCell::new(ZSTD_createDCtx());
 }
 
 /// Lazily-initialized registry of user-defined codecs, keyed by codec ID.
@@ -1626,7 +1613,7 @@ fn blosc_clevel_to_zstd(clevel: u8) -> i32 {
     }
 }
 
-/// Normalize a pure-Rust zstd compressor return code to the blosc convention
+/// Normalize a pure-Rust zstd return code to the blosc convention
 /// (positive byte count, or 0 on any error / overflow).
 fn zstd_normalize_result(n: Option<usize>) -> i32 {
     match n {
@@ -1662,148 +1649,36 @@ fn zstd_compress_with_dict(src: &[u8], dest: &mut [u8], _clevel: u8, dict: &[u8]
             *slot = ZSTD_createCCtx();
         }
         let cctx = slot.as_mut()?;
-        Some(ZSTD_compress_usingDict(cctx, dest, src, dict, 1))
+        // C-Blosc2 prepares dictionaries at level 1 regardless of the chunk level.
+        ZSTD_CDICT.with(|cache| {
+            let mut cached = cache.borrow_mut();
+            if let Some((bytes, cdict)) = cached.as_ref() {
+                if bytes == dict {
+                    return Some(ZSTD_compress_usingCDict(cctx, dest, src, cdict));
+                }
+            }
+            let cdict = ZSTD_createCDict(dict, 1)?;
+            let n = ZSTD_compress_usingCDict(cctx, dest, src, &cdict);
+            if dict.len() <= BLOSC2_MAXDICTSIZE {
+                *cached = Some((dict.to_vec(), cdict));
+            }
+            Some(n)
+        })
     });
     zstd_normalize_result(n)
 }
 
 /// Decompress a single zstd-encoded block via a thread-local decoder context.
 fn zstd_decompress(src: &[u8], dest: &mut [u8]) -> i32 {
-    let n = ZSTD_DCTX.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let (dctx, entropy_rep, xxh) = &mut *slot;
-        *entropy_rep = ZSTD_decoder_entropy_rep::default();
-        ZSTD_decompressDCtx(dctx, entropy_rep, xxh, dest, src)
-    });
-    if ERR_isError(n) {
-        0
-    } else {
-        n as i32
-    }
+    let n = ZSTD_DCTX.with(|slot| ZSTD_decompressDCtx(&mut slot.borrow_mut(), dest, src));
+    zstd_normalize_result(Some(n))
 }
 
 /// Decompress a zstd block that was compressed with the given preset dictionary.
 fn zstd_decompress_with_dict(src: &[u8], dest: &mut [u8], dict: &[u8]) -> i32 {
-    let n = ZSTD_DICT_DCTX.with(|slot| {
-        let mut dctx = slot.borrow_mut();
-        let Some(ddict) = ZSTD_createDDict(dict) else {
-            return ERROR(ErrorCode::DictionaryCorrupted);
-        };
-        let n = zstd_decompress_using_ddict_with_active_entropy(&mut dctx, dest, src, &ddict);
-        if ERR_isError(n) {
-            if zstd_dict_has_magic(dict) {
-                *dctx = ZSTD_createDCtx();
-                let load = ZSTD_DCtx_loadDictionary(&mut dctx, dict);
-                if !ERR_isError(load) {
-                    let mut entropy_rep = ZSTD_decoder_entropy_rep::default();
-                    let mut xxh = XXH64_state_t::default();
-                    let n = ZSTD_decompressDCtx(&mut dctx, &mut entropy_rep, &mut xxh, dest, src);
-                    if !ERR_isError(n) {
-                        return n;
-                    }
-                }
-            }
-            let n = ZSTD_decompress_usingDict(&mut dctx, dest, src, dict);
-            if ERR_isError(n) {
-                let content = ZSTD_DDict_dictContent(&ddict);
-                ZSTD_decompress_usingDict(&mut dctx, dest, src, content)
-            } else {
-                n
-            }
-        } else {
-            n
-        }
-    });
-    if ERR_isError(n) {
-        0
-    } else {
-        n as i32
-    }
-}
-
-fn zstd_decompress_using_ddict_with_active_entropy(
-    dctx: &mut ZSTD_DCtx,
-    dest: &mut [u8],
-    src: &[u8],
-    ddict: &ZSTD_DDict,
-) -> usize {
-    let frame_dict_id = ZSTD_getDictID_fromFrame(src);
-    let ddict_id = ZSTD_getDictID_fromDDict(ddict);
-    if frame_dict_id != 0 && ddict_id != 0 && frame_dict_id != ddict_id {
-        return ERROR(ErrorCode::DictionaryWrong);
-    }
-
-    let declared = ZSTD_getFrameContentSize(src);
-    let out_size = if declared == ZSTD_CONTENTSIZE_UNKNOWN || declared == ZSTD_CONTENTSIZE_ERROR {
-        dest.len()
-    } else {
-        declared as usize
-    };
-    if out_size > dest.len() {
-        return ERROR(ErrorCode::DstSizeTooSmall);
-    }
-
-    let rc = ZSTD_decompressBegin(dctx);
-    if ERR_isError(rc) {
-        return rc;
-    }
-    let content = ZSTD_DDict_dictContent(ddict);
-    dctx.stream_dict = content.to_vec();
-    dctx.dictID = ddict_id;
-    if ZSTD_DDict_entropyPresent(ddict) != 0 {
-        let mut rep = [0u32; 3];
-        let rc = ZSTD_loadDEntropy(dctx, &mut rep, ZSTD_DDict_dictBuffer(ddict));
-        if ERR_isError(rc) {
-            return rc;
-        }
-        dctx.ddict_rep = rep;
-        dctx.litEntropy = 1;
-        dctx.fseEntropy = 1;
-        dctx.fse_ll_fresh = true;
-        dctx.fse_of_fresh = true;
-        dctx.fse_ml_fresh = true;
-        dctx.ll_default_active = false;
-        dctx.of_default_active = false;
-        dctx.ml_default_active = false;
-    } else {
-        dctx.litEntropy = 0;
-        dctx.fseEntropy = 0;
-        dctx.fse_ll_fresh = false;
-        dctx.fse_of_fresh = false;
-        dctx.fse_ml_fresh = false;
-        dctx.ll_default_active = true;
-        dctx.of_default_active = true;
-        dctx.ml_default_active = true;
-    }
-
-    let mut combined = vec![0u8; content.len() + out_size];
-    combined[..content.len()].copy_from_slice(content);
-    let mut rep = ZSTD_decoder_entropy_rep {
-        rep: dctx.ddict_rep,
-    };
-    let mut xxh = XXH64_state_t::default();
-    let mut consumed = 0usize;
-    let decoded = ZSTD_decompressFrame_withOpStart(
-        dctx,
-        &mut rep,
-        &mut xxh,
-        &mut combined,
-        content.len(),
-        src,
-        &mut consumed,
-    );
-    if ERR_isError(decoded) {
-        return decoded;
-    }
-    dest[..decoded].copy_from_slice(&combined[content.len()..content.len() + decoded]);
-    decoded
-}
-
-fn zstd_dict_has_magic(dict: &[u8]) -> bool {
-    const ZSTD_MAGIC_DICTIONARY: u32 = 0xEC30_A437;
-    dict.get(..4)
-        .and_then(|bytes| bytes.try_into().ok())
-        .is_some_and(|bytes| u32::from_le_bytes(bytes) == ZSTD_MAGIC_DICTIONARY)
+    let n = ZSTD_DICT_DCTX
+        .with(|slot| ZSTD_decompress_usingDict(&mut slot.borrow_mut(), dest, src, dict));
+    zstd_normalize_result(Some(n))
 }
 
 fn read_u16_le(src: &[u8], pos: usize) -> Option<u16> {
@@ -1941,13 +1816,22 @@ fn compress_zfp_plugin_block(
     let Ok(desc) = describe_zfp_block(context.b2nd_metalayer, cparams.typesize, src.len()) else {
         return BLOSC2_ERROR_FAILURE;
     };
-    let config = zfp_config_for_mode(compcode, meta, desc.scalar_type, desc.dimensionality);
-    let capacity = config
-        .maximum_size(desc.scalar_type, &desc.dims[..desc.ndim])
-        .max(dest.len());
-    let field =
-        unsafe { ZfpField::from_raw(src.as_ptr(), src.len(), desc.scalar_type, desc.dims, [0; 4]) };
-    let mut stream = ZfpBitStream::new(capacity);
+    let Some(config) = zfp_config_for_mode(compcode, meta, desc.scalar_type, desc.dimensionality)
+    else {
+        return 0;
+    };
+    let Some(capacity) = config.maximum_size(desc.scalar_type, desc.dims) else {
+        return 0;
+    };
+    // SAFETY: the source slice stays valid for the duration of compression.
+    let Ok(field) = (unsafe {
+        ZfpField::from_raw(src.as_ptr(), src.len(), desc.scalar_type, desc.dims, [0; 4])
+    }) else {
+        return 0;
+    };
+    let Ok(mut stream) = ZfpBitStream::new(capacity.max(dest.len())) else {
+        return 0;
+    };
     let Ok(cbytes) = stream.compress(&config, &field) else {
         return 0;
     };
@@ -1978,8 +1862,12 @@ fn decompress_zfp_plugin_block(
     let Ok(desc) = describe_zfp_block(context.b2nd_metalayer, dparams.typesize, dest.len()) else {
         return BLOSC2_ERROR_FAILURE;
     };
-    let config = zfp_config_for_mode(compcode, meta, desc.scalar_type, desc.dimensionality);
-    let mut field = unsafe {
+    let Some(config) = zfp_config_for_mode(compcode, meta, desc.scalar_type, desc.dimensionality)
+    else {
+        return 0;
+    };
+    // SAFETY: the field has exclusive access to dest until decompression finishes.
+    let Ok(mut field) = (unsafe {
         ZfpFieldMut::from_raw(
             dest.as_mut_ptr(),
             dest.len(),
@@ -1987,8 +1875,12 @@ fn decompress_zfp_plugin_block(
             desc.dims,
             [0; 4],
         )
+    }) else {
+        return 0;
     };
-    let mut stream = ZfpBitStream::from_bytes(src);
+    let Ok(mut stream) = ZfpBitStream::from_bytes(src) else {
+        return 0;
+    };
     match stream.decompress(&config, &mut field) {
         Ok(0) | Err(_) => 0,
         Ok(_) => i32::try_from(dest.len()).unwrap_or(BLOSC2_ERROR_DATA),
@@ -1998,7 +1890,6 @@ fn decompress_zfp_plugin_block(
 #[cfg(feature = "plugin-zfp")]
 #[derive(Clone, Copy)]
 struct ZfpBlockDescriptor {
-    ndim: usize,
     dims: [usize; 4],
     scalar_type: ZfpScalarType,
     dimensionality: ZfpDimensionality,
@@ -2021,8 +1912,8 @@ fn describe_zfp_block(
         _ => return Err(()),
     };
     let scalar_type = match typesize {
-        4 => ZfpScalarType::Float,
-        8 => ZfpScalarType::Double,
+        4 => ZfpScalarType::F32,
+        8 => ZfpScalarType::F64,
         _ => return Err(()),
     };
     let mut dims = [0usize; 4];
@@ -2043,7 +1934,6 @@ fn describe_zfp_block(
         return Err(());
     }
     Ok(ZfpBlockDescriptor {
-        ndim,
         dims,
         scalar_type,
         dimensionality,
@@ -2056,8 +1946,8 @@ fn zfp_config_for_mode(
     meta: u8,
     scalar_type: ZfpScalarType,
     dimensionality: ZfpDimensionality,
-) -> ZfpConfig {
-    match compcode {
+) -> Option<ZfpConfig> {
+    Some(match compcode {
         BLOSC_CODEC_ZFP_FIXED_ACCURACY => ZfpConfig::fixed_accuracy(10f64.powi(meta as i8 as i32)),
         BLOSC_CODEC_ZFP_FIXED_PRECISION => {
             let offset = 2 * u32::from(dimensionality) + 3;
@@ -2066,10 +1956,16 @@ fn zfp_config_for_mode(
         BLOSC_CODEC_ZFP_FIXED_RATE => {
             let ratio = f64::from(meta) / 100.0;
             let rate = ratio * scalar_type.size() as f64 * 8.0;
-            ZfpConfig::fixed_rate(rate, scalar_type, dimensionality, ZfpStreamAlignment::None)
+            ZfpConfig::fixed_rate(
+                rate,
+                scalar_type,
+                dimensionality,
+                ZfpStreamAlignment::Unaligned,
+            )
+            .ok()?
         }
-        _ => ZfpConfig::new(),
-    }
+        _ => return None,
+    })
 }
 
 const NDLZ_HASH_TABLE_SIZE: usize = 1 << 12;
@@ -4011,6 +3907,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "plugin-ndlz")]
     #[test]
     fn ndlz_compress_null_context_returns_c_fallback_sentinel() {
         let input: Vec<u8> = (1..=16).collect();
@@ -4021,6 +3918,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "plugin-ndlz")]
     #[test]
     fn ndlz_compress_present_context_requires_valid_b2nd_metadata() {
         let input: Vec<u8> = (1..=16).collect();
@@ -4056,11 +3954,24 @@ mod tests {
         let config = zfp_config_for_mode(
             BLOSC_CODEC_ZFP_FIXED_PRECISION,
             u8::MAX,
-            ZfpScalarType::Float,
+            ZfpScalarType::F32,
             ZfpDimensionality::D4,
-        );
+        )
+        .unwrap();
 
         assert_eq!(config.max_prec(), ZFP_MAX_PREC);
+    }
+
+    #[cfg(feature = "plugin-zfp")]
+    #[test]
+    fn zfp_fixed_rate_rejects_excessive_bit_budget() {
+        assert!(zfp_config_for_mode(
+            BLOSC_CODEC_ZFP_FIXED_RATE,
+            u8::MAX,
+            ZfpScalarType::F64,
+            ZfpDimensionality::D4,
+        )
+        .is_none());
     }
 
     #[cfg(feature = "plugin-zfp")]
@@ -4139,6 +4050,7 @@ mod tests {
         assert!(decoded.iter().any(|&byte| byte != 0));
     }
 
+    #[cfg(feature = "plugin-ndlz")]
     #[test]
     fn ndlz_literal_blocks_decompress_for_meta_4_and_8() {
         let mut src4 = vec![2];
@@ -4166,6 +4078,7 @@ mod tests {
         assert_eq!(out8, vec![20, 21, 22, 23, 24, 25]);
     }
 
+    #[cfg(feature = "plugin-ndlz")]
     #[test]
     fn ndlz_repeat_cells_and_invalid_meta_are_handled() {
         let mut src = vec![2];
@@ -4186,6 +4099,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "plugin-ndlz")]
     #[test]
     fn ndlz_short_input_returns_c_zero_sentinel() {
         let mut out = vec![0; 16];
@@ -4264,6 +4178,7 @@ mod tests {
         assert_eq!(compress_ndlz_2d_block(4, [4, 5], &input, &mut encoded), 0);
     }
 
+    #[cfg(feature = "plugin-ndlz")]
     #[test]
     fn ndlz_encoder_uses_repeat_cell_token_for_full_constant_cells() {
         let input = vec![9; 16];
@@ -4285,6 +4200,7 @@ mod tests {
         assert_eq!(decoded, input);
     }
 
+    #[cfg(feature = "plugin-ndlz")]
     #[test]
     fn ndlz_encoder_uses_full_cell_match_tokens_for_repeated_cells() {
         let first_cell: Vec<u8> = (1..=16).collect();
@@ -4314,6 +4230,7 @@ mod tests {
         assert_eq!(decoded, input);
     }
 
+    #[cfg(feature = "plugin-ndlz")]
     #[test]
     fn ndlz_encoder_uses_full_cell_match_tokens_for_repeated_8x8_cells() {
         let first_cell: Vec<u8> = (0..64).map(|i| ((i * 3 + 1) % 251) as u8).collect();
@@ -4343,6 +4260,7 @@ mod tests {
         assert_eq!(decoded, input);
     }
 
+    #[cfg(feature = "plugin-ndlz")]
     #[test]
     fn ndlz_encoder_uses_row_match_tokens_for_4x4_cells() {
         let first_cell: Vec<u8> = (0..16).map(|i| (i + 1) as u8).collect();
@@ -4411,6 +4329,7 @@ mod tests {
         assert_eq!(decoded, pair_input);
     }
 
+    #[cfg(feature = "plugin-ndlz")]
     #[test]
     fn ndlz_encoder_uses_two_row_pair_match_token_for_4x4_cells() {
         let a = [1, 2, 3, 4];
@@ -4445,6 +4364,7 @@ mod tests {
         assert_eq!(decoded, input);
     }
 
+    #[cfg(feature = "plugin-ndlz")]
     #[test]
     fn ndlz_encoder_uses_row_match_tokens_for_8x8_cells() {
         let first_cell: Vec<u8> = (0..64).map(|i| ((i * 7 + 11) % 251) as u8).collect();
@@ -4558,6 +4478,28 @@ mod tests {
             decompress_block_with_dict(BLOSC_ZSTD, b"not-a-zstd-block", &mut dest, b"dict"),
             0
         );
+    }
+
+    #[test]
+    fn zstd_prepared_dictionary_tracks_changes_in_reused_buffer() {
+        let mut dict = vec![0u8; 4096];
+        let mut encoded = vec![0; 2048];
+        let mut decoded = vec![0; 1024];
+        for seed in [1u32, 2, 2, 1] {
+            let mut state = seed;
+            for byte in &mut dict {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = (state >> 24) as u8;
+            }
+            let data = &dict[2048..3072];
+            let size = zstd_compress_with_dict(data, &mut encoded, 5, &dict);
+            assert!(size > 0 && size < data.len() as i32);
+            assert_eq!(
+                zstd_decompress_with_dict(&encoded[..size as usize], &mut decoded, &dict),
+                data.len() as i32
+            );
+            assert_eq!(decoded, data);
+        }
     }
 
     #[test]

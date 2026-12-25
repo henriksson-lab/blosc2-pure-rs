@@ -49,7 +49,7 @@ default = [
     "plugin-ndmean",
     "plugin-zfp",
 ]
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:same-file"]
 compare-blosc2-rs = ["dep:blosc2"]
 plugin-ndlz = []
 plugin-bytedelta = []
@@ -69,12 +69,15 @@ _ffi = ["dep:cmake", "dep:bindgen"]
 
 [dependencies]
 blosc2 = { package = "blosc2-rs", version = "0.4.0", optional = true }
-clap = { version = "4", features = ["derive"], optional = true }
+clap = { version = "4.6.10", features = ["derive"], optional = true }
 rayon = "1"
 lz4-pure = { package = "lz4-pure-rs", version = "0.1" }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-zstd-pure-rs = "0.1"
-zfp-rs = { version = "0.1.1", optional = true }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+zstd-pure-rs = { version = "0.4.0", git = "https://github.com/henriksson-lab/zstd-pure-rs", rev = "d1ce781a7851b819ecdef781fe94724a595a2e7d" }
+zfp-rs = { version = "1.0.1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+same-file = { version = "1.0.6", optional = true }
 
 [dev-dependencies]
 criterion = "0.8"
@@ -134,7 +137,7 @@ codegen-units = 1
 
 [build-dependencies]
 cmake = { version = "0.1", optional = true }
-bindgen = { version = "0.72", optional = true }
+bindgen = { version = "0.73.2", optional = true }
 
 [profile.release-dbg]
 inherits = "release"

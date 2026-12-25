@@ -47,8 +47,8 @@ Blosc2 is a block-oriented compressor optimized for binary data such as numerica
 - Dynamic plugin loading is not a current goal. In-process Rust codec/filter registration is supported, and the built-in global plugin paths for NDLZ, ZFP, BYTEDELTA, INT_TRUNC, NDCELL, and NDMEAN are implemented via lower-level APIs/constants rather than the high-level `Codec`/`Filter` CLI enum. Other C global plugins are not implemented.
 
 Default Cargo features statically enable the ported C global plugin algorithms:
-`plugin-ndlz`, `plugin-bytedelta`, `plugin-int-trunc`, `plugin-ndcell`, and
-`plugin-ndmean`. Disabling default features keeps the IDs/API constants visible
+`plugin-ndlz`, `plugin-bytedelta`, `plugin-int-trunc`, `plugin-ndcell`,
+`plugin-ndmean`, and `plugin-zfp`. Disabling default features keeps the IDs/API constants visible
 but leaves those built-in algorithms unavailable. There is no dynamic plugin
 loader.
 - The `*_c` helpers are Rust-shaped C-name compatibility adapters, not `extern "C"` ABI exports. Full C ABI compatibility would require a separate pointer-ownership and struct-layout layer.
@@ -85,8 +85,9 @@ NDLZ and plugin filter IDs require lower-level library APIs such as explicit
 `CParams` constants or registration.
 
 Compression and decompression accept ordinary platform paths for input and
-output, including non-UTF-8 paths on Unix. Both write destinations through a
-sibling temporary file before replacing it.
+output, including non-UTF-8 paths on Unix. Use separate input and output files.
+Compression reads the first input chunk before replacing the destination.
+Both commands write directly to the destination, so a later failure can leave partial output.
 
 ### Compress
 
@@ -181,7 +182,7 @@ blosc2 decompress output.b2frame restored.bin --nthreads 2
 ```
 
 Options:
-- `-n, --nthreads`: Number of threads. Default: `4`
+- `-n, --nthreads`: Override the thread count stored in the frame.
 
 ### Verify roundtrip
 
@@ -470,6 +471,9 @@ Current reading:
 | Zstd | Moderate | Best | Storage-critical |
 
 ## Building
+
+The default `plugin-zfp` feature requires Rust 1.89 or newer.
+Cargo fetches the pinned `zstd-pure-rs` 0.4.0 revision from GitHub on the first build.
 
 ```bash
 cargo build --release                              # Library only

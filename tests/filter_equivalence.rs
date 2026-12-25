@@ -890,6 +890,10 @@ fn test_ndcell_ndmean_register_and_fail_without_b2nd_metadata() {
         cparams.filters[BLOSC2_MAX_FILTERS - 2] = filter;
         cparams.filters_meta[BLOSC2_MAX_FILTERS - 2] = 4;
 
+        if !filters::is_static_global_filter_enabled(filter) {
+            assert!(blosc2_create_cctx(cparams).is_err());
+            continue;
+        }
         assert!(blosc2_create_cctx(cparams.clone()).is_ok());
         assert_eq!(
             compress(&[0u8; 128], &cparams).unwrap_err(),
@@ -1162,6 +1166,10 @@ fn test_ndcell_ndmean_c_fixtures_require_live_b2nd_schunk_metadata() {
         cparams.filters_meta[BLOSC2_MAX_FILTERS - 2] = 4;
         cparams.filters[BLOSC2_MAX_FILTERS - 1] = BLOSC_SHUFFLE;
 
+        if !filters::is_static_global_filter_enabled(fixture.filter) {
+            assert!(blosc2_create_cctx(cparams).is_err());
+            continue;
+        }
         assert!(blosc2_create_cctx(cparams.clone()).is_ok());
         assert_eq!(
             compress(&vec![0; fixture.blocksize() as usize], &cparams).unwrap_err(),
@@ -1190,7 +1198,10 @@ fn test_ported_global_plugin_filters_are_accepted_by_context_creation() {
         cparams.filters[BLOSC2_MAX_FILTERS - 1] = filter;
         cparams.filters_meta[BLOSC2_MAX_FILTERS - 1] = 4;
 
-        assert!(blosc2_create_cctx(cparams).is_ok());
+        assert_eq!(
+            blosc2_create_cctx(cparams).is_ok(),
+            filters::is_static_global_filter_enabled(filter)
+        );
     }
 
     let mut cparams = CParams {
@@ -1199,11 +1210,13 @@ fn test_ported_global_plugin_filters_are_accepted_by_context_creation() {
     };
     cparams.filters[BLOSC2_MAX_FILTERS - 1] = BLOSC_FILTER_NDCELL;
     assert_eq!(
-        blosc2_pure_rs::compress::blosc2_create_cctx_c(cparams).0,
-        blosc2_pure_rs::constants::BLOSC2_ERROR_SUCCESS
+        blosc2_pure_rs::compress::blosc2_create_cctx_c(cparams).0
+            == blosc2_pure_rs::constants::BLOSC2_ERROR_SUCCESS,
+        cfg!(feature = "plugin-ndcell")
     );
 }
 
+#[cfg(feature = "plugin-bytedelta")]
 #[test]
 fn test_bytedelta_meta_zero_uses_b2nd_schunk_typesize_like_c_fixture() {
     let _b = init_blosc2();
@@ -1238,6 +1251,7 @@ fn test_bytedelta_meta_zero_uses_b2nd_schunk_typesize_like_c_fixture() {
     assert_eq!(array.to_dense_buffer().unwrap(), data);
 }
 
+#[cfg(feature = "plugin-bytedelta")]
 #[test]
 fn test_bytedelta_c_fixtures_cross_decode_fixed_and_compat_filters() {
     let _b = init_blosc2();
@@ -1348,6 +1362,7 @@ fn test_bytedelta_c_fixtures_cross_decode_fixed_and_compat_filters() {
     }
 }
 
+#[cfg(feature = "plugin-int-trunc")]
 #[test]
 fn test_int_trunc_matches_c_fixture_outputs() {
     let _b = init_blosc2();
@@ -1563,6 +1578,7 @@ fn test_standard_filter_pipelines_match_c_decompressed_outputs() {
     }
 }
 
+#[cfg(feature = "plugin-ndcell")]
 #[test]
 fn test_ndcell_b2nd_roundtrips_with_registered_global_filter() {
     let _b = init_blosc2();
@@ -1605,6 +1621,7 @@ fn test_ndcell_b2nd_roundtrips_with_registered_global_filter() {
     assert_eq!(array.to_dense_buffer().unwrap(), c_out);
 }
 
+#[cfg(feature = "plugin-ndmean")]
 #[test]
 fn test_ndmean_b2nd_outputs_cell_means() {
     let _b = init_blosc2();

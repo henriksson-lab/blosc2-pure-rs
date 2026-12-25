@@ -4792,6 +4792,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "plugin-bytedelta")]
     #[test]
     fn test_bytedelta_global_filter_roundtrips_byte_streams() {
         let src: Vec<u8> = (0..130)
@@ -4835,6 +4836,7 @@ mod tests {
         assert_eq!(decoded, src);
     }
 
+    #[cfg(feature = "plugin-bytedelta")]
     #[test]
     fn test_bytedelta_meta_zero_uses_schunk_context_typesize() {
         let src: Vec<u8> = (0..33)
@@ -4977,6 +4979,7 @@ mod tests {
         assert_eq!(bytedelta_buggy_forward_impl(&mut ctx, &src, &mut dest), 0);
     }
 
+    #[cfg(feature = "plugin-bytedelta")]
     #[test]
     fn test_bytedelta_rejects_c_incompatible_metadata_and_leaves_partial_tails_unwritten() {
         let src: Vec<u8> = (0..130)
@@ -5068,6 +5071,7 @@ mod tests {
         assert_eq!(decoded[src_with_tail.len() - 1], 0);
     }
 
+    #[cfg(feature = "plugin-bytedelta")]
     #[test]
     fn test_bytedelta_buggy_matches_legacy_simd_tail_split() {
         let src: Vec<u8> = (0..70).map(|idx| (idx * 7 + 3) as u8).collect();
@@ -5195,6 +5199,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "plugin-int-trunc")]
     #[test]
     fn test_int_trunc_global_filter_truncates_integer_precision() {
         let values = [0x1234_5678u32, 0xFFFF_FFFF, 0x0000_0001, 0x8765_4321];
@@ -5278,6 +5283,7 @@ mod tests {
         assert_eq!(&decoded[src.len()..], &[0xA5, 0xA5]);
     }
 
+    #[cfg(feature = "plugin-int-trunc")]
     #[test]
     fn test_int_trunc_context_uses_cparams_typesize() {
         let values = [0x1234_5678u32, 0x8765_4321];

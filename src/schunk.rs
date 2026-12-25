@@ -105,10 +105,20 @@ struct AttachedFrameAppendCheck {
 
 impl Clone for Schunk {
     fn clone(&self) -> Self {
+        if self.needs_active_metadata_snapshot() {
+            self.active_metadata_snapshot()
+        } else {
+            self.detached_with_chunks(self.chunks.clone())
+        }
+    }
+}
+
+impl Schunk {
+    fn detached_with_chunks(&self, chunks: Vec<Vec<u8>>) -> Self {
         Self {
             cparams: self.cparams.clone(),
             dparams: self.dparams.clone(),
-            chunks: self.chunks.clone(),
+            chunks,
             chunksize: self.chunksize,
             nbytes: self.nbytes,
             cbytes: self.cbytes,
@@ -1107,22 +1117,21 @@ impl Schunk {
     }
 
     pub(crate) fn clone_with_shared_chunks(&self) -> Self {
-        let mut cloned = self.clone();
+        self.sync_public_chunks_to_shared();
         let shared = self.shared_chunks.as_ref().cloned().unwrap_or_else(|| {
             Arc::new(Mutex::new(SharedChunks {
                 chunks: self.chunks.clone(),
                 generation: self.shared_chunks_generation.load(Ordering::Acquire),
             }))
         });
-        let generation = shared
-            .lock()
-            .expect("shared chunks lock poisoned")
-            .generation;
-        cloned.chunks = shared
-            .lock()
-            .expect("shared chunks lock poisoned")
-            .chunks
-            .clone();
+        let (generation, chunks) = {
+            let state = shared.lock().expect("shared chunks lock poisoned");
+            (state.generation, state.chunks.clone())
+        };
+        let mut cloned = self.detached_with_chunks(chunks);
+        if generation != self.shared_chunks_generation.load(Ordering::Acquire) {
+            let _ = cloned.recompute_metadata_from_current_chunks();
+        }
         cloned.shared_chunks = Some(shared);
         cloned
             .shared_chunks_generation
@@ -1203,8 +1212,7 @@ impl Schunk {
     }
 
     pub(crate) fn transactional_snapshot(&self) -> Self {
-        let mut snapshot = self.clone();
-        snapshot.chunks = self.active_chunks_snapshot();
+        let mut snapshot = self.detached_with_chunks(self.active_chunks_snapshot());
         snapshot.storage = self.storage;
         snapshot.frame_offsets = self.frame_offsets.clone();
         snapshot.attached_frame_len = self.attached_frame_len;
@@ -2137,24 +2145,46 @@ impl Schunk {
 
     /// Deep-copy the super-chunk.
     pub fn copy_schunk(&self) -> Self {
-        let mut copied = self.clone();
-        copied.chunks = self.active_chunks_snapshot();
-        let _ = copied.recompute_metadata_from_current_chunks();
-        copied
+        self.active_metadata_snapshot()
     }
 
     /// Deep-copy the super-chunk using destination compression and
     /// decompression parameters.
     pub fn copy_schunk_with_params(
         &self,
+        cparams: CParams,
+        dparams: DParams,
+    ) -> Result<Self, &'static str> {
+        self.copy_with_b2nd_metadata(cparams, dparams, None)
+    }
+
+    pub(crate) fn copy_with_b2nd_metadata(
+        &self,
         mut cparams: CParams,
         dparams: DParams,
+        b2nd: Option<Vec<u8>>,
     ) -> Result<Self, &'static str> {
         if cparams.blocksize == 0 {
             cparams.blocksize = self.cparams.blocksize;
         }
         let mut copied = Schunk::new(cparams, dparams);
         copied.metalayers = self.metalayers.clone();
+        // Install the destination dtype before any plugin sees a recompressed block.
+        if let Some(encoded) = b2nd {
+            if let Some(idx) = copied.metalayer_index("b2nd") {
+                copied.metalayers[idx].content = encoded.clone();
+                validate_metalayers_encoded_size(
+                    copied
+                        .metalayers
+                        .iter()
+                        .map(|layer| (layer.name.as_str(), layer.content.as_slice())),
+                )?;
+            } else {
+                copied.add_metalayer("b2nd", &encoded)?;
+            }
+            copied.cparams.b2nd_metalayer = Some(encoded.clone());
+            copied.dparams.b2nd_metalayer = Some(encoded);
+        }
         copied.vlmetalayers = self.vlmetalayers.clone();
         copied.vlmetalayer_encoded = vec![None; copied.vlmetalayers.len()];
 
@@ -2753,11 +2783,21 @@ impl Schunk {
         let mut out = Vec::with_capacity(len);
         let mut chunk_start = 0usize;
         for idx in 0..self.active_chunks_len() {
-            let chunk = self.decompress_chunk(idx as i64)?;
+            // Locate the slice from headers so unrelated chunks never run postfilters.
+            let (nbytes, _, _) = if let Some(shared) = &self.shared_chunks {
+                let state = shared.lock().expect("shared chunks lock poisoned");
+                compress::chunk_sizes(state.chunks.get(idx).ok_or("Chunk index out of range")?)?
+            } else {
+                compress::chunk_sizes(self.compressed_chunk_bytes(idx as i64)?)?
+            };
             let chunk_end = chunk_start
-                .checked_add(chunk.len())
+                .checked_add(nbytes)
                 .ok_or("Slice offset overflow")?;
             if chunk_end > start && chunk_start < end {
+                let chunk = self.decompress_chunk(idx as i64)?;
+                if chunk.len() != nbytes {
+                    return Err("Chunk uncompressed size mismatch");
+                }
                 let local_start = start.saturating_sub(chunk_start);
                 let local_end = end.min(chunk_end) - chunk_start;
                 out.extend_from_slice(&chunk[local_start..local_end]);
@@ -2808,20 +2848,17 @@ impl Schunk {
                 let replacement = &data[replacement_pos..replacement_pos + copy_len];
                 replacement_pos += copy_len;
 
-                if let Some(chunk) = compress::replace_aligned_blocks(
-                    chunk,
-                    local_start,
-                    replacement,
-                    &self.cparams,
-                )? {
+                let mut cparams = self.cparams.clone();
+                cparams.nchunk = idx as i64;
+                cparams.schunk = self as *const Self as usize;
+                cparams.b2nd_metalayer = schunk_b2nd_metalayer(self);
+                if let Some(chunk) =
+                    compress::replace_aligned_blocks(chunk, local_start, replacement, &cparams)?
+                {
                     replacements.push((idx, chunk));
                 } else {
                     let mut chunk_data = self.decompress_chunk(idx as i64)?;
                     chunk_data[local_start..local_end].copy_from_slice(replacement);
-                    let mut cparams = self.cparams.clone();
-                    cparams.nchunk = idx as i64;
-                    cparams.schunk = self as *const Self as usize;
-                    cparams.b2nd_metalayer = schunk_b2nd_metalayer(self);
                     replacements.push((idx, compress::compress_chunk(&chunk_data, &cparams)?));
                 }
             }
@@ -3078,8 +3115,7 @@ impl Schunk {
         force_variable_chunksize: bool,
         attached_append_check: Option<AttachedFrameAppendCheck>,
     ) -> Result<(), &'static str> {
-        let mut staged = self.clone();
-        staged.chunks = chunks;
+        let mut staged = self.detached_with_chunks(chunks);
         staged.storage = self.storage;
         staged.attached_frame = self.attached_frame.clone();
         staged.recompute_metadata_from_current_chunks()?;
@@ -3119,8 +3155,7 @@ impl Schunk {
         chunksize: usize,
         variable_chunks: bool,
     ) -> Result<(), &'static str> {
-        let mut staged = self.clone();
-        staged.chunks = chunks;
+        let mut staged = self.detached_with_chunks(chunks);
         staged.storage = self.storage;
         staged.attached_frame = self.attached_frame.clone();
         staged.recompute_metadata_from_current_chunks()?;
@@ -3233,8 +3268,7 @@ impl Schunk {
         let old_frame_len = self.attached_frame_len;
         let old_chunksize = self.chunksize;
         let old_variable_chunks = self.variable_chunks;
-        let mut staged = self.clone();
-        staged.chunks = chunks;
+        let mut staged = self.detached_with_chunks(chunks);
         staged.recompute_metadata_from_current_chunks()?;
         staged.chunksize = old_chunksize;
         staged.variable_chunks = !staged.chunks.is_empty() && old_variable_chunks;
@@ -3327,8 +3361,7 @@ impl Schunk {
     }
 
     fn active_metadata_snapshot(&self) -> Self {
-        let mut snapshot = self.clone();
-        snapshot.chunks = self.active_chunks_snapshot();
+        let mut snapshot = self.detached_with_chunks(self.active_chunks_snapshot());
         let _ = snapshot.recompute_metadata_from_current_chunks();
         snapshot
     }
@@ -9145,6 +9178,22 @@ mod tests {
             LAST_CONTEXT_BACKWARD_SCHUNK.load(AtomicOrdering::SeqCst),
             expected
         );
+
+        // A partial block update runs the inverse and forward filters in place.
+        LAST_CONTEXT_FORWARD_SCHUNK.store(0, AtomicOrdering::SeqCst);
+        LAST_CONTEXT_BACKWARD_SCHUNK.store(0, AtomicOrdering::SeqCst);
+        schunk.set_slice(17, b"abc").unwrap();
+        assert_eq!(
+            LAST_CONTEXT_FORWARD_SCHUNK.load(AtomicOrdering::SeqCst),
+            expected
+        );
+        assert_eq!(
+            LAST_CONTEXT_BACKWARD_SCHUNK.load(AtomicOrdering::SeqCst),
+            expected
+        );
+        let mut updated = data;
+        updated[17..20].copy_from_slice(b"abc");
+        assert_eq!(schunk.decompress_chunk(0).unwrap(), updated);
     }
 
     #[test]
@@ -9186,6 +9235,33 @@ mod tests {
             LAST_CONTEXT_BACKWARD_B2ND_LEN.load(AtomicOrdering::SeqCst),
             b2nd_meta.len() as u64
         );
+    }
+
+    #[test]
+    fn get_slice_only_postfilters_overlapping_chunks() {
+        fn postfilter(params: &mut compress::PostfilterParams<'_>) -> i32 {
+            assert_eq!(params.nchunk, 1);
+            params.output.copy_from_slice(params.input);
+            0
+        }
+
+        let mut schunk = Schunk::new(
+            CParams {
+                typesize: 1,
+                ..Default::default()
+            },
+            DParams {
+                typesize: 1,
+                postfilter: Some(postfilter),
+                ..Default::default()
+            },
+        );
+        schunk.append_buffer(b"first").unwrap();
+        schunk.append_buffer(b"second").unwrap();
+        schunk.append_buffer(b"third").unwrap();
+        assert_eq!(schunk.get_slice(6, 3).unwrap(), b"eco");
+        schunk.enable_shared_chunks();
+        assert_eq!(schunk.get_slice(6, 3).unwrap(), b"eco");
     }
 
     #[test]
@@ -12452,6 +12528,13 @@ mod tests {
         );
         assert!(!schunk.lazychunk_for_c(0).unwrap().1);
         assert_eq!(schunk.decompress_chunk(0).unwrap(), vec![4, 4]);
+
+        sibling.append_buffer(&[5, 5]).unwrap();
+        let detached = schunk.clone();
+        assert_eq!(detached.nchunks(), 2);
+        assert_eq!(detached.nbytes, 4);
+        sibling.update_chunk(0, &[6, 6]).unwrap();
+        assert_eq!(detached.decompress_all().unwrap(), [4, 4, 5, 5]);
     }
 
     #[test]

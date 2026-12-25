@@ -6,7 +6,7 @@ use blosc2_pure_rs::{codecs, compress};
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use zstd_pure_rs::decompress::zstd_decompress::ZSTD_MAGIC_DICTIONARY;
+use zstd_pure_rs::prelude::ZSTD_MAGIC_DICTIONARY;
 mod common;
 use common::ffi;
 
@@ -430,6 +430,7 @@ fn assert_udcodec_header(chunk: &[u8], compcode: u8, compcode_meta: u8, context:
     );
 }
 
+#[cfg(feature = "plugin-ndlz")]
 #[test]
 fn test_ndlz_c_plugin_decode_fixtures_for_supported_meta_values() {
     let _b = init_blosc2();
@@ -457,6 +458,7 @@ fn test_ndlz_c_plugin_decode_fixtures_for_supported_meta_values() {
     }
 }
 
+#[cfg(feature = "plugin-ndlz")]
 #[test]
 fn test_ndlz_c_plugin_repeat_and_reject_status_fixtures() {
     let _b = init_blosc2();
@@ -494,6 +496,7 @@ fn test_ndlz_c_plugin_repeat_and_reject_status_fixtures() {
     );
 }
 
+#[cfg(feature = "plugin-ndlz")]
 #[test]
 fn test_ndlz_rust_encoder_emits_c_wire_full_cell_match_fixtures() {
     let _b = init_blosc2();
@@ -536,6 +539,7 @@ fn test_ndlz_rust_encoder_emits_c_wire_full_cell_match_fixtures() {
     }
 }
 
+#[cfg(feature = "plugin-ndlz")]
 #[test]
 fn test_ndlz_c_plugin_sentinel_error_fixtures() {
     let _b = init_blosc2();
@@ -583,6 +587,7 @@ fn test_ndlz_c_plugin_sentinel_error_fixtures() {
     );
 }
 
+#[cfg(feature = "plugin-zfp")]
 #[test]
 fn test_zfp_plugin_modes_require_b2nd_context_metadata() {
     let _b = init_blosc2();
@@ -613,6 +618,7 @@ fn test_zfp_plugin_modes_require_b2nd_context_metadata() {
     }
 }
 
+#[cfg(feature = "plugin-zfp")]
 #[test]
 fn test_zfp_b2nd_static_codec_matches_c_plugin_fixture() {
     let _b = init_blosc2();
@@ -713,17 +719,7 @@ fn test_dictionary_codecs_rust_compress_c_and_rust_decompress_parity() {
     }
 }
 
-// Ignored until zstd-pure-rs's dictionary-prefixed dfast compressor matches C
-// byte-for-byte. The trained dictionary's magic + dictID + selected content are
-// already byte-identical to C's ZDICT_trainFromBuffer (proving fastCover content
-// selection is exact); only the entropy tables differ, because ZDICT_finalizeDictionary
-// derives them from sample statistics produced by the core dfast+dict compressor in
-// zstd-pure-rs (compress/zstd_*), which is not yet byte-identical to C. The dictionary
-// is valid, efficient, and cross-compatible (C decodes Rust dict frames) — see
-// test_zstd_low_diversity_dictionary_use_matches_c.
-#[ignore = "blocked on zstd-pure-rs dfast+dict byte-identity (entropy tables); content+dictID already match C"]
-#[test]
-fn test_zstd_dictionary_training_is_byte_identical_single_threaded() {
+fn zstd_dictionary_chunks() -> (Vec<u8>, Vec<u8>) {
     let _b = init_blosc2();
     let data = dictionary_fixture_data();
     let c_chunk = c_compress_chunk(&data, BLOSC_ZSTD, true);
@@ -747,6 +743,12 @@ fn test_zstd_dictionary_training_is_byte_identical_single_threaded() {
         data
     );
 
+    (rust_chunk, c_chunk)
+}
+
+#[test]
+fn test_zstd_dictionary_training_is_byte_identical_single_threaded() {
+    let (rust_chunk, c_chunk) = zstd_dictionary_chunks();
     let c_dict = embedded_dict_bytes(&c_chunk);
     let rust_dict = embedded_dict_bytes(&rust_chunk);
     assert_eq!(
@@ -755,6 +757,11 @@ fn test_zstd_dictionary_training_is_byte_identical_single_threaded() {
     );
     assert_eq!(&c_dict[..4], &ZSTD_MAGIC_DICTIONARY.to_le_bytes());
     assert_eq!(&rust_dict[..4], &ZSTD_MAGIC_DICTIONARY.to_le_bytes());
+}
+
+#[test]
+fn test_zstd_dictionary_chunk_is_byte_identical_single_threaded() {
+    let (rust_chunk, c_chunk) = zstd_dictionary_chunks();
     assert_eq!(
         rust_chunk, c_chunk,
         "single-threaded Rust Zstd dictionary chunks must be byte-identical to C"
