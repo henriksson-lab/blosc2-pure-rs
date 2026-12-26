@@ -145,6 +145,7 @@ fn run_seed(seed: u64, dir: &Path) {
         let used = rng.below(handles.len());
         let nchunks = model.len();
         let idx = rng.below(nchunks.max(1));
+        let has_views = handles.len() > 1;
         let schunk = &mut handles[used].schunk;
         // Handle that must have correct totals after this step.
         let mut changed = Some(used);
@@ -192,6 +193,8 @@ fn run_seed(seed: u64, dir: &Path) {
             // A direct edit, seen by the others after any use of this handle.
             5 | 6 if nchunks > 0 => {
                 schunk.update_chunk(idx as i64, &model[idx]).unwrap();
+                // In memory and without views, small changes do not look for it.
+                let recount = in_memory && !has_views;
                 let len = rng.len();
                 let edited = rng.below(nchunks);
                 model[edited] = rng.data(len);
@@ -200,7 +203,12 @@ fn run_seed(seed: u64, dir: &Path) {
                     schunk.decompress_chunk(edited as i64).unwrap();
                 }
                 // It reaches the file with the next change.
-                schunk.update_chunk(idx as i64, &model[idx]).unwrap();
+                if recount {
+                    let order: Vec<_> = (0..nchunks as i64).collect();
+                    schunk.reorder_chunks(&order).unwrap();
+                } else {
+                    schunk.update_chunk(idx as i64, &model[idx]).unwrap();
+                }
             }
             7 | 8 => {
                 changed = None;

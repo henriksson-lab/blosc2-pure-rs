@@ -146,6 +146,9 @@ pub fn blosc2_error_string(error_code: i32) -> &'static str {
 
 /// Convert a row-major linear index to multidimensional coordinates using the
 /// first `ndim` entries in `shape`.
+///
+/// Panics if a dimension after the first is zero;
+/// [`blosc2_unidim_to_multidim_ndim_checked`] returns an error instead.
 pub fn blosc2_unidim_to_multidim_ndim(ndim: usize, shape: &[i64], i: i64) -> Vec<i64> {
     assert!(ndim <= shape.len());
     assert!(ndim <= crate::b2nd::B2ND_MAX_DIM);
@@ -167,6 +170,9 @@ pub fn blosc2_unidim_to_multidim_ndim(ndim: usize, shape: &[i64], i: i64) -> Vec
 }
 
 /// Convert a row-major linear index to multidimensional coordinates.
+///
+/// Panics if a dimension after the first is zero;
+/// [`blosc2_unidim_to_multidim_checked`] returns an error instead.
 pub fn blosc2_unidim_to_multidim(shape: &[i64], i: i64) -> Vec<i64> {
     blosc2_unidim_to_multidim_ndim(shape.len(), shape, i)
 }

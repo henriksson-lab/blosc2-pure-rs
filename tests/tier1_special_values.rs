@@ -461,7 +461,7 @@ fn test_special_chunk_c_adapter_error_returns_match_c() {
 }
 
 #[test]
-fn test_special_chunk_zero_length_constructor_returns_match_c() {
+fn test_special_chunk_zero_length_constructors_match_c_if_readable() {
     let _b = init();
 
     let cparams = CParams {
@@ -534,11 +534,23 @@ fn test_special_chunk_zero_length_constructor_returns_match_c() {
             repeatval.as_ptr() as *const _,
         )
     };
+    assert_eq!(c_repeatval, expected_repeat_cbytes);
+    // C makes a chunk here that it cannot read itself, so this one is refused on purpose.
+    let mut out = [0u8; 64];
+    let c_read = unsafe {
+        ffi::blosc2_decompress(
+            c_dest.as_ptr() as *const _,
+            c_repeatval,
+            out.as_mut_ptr() as *mut _,
+            out.len() as i32,
+        )
+    };
+    assert_eq!(c_read, BLOSC2_ERROR_INVALID_HEADER);
+    assert!(ChunkHeader::read(&c_dest).is_err());
     assert_eq!(
         blosc2_chunk_repeatval_c(cparams, 0, &mut rust_dest, c_destsize, &repeatval),
-        c_repeatval
+        BLOSC2_ERROR_DATA
     );
-    assert_eq!(c_repeatval, expected_repeat_cbytes);
 }
 
 #[test]

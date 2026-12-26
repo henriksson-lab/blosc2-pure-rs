@@ -111,6 +111,16 @@ impl EncodedVlMetalayer {
         }
     }
 
+    /// What `content` takes at most, compressed as in `encoded` or by default. Data that
+    /// does not get smaller is stored behind a header, and too much of it not at all.
+    fn size_bound(content: &[u8], encoded: Option<&Self>) -> usize {
+        if content.len() > BLOSC2_MAX_BUFFERSIZE as usize {
+            return usize::MAX;
+        }
+        let stored = content.len() + BLOSC2_MAX_OVERHEAD;
+        encoded.map_or(stored, |encoded| stored.max(encoded.bytes.len()))
+    }
+
     fn fingerprint(content: &[u8]) -> (usize, u64) {
         use std::hash::Hasher;
         #[cfg(test)]
@@ -156,7 +166,10 @@ pub struct Schunk {
     /// Methods notice chunks that were edited here directly, and frames are always
     /// written with the right sizes. The totals `nbytes` and `cbytes` may however
     /// stay as they were before an edit that replaced a chunk by one of another
-    /// size: small changes update them without looking at all chunks.
+    /// size: small changes update them without looking at all chunks. For the same
+    /// reason, slices can be read from or written to the wrong place after such an
+    /// edit, unless it was the last chunk. For another size, use
+    /// [`Self::replace_compressed_chunk`] instead of an edit.
     ///
     /// While B2ND metadata views exist, this public vector is a compatibility
     /// snapshot: use [`Schunk`] chunk mutator methods instead of mutating it
@@ -197,6 +210,10 @@ pub struct Schunk {
     /// Number of chunks that the totals were computed for. It differs from the
     /// length of the public `chunks` after a direct push or removal.
     counted_chunks: usize,
+    /// Uncompressed size that all counted chunks have, except for a last one that may
+    /// be smaller, or 0 if that is not known to be so. The public `chunksize` can
+    /// differ from it; see [`Self::regular_chunk_size`].
+    regular_nbytes: usize,
     /// The file that the attached frame was last written to.
     attached_file: Option<FileIdentity>,
     /// Set while chunks can be added to the attached frame without rewriting it.
@@ -253,6 +270,7 @@ impl Schunk {
             shared_chunks: Mutex::new(None),
             layout_changes: 0,
             counted_chunks: self.counted_chunks,
+            regular_nbytes: self.regular_nbytes,
             attached_file: None,
             append_state: None,
         }
@@ -420,6 +438,9 @@ impl ChunkSnapshot<'_> {
     /// follow writes through other views.
     fn locate_slice(&self, start: usize, len: usize) -> Result<LocatedSlice, &'static str> {
         let end = start.checked_add(len).ok_or("Slice range overflow")?;
+        if let Some(slice) = self.locate_regular_slice(start, end) {
+            return Ok(slice);
+        }
         let mut first = None;
         let mut nbytes = 0usize;
         let mut idx = 0;
@@ -445,6 +466,32 @@ impl ChunkSnapshot<'_> {
         })
     }
 
+    /// [`Self::locate_slice`] without looking at other chunks than those of the slice
+    /// and the last one, if all have the same size.
+    fn locate_regular_slice(&self, start: usize, end: usize) -> Option<LocatedSlice> {
+        if self.table.is_some() || start >= end {
+            return None;
+        }
+        let size = self.schunk.regular_chunk_size()?;
+        if i64::try_from(end).ok()? > self.schunk.nbytes {
+            return None;
+        }
+        let chunks = start / size..end.div_ceil(size);
+        for idx in chunks.clone() {
+            // Direct edits may have changed the size.
+            let is_last = idx + 1 == self.len();
+            if !is_last && compress::chunk_sizes(self.chunk(idx).ok()?).ok()?.0 != size {
+                return None;
+            }
+        }
+        Some(LocatedSlice {
+            start,
+            end,
+            first_start: chunks.start * size,
+            chunks,
+        })
+    }
+
     /// Decompress the chunks of a slice found by [`Self::locate_slice`].
     fn read_slice(&self, slice: &LocatedSlice) -> Result<Vec<u8>, &'static str> {
         let &LocatedSlice { start, end, .. } = slice;
@@ -457,13 +504,13 @@ impl ChunkSnapshot<'_> {
         let mut chunk_start = slice.first_start;
         for idx in slice.chunks.clone() {
             let (nbytes, _, _) = compress::chunk_sizes(self.chunk(idx)?)?;
-            let chunk = reader.read(idx)?;
-            if chunk.len() != nbytes {
-                return Err("Chunk uncompressed size mismatch");
-            }
             let chunk_end = chunk_start + nbytes;
             let local_start = start.saturating_sub(chunk_start);
             let local_end = end.min(chunk_end) - chunk_start;
+            let chunk = reader.read_part(idx, local_start..local_end)?;
+            if chunk.len() != nbytes {
+                return Err("Chunk uncompressed size mismatch");
+            }
             out.extend_from_slice(&chunk[local_start..local_end]);
             chunk_start = chunk_end;
         }
@@ -510,6 +557,22 @@ impl ChunkReader<'_> {
         compress::decompress_chunk_into_with_dparams(self.chunks.chunk(idx)?, dest, &self.dparams)
     }
 
+    /// Read a chunk of which only the bytes in `range` are needed. The others may be zero.
+    fn read_part(
+        &mut self,
+        idx: usize,
+        range: std::ops::Range<usize>,
+    ) -> Result<Vec<u8>, &'static str> {
+        if self.dparams.block_maskout.is_some() {
+            // Set by the user.
+            return self.read(idx);
+        }
+        self.dparams.block_maskout = blocks_outside(self.chunks.chunk(idx)?, range);
+        let result = self.read(idx);
+        self.dparams.block_maskout = None;
+        result
+    }
+
     /// Read a chunk, except for the blocks set in `maskout`. All blocks are read if
     /// the chunk is divided in another way, since frames can hold such chunks.
     pub(crate) fn read_masked(
@@ -525,6 +588,29 @@ impl ChunkReader<'_> {
             .filter(|maskout| !is_vl && maskout.len().checked_mul(blocksize) == Some(nbytes));
         self.read(idx)
     }
+}
+
+/// Mask for the blocks of a chunk that hold no byte of the non-empty `range`. `None` if
+/// there are no such blocks, or if they had better be decoded as well.
+fn blocks_outside(chunk: &[u8], range: std::ops::Range<usize>) -> Option<Vec<bool>> {
+    // A small special chunk can claim very many blocks of a few bytes.
+    const MIN_BLOCKSIZE: usize = 16;
+    let (nbytes, _, blocksize) = compress::chunk_sizes(chunk).ok()?;
+    // With VL blocks, the block size in the header is their number instead.
+    if ChunkHeader::read(chunk).ok()?.vl_blocks()
+        || blocksize < MIN_BLOCKSIZE
+        || blocksize >= nbytes
+    {
+        return None;
+    }
+    let nblocks = nbytes.div_ceil(blocksize);
+    let needed = range.start / blocksize..range.end.div_ceil(blocksize).min(nblocks);
+    if needed.len() >= nblocks {
+        return None;
+    }
+    let mut maskout = vec![true; nblocks];
+    maskout.get_mut(needed)?.fill(false);
+    Some(maskout)
 }
 
 /// Compresses chunks for a schunk one after another, see [`ChunkReader`].
@@ -910,17 +996,23 @@ fn lock_sframe_for_writing(slot: usize) -> RwLockWriteGuard<'static, ()> {
 /// Whether `path` is a directory, even if it is just being replaced.
 fn is_frame_dir(path: &Path) -> bool {
     let is_dir = || std::fs::metadata(path).map(|metadata| metadata.is_dir());
-    is_dir()
-        .or_else(|_| {
+    // It may be replaced once more just after waiting for it.
+    for _ in 0..SFRAME_DIR_TRIES {
+        let found = is_dir().or_else(|_| {
             let _lock = lock_sframe_for_reading(sframe_slot(path));
             is_dir()
-        })
-        .or_else(|err| match wait_for_sframe_dir(path, &err) {
-            true => is_dir(),
-            false => Err(err),
-        })
-        .unwrap_or(false)
+        });
+        match found {
+            Ok(is_dir) => return is_dir,
+            Err(err) if wait_for_sframe_dir(path, &err) => {}
+            Err(_) => return false,
+        }
+    }
+    is_dir().unwrap_or(false)
 }
+
+/// How often [`is_frame_dir`] waits for a directory that is there again and then not.
+const SFRAME_DIR_TRIES: usize = 10;
 
 /// How long to wait for a sparse frame directory that another process is replacing.
 const SFRAME_REPLACE_WAIT: Duration = Duration::from_millis(200);
@@ -1222,6 +1314,8 @@ pub struct LazySchunk {
     path: PathBuf,
     frame_offset: u64,
     chunks: Vec<LazyChunkRef>,
+    /// Uncompressed size of all chunks, except for a last one that may be smaller, or 0.
+    regular_nbytes: usize,
     sframe: bool,
     /// Index of the locks of a sparse frame.
     sframe_slot: usize,
@@ -1341,6 +1435,13 @@ impl LazySchunk {
         Ok(out)
     }
 
+    /// A chunk at or before the one that holds byte `start`, and where it begins.
+    fn chunk_before(&self, start: usize) -> (usize, usize) {
+        let idx = start.checked_div(self.regular_nbytes).unwrap_or(0);
+        let idx = idx.min(self.chunks.len().saturating_sub(1));
+        (idx, idx * self.regular_nbytes)
+    }
+
     /// Read a byte slice by loading only the compressed chunks touched by the range.
     pub fn get_slice(&self, start: usize, len: usize) -> Result<Vec<u8>, String> {
         let end = checked_slice_end(start, len, self.nbytes).map_err(str::to_string)?;
@@ -1350,8 +1451,9 @@ impl LazySchunk {
 
         let mut out = output_with_capacity(len)?;
         let mut dparams = self.lazy_dparams();
-        let mut chunk_start = 0usize;
-        for (idx, chunk_ref) in self.chunks.iter().enumerate() {
+        let is_masked = dparams.block_maskout.is_some();
+        let (first, mut chunk_start) = self.chunk_before(start);
+        for (idx, chunk_ref) in self.chunks.iter().enumerate().skip(first) {
             if chunk_ref.unknown_size {
                 // Where the following chunks start is unknown too.
                 return Err(UNKNOWN_CHUNK_SIZE.into());
@@ -1360,12 +1462,17 @@ impl LazySchunk {
                 .checked_add(chunk_ref.nbytes)
                 .ok_or_else(|| "Slice offset overflow".to_string())?;
             if chunk_end > start && chunk_start < end {
-                let chunk = self.decompress_chunk_with(idx as i64, &mut dparams)?;
+                let local_start = start.saturating_sub(chunk_start);
+                let local_end = end.min(chunk_end) - chunk_start;
+                let chunk = self.read_chunk_bytes(idx as i64)?;
+                self.set_lazy_dparams_for_chunk(&mut dparams, idx as i64, &chunk);
+                if !is_masked {
+                    dparams.block_maskout = blocks_outside(&chunk, local_start..local_end);
+                }
+                let chunk = compress::decompress_chunk_with_dparams(&chunk, &dparams)?;
                 if chunk.len() != chunk_ref.nbytes {
                     return Err("Lazy chunk uncompressed size mismatch".into());
                 }
-                let local_start = start.saturating_sub(chunk_start);
-                let local_end = end.min(chunk_end) - chunk_start;
                 out.extend_from_slice(&chunk[local_start..local_end]);
             }
             if chunk_end >= end {
@@ -1410,8 +1517,8 @@ impl LazySchunk {
 
         let mut first = None;
         let mut last = None;
-        let mut chunk_start = 0usize;
-        for (idx, chunk_ref) in self.chunks.iter().enumerate() {
+        let (skipped, mut chunk_start) = self.chunk_before(start);
+        for (idx, chunk_ref) in self.chunks.iter().enumerate().skip(skipped) {
             if chunk_ref.unknown_size {
                 // Where the following chunks start is unknown too.
                 return Err(UNKNOWN_CHUNK_SIZE.into());
@@ -2083,6 +2190,12 @@ fn validate_compressed_chunk_for_schunk(
     let chunk = &chunk[..cbytes];
     let header = ChunkHeader::read(chunk)?;
     let new_vl = header.vl_blocks();
+    if schunk.known_layout().is_some() {
+        return match new_vl == schunk.vlblocks {
+            true => Ok(cbytes),
+            false => Err("Cannot mix regular and VL-block chunks"),
+        };
+    }
     let active_chunks = schunk.active_chunks();
     let existing_vl = active_chunks
         .iter()
@@ -2170,6 +2283,7 @@ impl Schunk {
             shared_chunks: Mutex::new(None),
             layout_changes: 0,
             counted_chunks: 0,
+            regular_nbytes: 0,
             attached_file: None,
             append_state: None,
         }
@@ -2555,13 +2669,16 @@ impl Schunk {
         }
 
         let (chunk_nbytes, chunk_cbytes, _) = compress::chunk_sizes(&chunk)?;
-        let force_variable_chunksize = if self.chunksize == 0 || self.chunks.is_empty() {
-            false
-        } else {
-            let last = self.chunks.last().ok_or("Chunk index out of range")?;
+        let mut force_variable_chunksize = false;
+        let mut regular_nbytes = chunk_nbytes;
+        if let Some(last) = self.chunks.last() {
             let (last_nbytes, _, _) = compress::chunk_sizes(last)?;
-            last_nbytes < self.chunksize || chunk_nbytes > self.chunksize
-        };
+            force_variable_chunksize = self.chunksize != 0
+                && (last_nbytes < self.chunksize || chunk_nbytes > self.chunksize);
+            let is_regular = (self.chunks.len() == 1 || last_nbytes == self.regular_nbytes)
+                && chunk_nbytes <= last_nbytes;
+            regular_nbytes = if is_regular { last_nbytes } else { 0 };
+        }
 
         let nbytes = self
             .nbytes
@@ -2577,6 +2694,7 @@ impl Schunk {
         self.attached_frame_len = None;
         self.chunks.push(chunk);
         self.counted_chunks = self.chunks.len();
+        self.regular_nbytes = if vlblocks { 0 } else { regular_nbytes };
 
         self.vlblocks = vlblocks;
         if vlblocks {
@@ -2681,6 +2799,18 @@ impl Schunk {
             .checked_add(add_cbytes)
             .ok_or("Schunk cbytes overflow")?;
         if self.append_in_place(&mut chunks, None)? {
+            return Ok(start..self.active_chunks_len() as i64);
+        }
+        if self.can_append_memory_chunk_fast() {
+            // Damaged chunks are found before any of them is added.
+            for chunk in &chunks {
+                ChunkHeader::read(chunk)?;
+                compress::chunk_sizes(chunk)?;
+            }
+            compress::chunk_sizes(self.chunks.last().unwrap_or(&chunks[0]))?;
+            for chunk in chunks {
+                self.append_memory_chunk_fast(chunk)?;
+            }
             return Ok(start..self.active_chunks_len() as i64);
         }
         let mut persistent_offsets = self.frame_offsets.as_ref().and_then(|offsets| {
@@ -2788,9 +2918,7 @@ impl Schunk {
         cparams.b2nd_metalayer = schunk_b2nd_metalayer(self);
         let chunk = compress::compress_vl_blocks(blocks, &cparams)?;
         let persistent_offsets = self.persistent_offsets_after_update(nchunk as usize, &chunk);
-        let mut chunks = self.active_chunks_snapshot();
-        chunks[nchunk as usize] = chunk;
-        self.commit_chunk_state_with_offsets(chunks, None, persistent_offsets)?;
+        self.commit_replaced_chunk(nchunk as usize, chunk, persistent_offsets, false)?;
         Ok(self.active_chunks_len() as i64)
     }
 
@@ -3141,6 +3269,15 @@ impl Schunk {
         let persistent_offsets = self.persistent_offsets_after_delete(idx);
 
         if self.has_only_own_chunks() && persistent_offsets.is_none() {
+            if let Some(size) = self.known_layout() {
+                let is_last = idx + 1 == self.chunks.len();
+                if let Some(old) = self.sizes_in_layout(&self.chunks[idx], size, is_last) {
+                    self.chunks.remove(idx);
+                    self.set_totals((self.nbytes - old.0, self.cbytes - old.1));
+                    self.layout_changes += 1;
+                    return Ok(self.active_chunks_len() as i64);
+                }
+            }
             // The other chunks are moved, not copied.
             let mut chunks = std::mem::take(&mut self.chunks);
             let removed = chunks.remove(idx);
@@ -3331,6 +3468,9 @@ impl Schunk {
         if let Some((nbytes, cbytes)) =
             self.totals_after_tail_change(deleted, &appended, fresh, &zero, &replaced)?
         {
+            if old_len == 0 || self.regular_nbytes != self.chunksize {
+                self.regular_nbytes = if old_len == 0 { self.chunksize } else { 0 };
+            }
             let tail_fresh: Vec<_> = fresh.iter().map(|&idx| idx - old_len).collect();
             let tail = appended.into_iter().collect();
             self.chunks
@@ -3963,6 +4103,41 @@ impl Schunk {
         )
     }
 
+    /// Check that the frame trailer can hold the VL-metalayers after an update.
+    fn validate_vlmetalayer_update(
+        &self,
+        pos: usize,
+        content: &[u8],
+        encoded: Option<&EncodedVlMetalayer>,
+    ) -> Result<(), &'static str> {
+        let bounds = self.vlmetalayer_size_bounds().enumerate();
+        let bounds = bounds.map(|(idx, layer)| match idx == pos {
+            true => (layer.0, EncodedVlMetalayer::size_bound(content, encoded)),
+            false => layer,
+        });
+        if validate_vlmetalayers_encoded_size_parts(bounds).is_ok() {
+            return Ok(());
+        }
+        let encoded_len = encoded.map_or_else(
+            || compress_vlmetalayer_content(content).map(|compressed| compressed.len()),
+            |encoded| Ok(encoded.bytes.len()),
+        )?;
+        let sizes = self.vlmetalayer_encoded_sizes().enumerate();
+        validate_vlmetalayers_encoded_size_parts(sizes.map(|(idx, layer)| match idx == pos {
+            true => (layer.0, encoded_len),
+            false => layer,
+        }))
+    }
+
+    /// Upper bounds of [`Self::vlmetalayer_encoded_sizes`] that take no compression.
+    fn vlmetalayer_size_bounds(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.vlmetalayers.iter().enumerate().map(|(idx, layer)| {
+            let encoded = self.vlmetalayer_encoded.get(idx).and_then(Option::as_ref);
+            let bound = EncodedVlMetalayer::size_bound(&layer.content, encoded);
+            (layer.name.as_str(), bound)
+        })
+    }
+
     /// Replace an existing variable-length metalayer payload.
     pub fn update_vlmetalayer(&mut self, name: &str, content: &[u8]) -> Result<(), &'static str> {
         self.update_vlmetalayer_inner(name, content, None)
@@ -4010,19 +4185,7 @@ impl Schunk {
             )),
             None => None,
         };
-        let encoded_len = encoded.as_ref().map_or_else(
-            || compress_vlmetalayer_content(content).map(|compressed| compressed.len()),
-            |encoded| Ok(encoded.bytes.len()),
-        )?;
-        validate_vlmetalayers_encoded_size_parts(self.vlmetalayer_encoded_sizes().map(
-            |(layer_name, len)| {
-                if layer_name == self.vlmetalayers[pos].name {
-                    (name, encoded_len)
-                } else {
-                    (layer_name, len)
-                }
-            },
-        ))?;
+        self.validate_vlmetalayer_update(pos, content, encoded.as_ref())?;
         let mut vlmetalayers = self.vlmetalayers.clone();
         let mut vlmetalayer_encoded = self.encoded_vlmetalayers();
         vlmetalayers[pos].content.clear();
@@ -4164,19 +4327,7 @@ impl Schunk {
             )),
             None => None,
         };
-        let encoded_len = encoded.as_ref().map_or_else(
-            || compress_vlmetalayer_content(content).map(|compressed| compressed.len()),
-            |encoded| Ok(encoded.bytes.len()),
-        )?;
-        validate_vlmetalayers_encoded_size_parts(self.vlmetalayer_encoded_sizes().map(
-            |(layer_name, len)| {
-                if layer_name == self.vlmetalayers[pos].name {
-                    (name, encoded_len)
-                } else {
-                    (layer_name, len)
-                }
-            },
-        ))?;
+        self.validate_vlmetalayer_update(pos, content, encoded.as_ref())?;
 
         let mut vlmetalayers = self.vlmetalayers.clone();
         let mut vlmetalayer_encoded = self.encoded_vlmetalayers();
@@ -4333,7 +4484,8 @@ impl Schunk {
             return self.mutate_shared(|schunk| schunk.set_slice(start, data));
         }
         let chunks = self.chunk_snapshot(None)?;
-        let end = chunks.locate_slice(start, data.len())?.end;
+        let slice = chunks.locate_slice(start, data.len())?;
+        let end = slice.end;
         if data.is_empty() {
             return Ok(());
         }
@@ -4345,9 +4497,9 @@ impl Schunk {
         let mut writer = self.chunk_writer();
         let mut replacements = Vec::new();
         let mut replacement_pos = 0usize;
-        let mut chunk_start = 0usize;
+        let mut chunk_start = slice.first_start;
 
-        for idx in 0..chunks.len() {
+        for idx in slice.chunks {
             let chunk = chunks.chunk(idx)?;
             let (chunk_nbytes, _, _) = compress::chunk_sizes(chunk)?;
             let chunk_end = chunk_start
@@ -4460,11 +4612,11 @@ impl Schunk {
 
     /// Return compressed chunk offsets relative to the frame data section.
     pub fn chunk_offsets(&self) -> Vec<u64> {
-        let chunks = self.active_chunks_snapshot();
+        let chunks = self.active_chunks();
         let mut offsets = Vec::with_capacity(chunks.len());
         let special_typesize = frame::special_offset_typesize(self, self.chunksize as i32);
         let mut offset = 0u64;
-        for chunk in &chunks {
+        for chunk in chunks.iter() {
             if let Some(special) = frame::special_offset_for_chunk(chunk, special_typesize) {
                 offsets.push(special);
                 continue;
@@ -4545,6 +4697,7 @@ impl Schunk {
         self.nbytes = nbytes;
         self.cbytes = cbytes;
         self.counted_chunks = self.chunks.len();
+        self.regular_nbytes = 0;
         if self.chunks.is_empty() {
             self.variable_chunks = false;
             self.vlblocks = false;
@@ -4554,6 +4707,7 @@ impl Schunk {
             self.vlblocks = true;
         } else {
             self.chunksize = fixed_tail_chunksize(&self.chunks)?;
+            self.regular_nbytes = self.chunksize;
             self.variable_chunks = self.chunksize == 0;
             self.vlblocks = false;
         }
@@ -4651,6 +4805,87 @@ impl Schunk {
             && !self.has_shared_chunks()
     }
 
+    /// Uncompressed size of all chunks but the last one, which is not larger. `None` if
+    /// they differ, or after a direct edit that is easily noticed.
+    fn regular_chunk_size(&self) -> Option<usize> {
+        let size = self.regular_nbytes;
+        if size == 0 || self.counted_chunks != self.chunks.len() {
+            return None;
+        }
+        let (last, others) = self.chunks.split_last()?;
+        let last_nbytes = compress::chunk_sizes(last).ok()?.0;
+        let nbytes = size.checked_mul(others.len())?.checked_add(last_nbytes)?;
+        (last_nbytes <= size && i64::try_from(nbytes) == Ok(self.nbytes)).then_some(size)
+    }
+
+    /// The [`Self::regular_chunk_size`], or 0 for VL-block chunks, if a change can update
+    /// the totals of this schunk without looking at the chunks that stay. That needs
+    /// a plain one in memory, with some chunks.
+    fn known_layout(&self) -> Option<usize> {
+        if self.chunks.len() < 2 || !self.can_append_memory_chunk_fast() {
+            return None;
+        }
+        match self.vlblocks {
+            true => Some(0),
+            false => self.regular_chunk_size(),
+        }
+    }
+
+    /// Sizes of a chunk, `None` if it does not fit in the [`Self::known_layout`] `size`.
+    fn sizes_in_layout(&self, chunk: &[u8], size: usize, is_last: bool) -> Option<(i64, i64)> {
+        if ChunkHeader::read(chunk).ok()?.vl_blocks() != self.vlblocks {
+            return None;
+        }
+        let (nbytes, cbytes, _) = compress::chunk_sizes(chunk).ok()?;
+        let fits = self.vlblocks || nbytes == size || is_last && nbytes < size;
+        fits.then_some((nbytes as i64, cbytes as i64))
+    }
+
+    /// Totals after replacing chunks, if the [`Self::known_layout`] stays the same.
+    fn totals_after_updates(&self, updates: &[(usize, Vec<u8>)]) -> Option<(i64, i64)> {
+        let size = self.known_layout()?;
+        let mut totals = (self.nbytes, self.cbytes);
+        for (idx, chunk) in updates {
+            let is_last = idx + 1 == self.chunks.len();
+            let old = self.sizes_in_layout(&self.chunks[*idx], size, is_last)?;
+            let new = self.sizes_in_layout(chunk, size, is_last)?;
+            totals.0 = totals.0.checked_add(new.0 - old.0)?;
+            totals.1 = totals.1.checked_add(new.1 - old.1)?;
+        }
+        Some(totals)
+    }
+
+    /// Totals after inserting a chunk, if the [`Self::known_layout`] stays the same.
+    fn totals_after_insert(&self, idx: usize, chunk: &[u8]) -> Option<(i64, i64)> {
+        let size = self.known_layout()?;
+        let is_last = idx == self.chunks.len();
+        if is_last {
+            self.sizes_in_layout(self.chunks.last()?, size, false)?;
+        }
+        let (nbytes, cbytes) = self.sizes_in_layout(chunk, size, is_last)?;
+        Some((
+            self.nbytes.checked_add(nbytes)?,
+            self.cbytes.checked_add(cbytes)?,
+        ))
+    }
+
+    /// Note a change of the chunks that kept the [`Self::known_layout`].
+    fn set_totals(&mut self, (nbytes, cbytes): (i64, i64)) {
+        self.nbytes = nbytes;
+        self.cbytes = cbytes;
+        self.counted_chunks = self.chunks.len();
+        self.attached_frame_len = None;
+    }
+
+    /// Set what [`Self::recompute_metadata_from_current_chunks`] would find.
+    fn set_known_chunksize(&mut self, force_variable_chunksize: bool) {
+        self.chunksize = match force_variable_chunksize {
+            true => 0,
+            false => self.regular_nbytes,
+        };
+        self.variable_chunks = self.chunksize == 0;
+    }
+
     /// Make `chunks`, taken out of `self.chunks` and with one added or removed,
     /// the new ones. `finish` can change the state computed for them. Gives the
     /// chunks back after an error.
@@ -4686,6 +4921,13 @@ impl Schunk {
                 persistent_offsets,
                 force_variable_chunksize,
             );
+        }
+        if let Some(totals) = self.totals_after_insert(idx, &chunk) {
+            self.chunks.insert(idx, chunk);
+            self.set_totals(totals);
+            self.set_known_chunksize(force_variable_chunksize);
+            self.layout_changes += 1;
+            return Ok(());
         }
         let mut chunks = std::mem::take(&mut self.chunks);
         chunks.insert(idx, chunk);
@@ -4727,6 +4969,14 @@ impl Schunk {
                 persistent_offsets,
                 force_variable_chunksize,
             );
+        }
+        if let Some(totals) = self.totals_after_updates(&updates) {
+            for (idx, chunk) in updates {
+                self.chunks[idx] = chunk;
+            }
+            self.set_totals(totals);
+            self.set_known_chunksize(force_variable_chunksize);
+            return Ok(());
         }
         // The other chunks may have been edited directly, so take all headers.
         let chunks = std::mem::take(&mut self.chunks);
@@ -4771,6 +5021,7 @@ impl Schunk {
         self.variable_chunks = staged.variable_chunks;
         self.vlblocks = staged.vlblocks;
         self.counted_chunks = staged.counted_chunks;
+        self.regular_nbytes = staged.regular_nbytes;
         self.attached_file = staged.attached_file;
         self.append_state = None;
     }
@@ -4818,6 +5069,8 @@ impl Schunk {
                 self.frame_offsets =
                     (self.storage == FrameStorage::Sparse).then(|| state.offsets.clone());
                 self.counted_chunks = self.chunks.len();
+                // `write_appended_chunks` has checked it.
+                self.regular_nbytes = self.chunksize;
                 self.layout_changes += u64::from(self.chunks.len() != old_len);
                 self.attached_file = Some(state.file);
                 self.append_state = Some(state);
@@ -5773,6 +6026,7 @@ impl Schunk {
         self.variable_chunks = staged.variable_chunks;
         self.vlblocks = staged.vlblocks;
         self.counted_chunks = staged.counted_chunks;
+        self.regular_nbytes = staged.regular_nbytes;
         self.cbytes = staged.cbytes;
         self.storage = staged.storage;
         self.frame_offsets = staged.frame_offsets;
@@ -6057,7 +6311,11 @@ fn validate_c_frame_metalayers(schunk: &Schunk) -> std::io::Result<()> {
             .iter()
             .map(|layer| (layer.name.as_str(), layer.content.as_slice())),
     )
-    .and_then(|_| validate_vlmetalayers_encoded_size_parts(schunk.vlmetalayer_encoded_sizes()))
+    .and_then(|_| {
+        validate_vlmetalayers_encoded_size_parts(schunk.vlmetalayer_size_bounds()).or_else(|_| {
+            validate_vlmetalayers_encoded_size_parts(schunk.vlmetalayer_encoded_sizes())
+        })
+    })
     .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
@@ -7421,14 +7679,19 @@ pub mod frame {
         Some(view)
     }
 
+    /// `schunk` with its chunks as they are now, copied only if views share them.
+    fn with_current_chunks(schunk: &Schunk) -> Cow<'_, Schunk> {
+        match schunk.has_shared_chunks() {
+            true => Cow::Owned(schunk.clone()),
+            false => Cow::Borrowed(schunk),
+        }
+    }
+
     /// Write a frame from a schunk.
     pub fn write_frame(schunk: &Schunk) -> Vec<u8> {
-        let mut schunk_view = schunk.clone();
-        schunk_view.chunks = schunk.active_chunks_snapshot();
-        if let Some(view) = chunkless_view(&schunk_view) {
-            schunk_view = view;
-        }
-        let schunk = &schunk_view;
+        let schunk = with_current_chunks(schunk);
+        let view = chunkless_view(&schunk);
+        let schunk = view.as_ref().unwrap_or(&schunk);
         let nbytes: i64 = schunk
             .chunks
             .iter()
@@ -7486,12 +7749,7 @@ pub mod frame {
 
     /// Write a frame directly to a writer without materializing the whole frame.
     pub fn write_frame_to_writer<W: Write>(schunk: &Schunk, writer: &mut W) -> std::io::Result<()> {
-        if !schunk.has_shared_chunks() {
-            return write_frame_to_writer_active_chunks(schunk, writer);
-        }
-        let mut schunk_view = schunk.clone();
-        schunk_view.chunks = schunk.active_chunks_snapshot();
-        write_frame_to_writer_active_chunks(&schunk_view, writer)
+        write_frame_to_writer_active_chunks(&with_current_chunks(schunk), writer)
     }
 
     /// Seekable writer for fixed-size regular contiguous frames.
@@ -7838,12 +8096,9 @@ pub mod frame {
     }
 
     fn write_sframe_dir_contents(schunk: &Schunk, path: &Path) -> std::io::Result<()> {
-        let mut schunk_view = schunk.clone();
-        schunk_view.chunks = schunk.active_chunks_snapshot();
-        if let Some(view) = chunkless_view(&schunk_view) {
-            schunk_view = view;
-        }
-        let schunk = &schunk_view;
+        let schunk = with_current_chunks(schunk);
+        let view = chunkless_view(&schunk);
+        let schunk = view.as_ref().unwrap_or(&schunk);
         validate_for_frame(schunk)?;
 
         let nbytes: i64 = schunk
@@ -8267,14 +8522,13 @@ pub mod frame {
     }
 
     pub(super) fn frame_data_cbytes(schunk: &Schunk) -> i64 {
-        let mut schunk_view = schunk.clone();
-        schunk_view.chunks = schunk.active_chunks_snapshot();
-        if chunkless_view(&schunk_view).is_some() {
+        let schunk = with_current_chunks(schunk);
+        if chunkless_view(&schunk).is_some() {
             return 0;
         }
-        let chunksize = derive_frame_chunksize(&schunk_view);
-        let special_typesize = special_offset_typesize(&schunk_view, chunksize);
-        schunk_view
+        let chunksize = derive_frame_chunksize(&schunk);
+        let special_typesize = special_offset_typesize(&schunk, chunksize);
+        schunk
             .chunks
             .iter()
             .map(|chunk| stored_frame_chunk_len(chunk, special_typesize) as i64)
@@ -10250,11 +10504,25 @@ pub mod frame {
             vlmetalayers: meta.vlmetalayers,
             path: path.to_path_buf(),
             frame_offset: 0,
+            regular_nbytes: regular_lazy_nbytes(&chunks),
             chunks,
             sframe: true,
             sframe_slot: sframe_slot(path),
             version,
         })
+    }
+
+    /// See [`LazySchunk::regular_nbytes`].
+    fn regular_lazy_nbytes(chunks: &[LazyChunkRef]) -> usize {
+        let size = chunks.first().map_or(0, |chunk| chunk.nbytes);
+        let is_regular = |(idx, chunk): (usize, &LazyChunkRef)| {
+            let is_last = idx + 1 == chunks.len();
+            !chunk.unknown_size && (chunk.nbytes == size || is_last && chunk.nbytes < size)
+        };
+        match chunks.iter().enumerate().all(is_regular) {
+            true => size,
+            false => 0,
+        }
     }
 
     /// Reference to a stored chunk with the given header.
@@ -10695,6 +10963,7 @@ pub mod frame {
             vlmetalayers: parsed_vlmetalayers.layers,
             path: path.to_path_buf(),
             frame_offset: base_offset,
+            regular_nbytes: regular_lazy_nbytes(&chunks),
             chunks,
             sframe: false,
             sframe_slot: 0,
@@ -11113,6 +11382,11 @@ pub mod frame {
             cparams,
             dparams,
             counted_chunks: chunks.len(),
+            // The header may be wrong about it: C can move a short last chunk forward.
+            regular_nbytes: match actual_vlblocks {
+                true => 0,
+                false => fixed_tail_chunksize(&chunks).unwrap_or(0),
+            },
             chunks,
             chunksize,
             nbytes,

@@ -1461,6 +1461,10 @@ pub fn b2nd_get_orthogonal_selection_cbuffer(
 }
 
 /// C-style orthogonal selection writer with an explicit destination size.
+///
+/// `buffersize` must be the size of the selected items in bytes, also when
+/// `buffershape` has padding. `dest` must then reach to the last selected item.
+/// Unlike C, a smaller `buffersize` is refused, instead of writing past it.
 pub fn b2nd_get_orthogonal_selection_cbuffer_c(
     array: &B2ndArray,
     selection: &[Vec<i64>],
@@ -1481,7 +1485,8 @@ pub fn b2nd_get_orthogonal_selection_cbuffer_c(
 /// C-shaped orthogonal selection writer with per-dimension selection sizes.
 ///
 /// `selection` is one coordinate slice per dimension, and `selection_size`
-/// says how many coordinates to consume from each dimension.
+/// says how many coordinates to consume from each dimension. For `buffersize`
+/// see [`b2nd_get_orthogonal_selection_cbuffer_c`].
 pub fn b2nd_get_orthogonal_selection_c_sizes_c(
     array: &B2ndArray,
     selection: &[&[i64]],
@@ -1511,7 +1516,7 @@ impl B2ndArray {
         let selection_nbytes = product_usize(&extents)?
             .checked_mul(typesize)
             .ok_or("B2ND selection too large")?;
-        if buffersize > selection_nbytes {
+        if buffersize != selection_nbytes {
             return Err("B2ND selection buffer size does not match selection shape and typesize");
         }
         if extents.iter().any(|&extent| extent == 0) {
@@ -1526,6 +1531,8 @@ impl B2ndArray {
 }
 
 /// C-style orthogonal selection writer with per-dimension selection sizes.
+///
+/// For `buffersize` see [`b2nd_get_orthogonal_selection_cbuffer_c`].
 pub fn b2nd_get_orthogonal_selection_c(
     array: &B2ndArray,
     selection: &[&[i64]],
@@ -1545,6 +1552,8 @@ pub fn b2nd_get_orthogonal_selection_c(
 }
 
 /// Rust-shaped compatibility adapter with an explicit number of dimensions to consume.
+///
+/// For `buffersize` see [`b2nd_get_orthogonal_selection_cbuffer_c`].
 pub fn b2nd_get_orthogonal_selection_count_c(
     array: &B2ndArray,
     selection: &[Vec<i64>],
@@ -1586,6 +1595,10 @@ pub fn b2nd_set_orthogonal_selection_cbuffer(
 }
 
 /// C-style orthogonal selection setter with an explicit source size.
+///
+/// `buffersize` must be the size of the selected items in bytes, also when
+/// `buffershape` has padding. `data` must then reach to the last selected item.
+/// Unlike C, a smaller `buffersize` is refused, instead of reading past it.
 pub fn b2nd_set_orthogonal_selection_cbuffer_c(
     array: &mut B2ndArray,
     selection: &[Vec<i64>],
@@ -1606,7 +1619,8 @@ pub fn b2nd_set_orthogonal_selection_cbuffer_c(
 /// C-shaped orthogonal selection setter with per-dimension selection sizes.
 ///
 /// `selection` is one coordinate slice per dimension, and `selection_size`
-/// says how many coordinates to consume from each dimension.
+/// says how many coordinates to consume from each dimension. For `buffersize`
+/// see [`b2nd_set_orthogonal_selection_cbuffer_c`].
 pub fn b2nd_set_orthogonal_selection_c_sizes_c(
     array: &mut B2ndArray,
     selection: &[&[i64]],
@@ -1623,6 +1637,8 @@ pub fn b2nd_set_orthogonal_selection_c_sizes_c(
 }
 
 /// C-style orthogonal selection setter with per-dimension selection sizes.
+///
+/// For `buffersize` see [`b2nd_set_orthogonal_selection_cbuffer_c`].
 pub fn b2nd_set_orthogonal_selection_c(
     array: &mut B2ndArray,
     selection: &[&[i64]],
@@ -1642,6 +1658,8 @@ pub fn b2nd_set_orthogonal_selection_c(
 }
 
 /// Rust-shaped compatibility adapter with an explicit number of dimensions to consume.
+///
+/// For `buffersize` see [`b2nd_set_orthogonal_selection_cbuffer_c`].
 pub fn b2nd_set_orthogonal_selection_count_c(
     array: &mut B2ndArray,
     selection: &[Vec<i64>],
@@ -3581,7 +3599,7 @@ impl B2ndArray {
         let selection_nbytes = product_usize(&extents)?
             .checked_mul(typesize)
             .ok_or("B2ND selection too large")?;
-        if buffersize > selection_nbytes {
+        if buffersize != selection_nbytes {
             return Err("B2ND selection buffer size does not match selection shape and typesize");
         }
         if extents.iter().any(|&extent| extent == 0) {
@@ -9949,7 +9967,7 @@ mod tests {
                 &[2, 2],
                 3,
             ),
-            BLOSC2_ERROR_SUCCESS
+            BLOSC2_ERROR_INVALID_PARAM
         );
         assert_eq!(selected_dest, vec![1, 3, 13, 15]);
         let padded_array = B2ndArray::from_dense_buffer(
@@ -10020,9 +10038,9 @@ mod tests {
                 &[1, 2],
                 1,
             ),
-            BLOSC2_ERROR_SUCCESS
+            BLOSC2_ERROR_INVALID_PARAM
         );
-        assert_eq!(small_dest, vec![1, 2]);
+        assert_eq!(small_dest, vec![0, 0]);
         let mut too_wide_dest = vec![0xaa; 6];
         assert_eq!(
             b2nd_get_orthogonal_selection_cbuffer_c(
@@ -10838,7 +10856,7 @@ mod tests {
     }
 
     #[test]
-    fn test_b2nd_orthogonal_c_adapter_buffersize_matches_c_bounds() {
+    fn test_b2nd_orthogonal_c_adapter_requires_exact_buffersize() {
         let meta = B2ndMeta::new(vec![3, 4], vec![2, 2], vec![1, 2], "<u2", 0).unwrap();
         let values: Vec<u16> = (0..12u16).collect();
         let cparams = CParams {
@@ -10849,51 +10867,77 @@ mod tests {
             filters: [0, 0, 0, 0, 0, BLOSC_SHUFFLE],
             ..Default::default()
         };
-        let mut array =
+        let array =
             B2ndArray::from_dense_buffer(meta, &u16_bytes(&values), cparams, DParams::default())
                 .unwrap();
         let selection = vec![vec![2, 0], vec![3, 1]];
-        let compact_len = 4 * 2;
+        let compact_len = 4 * 2i64;
 
-        let mut dest = vec![0xff; compact_len];
-        assert_eq!(
-            b2nd_get_orthogonal_selection_cbuffer_c(
-                &array,
-                &selection,
-                &mut dest,
-                &[2, 2],
-                (compact_len - 2) as i64,
+        // The second shape has a padding column, which `buffersize` does not count.
+        for (buffershape, read, written) in [
+            ([2, 2], vec![11, 9, 3, 1], vec![100, 101, 102, 103]),
+            (
+                [2, 3],
+                vec![11, 9, 0xffff, 3, 1],
+                vec![100, 101, 7, 102, 103],
             ),
-            BLOSC2_ERROR_SUCCESS
-        );
-        assert_eq!(dest, u16_bytes(&[11, 9, 3, 1]));
-        assert_eq!(
-            b2nd_get_orthogonal_selection_cbuffer_c(
-                &array,
-                &selection,
-                &mut dest,
-                &[2, 2],
-                (compact_len + 1) as i64,
-            ),
-            BLOSC2_ERROR_INVALID_PARAM
-        );
-
-        assert_eq!(
-            b2nd_set_orthogonal_selection_cbuffer_c(
-                &mut array,
-                &selection,
-                &[2, 2],
-                &u16_bytes(&[100, 101, 102, 103]),
-                (compact_len - 2) as i64,
-            ),
-            BLOSC2_ERROR_SUCCESS
-        );
-        let mut expected = values;
-        expected[2 * 4 + 3] = 100;
-        expected[2 * 4 + 1] = 101;
-        expected[3] = 102;
-        expected[1] = 103;
-        assert_eq!(array.to_dense_buffer().unwrap(), u16_bytes(&expected));
+        ] {
+            let mut array = array.copy_array().unwrap();
+            let untouched = vec![0xff; read.len() * 2];
+            let mut dest = untouched.clone();
+            let written = u16_bytes(&written);
+            for buffersize in [0, compact_len - 2, compact_len - 1, compact_len + 1] {
+                assert_eq!(
+                    b2nd_get_orthogonal_selection_cbuffer_c(
+                        &array,
+                        &selection,
+                        &mut dest,
+                        &buffershape,
+                        buffersize,
+                    ),
+                    BLOSC2_ERROR_INVALID_PARAM
+                );
+                assert_eq!(dest, untouched);
+                assert_eq!(
+                    b2nd_set_orthogonal_selection_cbuffer_c(
+                        &mut array,
+                        &selection,
+                        &buffershape,
+                        &written,
+                        buffersize,
+                    ),
+                    BLOSC2_ERROR_INVALID_PARAM
+                );
+                assert_eq!(array.to_dense_buffer().unwrap(), u16_bytes(&values));
+            }
+            assert_eq!(
+                b2nd_get_orthogonal_selection_cbuffer_c(
+                    &array,
+                    &selection,
+                    &mut dest,
+                    &buffershape,
+                    compact_len,
+                ),
+                BLOSC2_ERROR_SUCCESS
+            );
+            assert_eq!(dest, u16_bytes(&read));
+            assert_eq!(
+                b2nd_set_orthogonal_selection_cbuffer_c(
+                    &mut array,
+                    &selection,
+                    &buffershape,
+                    &written,
+                    compact_len,
+                ),
+                BLOSC2_ERROR_SUCCESS
+            );
+            let mut expected = values.clone();
+            expected[2 * 4 + 3] = 100;
+            expected[2 * 4 + 1] = 101;
+            expected[3] = 102;
+            expected[1] = 103;
+            assert_eq!(array.to_dense_buffer().unwrap(), u16_bytes(&expected));
+        }
     }
 
     #[test]

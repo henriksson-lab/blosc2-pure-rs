@@ -1942,13 +1942,15 @@ fn is_blosc_defined_filter(filter_id: u8) -> bool {
 /// numerical data. Trailing bytes that do not form a complete element are
 /// copied through unchanged.
 ///
+/// Does nothing if `dest` is shorter than `src`.
+///
 /// Dispatches to SIMD or fixed-width implementations when available.
 pub fn shuffle(typesize: usize, src: &[u8], dest: &mut [u8]) {
     let blocksize = src.len();
     if dest.len() < blocksize {
         return;
     }
-    if typesize <= 1 || blocksize == 0 {
+    if typesize <= 1 || typesize > blocksize {
         dest[..blocksize].copy_from_slice(&src[..blocksize]);
         return;
     }
@@ -1979,13 +1981,13 @@ pub fn shuffle(typesize: usize, src: &[u8], dest: &mut [u8]) {
 ///
 /// Inverse of [`shuffle`]. `typesize` must match the value used at encode
 /// time. Trailing bytes that do not form a complete element are copied
-/// through unchanged.
+/// through unchanged. Does nothing if `dest` is shorter than `src`.
 pub fn unshuffle(typesize: usize, src: &[u8], dest: &mut [u8]) {
     let blocksize = src.len();
     if dest.len() < blocksize {
         return;
     }
-    if typesize <= 1 || blocksize == 0 {
+    if typesize <= 1 || typesize > blocksize {
         dest[..blocksize].copy_from_slice(&src[..blocksize]);
         return;
     }
@@ -6276,6 +6278,22 @@ mod tests {
         let mut shuffled = vec![0u8; 16];
         shuffle(1, &data, &mut shuffled);
         assert_eq!(data, shuffled); // typesize 1 = no-op
+    }
+
+    #[test]
+    fn test_shuffle_copies_data_shorter_than_one_element() {
+        // Without the early return the first size would loop almost without end.
+        for typesize in [usize::MAX, 17, 32] {
+            for len in [0u8, 1, 16] {
+                let data: Vec<u8> = (0..len).collect();
+                let mut dest = vec![0xA5; data.len()];
+                shuffle(typesize, &data, &mut dest);
+                assert_eq!(dest, data);
+                dest.fill(0xA5);
+                unshuffle(typesize, &data, &mut dest);
+                assert_eq!(dest, data);
+            }
+        }
     }
 
     #[test]

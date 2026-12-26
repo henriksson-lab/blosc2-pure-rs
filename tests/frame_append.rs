@@ -579,8 +579,8 @@ fn failing_changes_in_memory_keep_all_chunks() {
         schunk.append_buffer(&noise(seed, CHUNK)).unwrap();
     }
     let chunk = schunk.chunks[0].clone();
-    // A damaged chunk is only found when the totals are added up.
-    schunk.chunks[2].truncate(3);
+    // Damage to the last chunk is always found, others are not looked at.
+    schunk.chunks[3].truncate(3);
     let before = schunk.chunks.clone();
     assert!(schunk.delete_chunk(0).is_err());
     assert_eq!(schunk.chunks, before);
@@ -589,7 +589,7 @@ fn failing_changes_in_memory_keep_all_chunks() {
     assert!(schunk.set_slice(3 * CHUNK, &[1]).is_err());
     assert_eq!(schunk.chunks, before);
     // It can still be deleted itself.
-    schunk.delete_chunk(2).unwrap();
+    schunk.delete_chunk(3).unwrap();
     assert_eq!(schunk.nbytes, 3 * CHUNK as i64);
 }
 

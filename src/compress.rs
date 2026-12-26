@@ -907,6 +907,9 @@ pub struct DParams {
     /// User data pointer exposed to `postfilter`, and to registered context filters and codecs.
     pub postfilter_user_data: usize,
     /// Logical typesize reported to `postfilter`.
+    ///
+    /// Decompression replaces it by the typesize in the chunk header. Only a super-chunk
+    /// with elements over 255 bytes, which the header cannot hold, keeps its own.
     pub typesize: i32,
     /// Logical super-chunk index exposed to postfilter callbacks. `-1` means standalone chunk.
     pub nchunk: i64,
@@ -2589,7 +2592,8 @@ fn special_chunk_with_cparams_raw(
     }
     if special_type == BLOSC2_SPECIAL_VALUE {
         let value = repeated_value.ok_or("Missing special value")?;
-        if value.len() != repeat_value_size || (nbytes != 0 && value.len() > nbytes) {
+        // C also makes a chunk of 0 bytes, but then refuses to read it.
+        if value.len() != repeat_value_size || value.len() > nbytes {
             return Err("Invalid special value size");
         }
     }
@@ -2676,6 +2680,8 @@ pub fn blosc2_chunk_nans_c(cparams: CParams, nbytes: i32, dest: &mut [u8], dests
 }
 
 /// Build an extended-header chunk representing `value` repeated to `nbytes`.
+///
+/// Returns an error for zero `nbytes`: such a chunk could not be read.
 pub fn blosc2_chunk_repeatval(nbytes: usize, value: &[u8]) -> Result<Vec<u8>, &'static str> {
     special_chunk(BLOSC2_SPECIAL_VALUE, nbytes, value.len(), Some(value))
 }
@@ -6348,6 +6354,9 @@ fn decompress_vl_blocks_with_dparams(
 ///
 /// `start` and `nitems` are item counts, not byte offsets. Only the compressed
 /// blocks intersecting the requested byte range are decompressed.
+///
+/// The item size is the typesize in the chunk header. That is 1 for a chunk
+/// compressed with a typesize over 255, so `start` and `nitems` then count bytes.
 pub fn get_items(chunk: &[u8], start: usize, nitems: usize) -> Result<Vec<u8>, &'static str> {
     get_items_with_dparams(chunk, start, nitems, &DParams::default())
 }
@@ -6999,6 +7008,9 @@ pub(crate) fn replace_aligned_blocks_with_user_data(
 /// `doshuffle` accepts `BLOSC_NOFILTER`, `BLOSC_SHUFFLE`, or
 /// `BLOSC_BITSHUFFLE`. The compressed chunk is written into `dest`, and the
 /// number of bytes written is returned.
+///
+/// Returns `Ok(0)` if the chunk does not fit in `dest`, but an error if `dest` is
+/// shorter than `BLOSC2_MAX_OVERHEAD` (32) bytes.
 pub fn blosc1_compress(
     clevel: u8,
     doshuffle: u8,
@@ -14367,24 +14379,15 @@ pub(crate) mod tests {
             decompress(&dest[..repeat_len as usize]).unwrap(),
             repeated.repeat(4)
         );
-        let zero_repeat_len =
-            blosc2_chunk_repeatval_c(cparams.clone(), 0, &mut dest, 36, &repeated);
+        // C makes a chunk here that neither library can read.
+        let before = dest.clone();
         assert_eq!(
-            zero_repeat_len,
-            (BLOSC_EXTENDED_HEADER_LENGTH + repeated.len()) as i32
+            blosc2_chunk_repeatval_c(cparams.clone(), 0, &mut dest, 36, &repeated),
+            BLOSC2_ERROR_DATA
         );
-        assert_eq!(
-            &dest[BLOSC_EXTENDED_HEADER_LENGTH..zero_repeat_len as usize],
-            repeated
-        );
-        assert!(matches!(
-            ChunkHeader::read(&dest[..zero_repeat_len as usize]),
-            Err("Invalid special value typesize")
-        ));
-        assert_eq!(
-            decompress(&dest[..zero_repeat_len as usize]),
-            Err("Invalid special value typesize")
-        );
+        assert_eq!(dest, before);
+        assert!(blosc2_chunk_repeatval(0, &repeated).is_err());
+        assert!(blosc2_chunk_repeatval_with_cparams(0, &repeated, &cparams).is_err());
 
         let short_len = (BLOSC_EXTENDED_HEADER_LENGTH - 1) as i32;
         assert_eq!(
