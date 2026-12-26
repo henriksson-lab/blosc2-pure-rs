@@ -786,3 +786,268 @@ fn damaged_chunks_are_not_saved() {
         }
     }
 }
+
+/// Runs of `CHUNK / 4` equal numbers, so that chunks of any version can be told apart.
+fn versioned(version: u32, chunks: u32) -> Vec<u8> {
+    (0..chunks)
+        .flat_map(|idx| (version * chunks + idx).to_le_bytes().repeat(CHUNK / 4))
+        .collect()
+}
+
+fn sparse_with_versions(path: &Path) -> Schunk {
+    let mut schunk = Schunk::new(cparams(), DParams::default());
+    for chunk in versioned(1, 20).chunks(CHUNK) {
+        schunk.append_buffer(chunk).unwrap();
+    }
+    schunk.write_sparse_frame_dir(path).unwrap();
+    Schunk::open(path.to_str().unwrap()).unwrap()
+}
+
+/// Replacing a sparse frame takes two renames, and readers open many files.
+#[test]
+fn sparse_frames_can_be_opened_while_they_are_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    #[cfg(unix)]
+    let paths = {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("frame", &link).unwrap();
+        [path.clone(), link]
+    };
+    #[cfg(not(unix))]
+    let paths = [path.clone(), path.clone()];
+    let mut writer = sparse_with_versions(&path);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for path in &paths {
+            let stop = &stop;
+            scope.spawn(move || {
+                let mut opened = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) || opened == 0 {
+                    let schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+                    let data = schunk.decompress_all().unwrap();
+                    let version = u32::from_le_bytes(data[..4].try_into().unwrap()) / 20;
+                    assert!(data == versioned(version, 20), "a mix of versions");
+                    let lazy = Schunk::open_lazy_frame(path).unwrap();
+                    match lazy.decompress_all() {
+                        Ok(data) => {
+                            let version = u32::from_le_bytes(data[..4].try_into().unwrap()) / 20;
+                            assert!(data == versioned(version, 20), "a mix of versions");
+                        }
+                        Err(err) => assert!(err.contains("rewritten"), "{err}"),
+                    }
+                    opened += 1;
+                }
+            });
+        }
+        let start = Instant::now();
+        let mut version = 1;
+        while start.elapsed() < Duration::from_millis(700) {
+            version += 1;
+            writer.set_slice(0, &versioned(version, 20)).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+static CHANGED_BY_CODEC: std::sync::Mutex<Option<Schunk>> = std::sync::Mutex::new(None);
+
+/// A codec that changes the frame which is just being opened, once.
+#[test]
+fn user_codecs_can_use_the_frame_that_is_being_opened() {
+    use blosc2_pure_rs::codecs::register_codec;
+    const CODEC: u8 = 231;
+    register_codec(
+        CODEC,
+        |_, _, input, output| {
+            output[..8].copy_from_slice(&input[..8]);
+            8
+        },
+        |_, input, output| {
+            let schunk = CHANGED_BY_CODEC.lock().unwrap().take();
+            if let Some(mut schunk) = schunk {
+                schunk.set_slice(0, &versioned(2, 20)).unwrap();
+            }
+            for chunk in output.chunks_mut(8) {
+                chunk.copy_from_slice(&input[..chunk.len()]);
+            }
+            output.len() as i32
+        },
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for lazy in [false, true] {
+        let path = dir.path().join(format!("frame{lazy}"));
+        let mut schunk = sparse_with_versions(&path);
+        let codec = CParams {
+            compcode: CODEC,
+            filters: [0; 6],
+            ..cparams()
+        };
+        let content = b"contents".repeat(1000);
+        schunk
+            .add_vlmetalayer_with_cparams("vl", &content, codec)
+            .unwrap();
+        *CHANGED_BY_CODEC.lock().unwrap() = Some(schunk);
+        let (data, found) = if lazy {
+            let lazy = Schunk::open_lazy_frame(&path).unwrap();
+            let found = lazy.vlmetalayers[0].content.clone();
+            (lazy.decompress_all().unwrap(), found)
+        } else {
+            let schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+            let found = schunk.vlmetalayer("vl").unwrap().to_vec();
+            (schunk.decompress_all().unwrap(), found)
+        };
+        assert!(CHANGED_BY_CODEC.lock().unwrap().is_none());
+        assert!(found == content);
+        let version = u32::from_le_bytes(data[..4].try_into().unwrap()) / 20;
+        assert!(data == versioned(version, 20) && (!lazy || version == 2));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lazy_frames_notice_that_they_were_rewritten() {
+    let changes: [fn(&mut Schunk); 4] = [
+        |schunk| assert!(schunk.insert_buffer(0, &noise(9, CHUNK)).unwrap() > 0),
+        |schunk| schunk.reorder_chunks(&[2, 1, 0]).unwrap(),
+        |schunk| assert!(schunk.update_chunk(0, &noise(8, 2 * CHUNK)).unwrap() > 0),
+        |schunk| schunk.add_vlmetalayer("vl", b"content").unwrap(),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for sparse in [false, true] {
+        for (idx, change) in changes.iter().enumerate() {
+            let path = dir.path().join(format!("frame{sparse}{idx}"));
+            let (mut schunk, mut chunks) = create(&path, sparse);
+            // The first append after opening writes all of the frame.
+            chunks.push(noise(3, CHUNK));
+            schunk.append_buffer(&chunks[2]).unwrap();
+            let lazy = Schunk::open_lazy_frame(&path).unwrap();
+            let mut file = lazy.open_reusable_frame_file().unwrap();
+            let mut bytes = Vec::new();
+            for seed in 0..3 {
+                schunk.append_buffer(&noise(seed, CHUNK)).unwrap();
+                schunk.update_metalayer("fixed", &[seed as u8; 4]).unwrap();
+                assert!(lazy.decompress_all().unwrap() == chunks.concat());
+                assert!(lazy.lazy_chunk(0).is_ok());
+                lazy.compressed_chunk_bytes_into_with_file(0, &mut bytes, file.as_mut())
+                    .unwrap();
+            }
+
+            let mut schunk = Schunk::new(cparams(), DParams::default());
+            schunk.add_metalayer("fixed", b"0000").unwrap();
+            for chunk in &chunks {
+                schunk.append_buffer(chunk).unwrap();
+            }
+            let save = |schunk: &Schunk| match sparse {
+                true => schunk.write_sparse_frame_dir(&path).unwrap(),
+                false => schunk.to_file(path.to_str().unwrap()).unwrap(),
+            };
+            save(&schunk);
+            assert!(lazy.decompress_chunk(0).unwrap_err().contains("rewritten"));
+
+            let lazy = Schunk::open_lazy_frame(&path).unwrap();
+            let mut handle = Schunk::open(path.to_str().unwrap()).unwrap();
+            change(&mut handle);
+            // The inodes of replaced files and directories may be used again.
+            for _ in 0..20 {
+                for err in [
+                    lazy.decompress_chunk(0).unwrap_err(),
+                    lazy.clone().decompress_all().unwrap_err(),
+                    lazy.lazy_chunk(0).unwrap_err(),
+                ] {
+                    assert!(err.contains("rewritten"), "{err}");
+                }
+                // Special chunks are not read from the file.
+                assert_eq!(lazy.decompress_chunk(1).unwrap(), chunks[1]);
+                save(&handle);
+            }
+            if let Some(mut file) = file {
+                // A file that is still open keeps the old frame.
+                let old = Schunk::open_lazy_frame(&path).unwrap();
+                let result =
+                    old.compressed_chunk_bytes_into_with_file(0, &mut bytes, Some(&mut file));
+                assert!(result.unwrap_err().contains("rewritten"));
+            }
+        }
+    }
+}
+
+#[test]
+fn bytes_after_a_chunk_are_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    for sparse in [false, true] {
+        // A stored chunk, one that only has an offset, and a repeated value.
+        for idx in 0..3 {
+            let path = dir.path().join(format!("frame{sparse}{idx}"));
+            let (mut schunk, mut chunks) = create(&path, sparse);
+            for chunk in [7u32.to_le_bytes().repeat(CHUNK / 4), noise(5, CHUNK)] {
+                schunk.append_buffer(&chunk).unwrap();
+                chunks.push(chunk);
+            }
+            schunk.chunks[idx].extend([9; 13]);
+            for seed in 6..8 {
+                chunks.push(noise(seed, CHUNK));
+                schunk.append_buffer(chunks.last().unwrap()).unwrap();
+                check(&schunk, &path, 0, &chunks);
+            }
+            schunk.chunks[idx].extend([9; 13]);
+            assert!(schunk.delete_chunk(3).unwrap() > 0);
+            chunks.remove(3);
+            check(&schunk, &path, 0, &chunks);
+        }
+    }
+}
+
+/// Two frames in one index file, changed at the same time.
+#[test]
+fn sparse_frames_in_one_index_keep_changes_of_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    drop(create(&path, true));
+    let index = path.join("chunks.b2frame");
+    let one = std::fs::read(&index).unwrap();
+    std::fs::write(&index, one.repeat(2)).unwrap();
+    let offsets = [0, one.len() as u64];
+    for step in 0..60u32 {
+        std::thread::scope(|scope| {
+            for offset in offsets {
+                let path = &path;
+                // The length of the frame stays the same.
+                let mut schunk = Schunk::open_frame_at(path, offset).unwrap();
+                scope.spawn(move || {
+                    let content = (step + offset as u32).to_le_bytes();
+                    schunk.update_metalayer("fixed", &content).unwrap();
+                });
+            }
+        });
+        for offset in offsets {
+            let schunk = Schunk::open_frame_at(&path, offset).unwrap();
+            let content = (step + offset as u32).to_le_bytes();
+            assert_eq!(schunk.metalayer("fixed").unwrap(), content, "step {step}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn replaced_frames_keep_their_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let plain = dir.path().join("plain");
+    std::fs::write(&plain, b"").unwrap();
+    let plain_dir = dir.path().join("dir");
+    std::fs::create_dir(&plain_dir).unwrap();
+    for sparse in [false, true] {
+        let path = dir.path().join(format!("frame{sparse}"));
+        let (mut schunk, _) = create(&path, sparse);
+        let expected = if sparse { &plain_dir } else { &plain };
+        assert_eq!(mode(&path), mode(expected));
+        for wanted in [0o700, 0o755, 0o777] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(wanted)).unwrap();
+            schunk.update_chunk(0, &noise(2, CHUNK)).unwrap();
+            assert_eq!(mode(&path), wanted);
+        }
+    }
+}

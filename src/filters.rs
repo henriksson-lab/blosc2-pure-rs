@@ -809,6 +809,22 @@ fn ndmean_blockshape_is_unreadable(meta: u8, blockshape: &[usize]) -> bool {
     }
 }
 
+/// Whether the backward filter may give something else than the input of the forward one.
+///
+/// Registered filters are user code, so nothing is known about them.
+pub(crate) fn filter_can_be_lossy(filter: u8) -> bool {
+    !matches!(
+        filter,
+        BLOSC_NOFILTER
+            | BLOSC_SHUFFLE
+            | BLOSC_BITSHUFFLE
+            | BLOSC_DELTA
+            | BLOSC_FILTER_NDCELL
+            | BLOSC_FILTER_BYTEDELTA
+            | BLOSC_FILTER_BYTEDELTA_BUGGY
+    )
+}
+
 /// Check that the backward filters will accept what the forward filters gave.
 ///
 /// Only matters for chunks that are decoded through the filters: raw chunks and chunks of a
@@ -5204,6 +5220,71 @@ mod tests {
         for blockshape in [[4, 16], [16, 2], [2, 3], [1, 4], [16, 16]] {
             let array = write(blockshape).unwrap();
             assert_eq!(array.to_dense_buffer().unwrap().len(), data.len());
+        }
+    }
+
+    #[cfg(feature = "plugin-ndmean")]
+    #[test]
+    fn test_unreadable_ndmean_is_refused_with_dictionary_vl_blocks_and_updates() {
+        use crate::b2nd::{B2ndArray, B2ndMeta};
+        use crate::compress::{
+            compress, compress_vl_blocks, decompress, replace_aligned_blocks, CParams, DParams,
+        };
+
+        let data: Vec<u8> = (0..6400)
+            .flat_map(|i| ((i / 7 % 50) as f32).to_ne_bytes())
+            .collect();
+        let zeros = vec![0; data.len()];
+        let meta = || B2ndMeta::new(vec![400, 16], vec![400, 16], vec![2, 16], "<f4", 0).unwrap();
+        for compcode in [BLOSC_LZ4, BLOSC_LZ4HC, BLOSC_ZSTD] {
+            for nthreads in [1, 4] {
+                let cparams = CParams {
+                    compcode,
+                    nthreads,
+                    typesize: 4,
+                    blocksize: 128,
+                    use_dict: true,
+                    filters: [0, 0, 0, 0, 0, BLOSC_FILTER_NDMEAN],
+                    filters_meta: [0, 0, 0, 0, 0, 4],
+                    b2nd_metalayer: Some(meta().serialize().unwrap()),
+                    ..Default::default()
+                };
+                let refused = Err(NDMEAN_BLOCKSHAPE_ERROR);
+                assert_eq!(compress(&data, &cparams), refused);
+                let array = B2ndArray::from_dense_buffer(
+                    meta(),
+                    &data,
+                    cparams.clone(),
+                    DParams::default(),
+                );
+                assert_eq!(array.err(), Some(NDMEAN_BLOCKSHAPE_ERROR));
+                // A chunk of zeros is read without the filter.
+                assert_eq!(
+                    decompress(&compress(&zeros, &cparams).unwrap()).unwrap(),
+                    zeros
+                );
+
+                let blocks: Vec<&[u8]> = data.chunks(128).collect();
+                assert_eq!(compress_vl_blocks(&blocks, &cparams), refused);
+
+                // A chunk as C and older versions wrote it.
+                let nofilter = CParams {
+                    filters: [0; BLOSC2_MAX_FILTERS],
+                    filters_meta: [0; BLOSC2_MAX_FILTERS],
+                    use_dict: false,
+                    ..cparams.clone()
+                };
+                let mut chunk = compress(&data, &nofilter).unwrap();
+                chunk[BLOSC2_CHUNK_FILTER_CODES + 5] = BLOSC_FILTER_NDMEAN;
+                chunk[BLOSC2_CHUNK_FILTER_META + 5] = 4;
+                let updated = replace_aligned_blocks(&chunk, 0, &data, &cparams);
+                if compcode == BLOSC_LZ4HC {
+                    // The header says LZ4, so this always asks for a full rewrite.
+                    assert_eq!(updated, Ok(None));
+                } else {
+                    assert_eq!(updated, Err(NDMEAN_BLOCKSHAPE_ERROR));
+                }
+            }
         }
     }
 

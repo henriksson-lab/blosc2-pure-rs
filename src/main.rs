@@ -383,6 +383,12 @@ fn write_lazy_decompressed_chunks<W: Write>(
         if chunk_nbytes > data.len() {
             return Err(io::Error::other("Decompression error.  Error code: -6"));
         }
+        // With another typesize than the chunk has, all parameters get copied.
+        if schunk.cparams.typesize <= BLOSC_MAX_TYPESIZE as i32 {
+            if let Ok((typesize, _)) = compress::chunk_metainfo_flags(&chunk) {
+                dparams.typesize = typesize as i32;
+            }
+        }
         let dsize = compress::decompress_chunk_into_with_dparams(&chunk, &mut data, &dparams)
             .map_err(|_| io::Error::other("Decompression error.  Error code: -1"))?;
         writer.write_all(&data[..dsize])?;

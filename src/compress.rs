@@ -719,20 +719,51 @@ fn uninit_vec(len: usize) -> Vec<u8> {
 }
 
 fn decompression_output_buffer(len: usize, zeroed: bool) -> Result<Vec<u8>, &'static str> {
+    if zeroed && len > 0 {
+        // The system can hand out zeroed pages without writing them. Of a large chunk
+        // often only a few blocks are needed.
+        let layout =
+            std::alloc::Layout::array::<u8>(len).map_err(|_| "Output allocation failed")?;
+        // SAFETY: the size in the layout is `len`, which is not zero.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err("Output allocation failed");
+        }
+        // SAFETY: `ptr` is not null and comes from the global allocator, with the layout
+        // that a `Vec<u8>` of capacity `len` has. All `len` bytes are initialized.
+        return Ok(unsafe { Vec::from_raw_parts(ptr, len, len) });
+    }
     let mut buf = Vec::new();
     buf.try_reserve_exact(len)
         .map_err(|_| "Output allocation failed")?;
-    if zeroed {
-        buf.resize(len, 0);
-    } else {
-        unsafe {
-            // SAFETY: the decompression path writes every byte before exposing
-            // the buffer on success. Callers request zeroed buffers for paths
-            // that may intentionally leave bytes untouched.
-            buf.set_len(len);
-        }
+    unsafe {
+        // SAFETY: the decompression path writes every byte before exposing
+        // the buffer on success. Callers request zeroed buffers for paths
+        // that may intentionally leave bytes untouched.
+        buf.set_len(len);
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+#[test]
+fn test_decompression_output_buffer() {
+    for len in [0, 1, 1000] {
+        let mut buf = decompression_output_buffer(len, true).unwrap();
+        assert_eq!(buf, vec![0; len]);
+        assert_eq!(buf.capacity(), len);
+        buf.extend_from_slice(&[1; 100]);
+        assert_eq!(buf.len(), len + 100);
+        buf.shrink_to_fit();
+        assert_eq!(decompression_output_buffer(len, false).unwrap().len(), len);
+    }
+    for zeroed in [false, true] {
+        assert!(decompression_output_buffer(usize::MAX, zeroed).is_err());
+        // Miri stops when the allocator runs out of memory.
+        if !cfg!(miri) {
+            assert!(decompression_output_buffer(isize::MAX as usize, zeroed).is_err());
+        }
+    }
 }
 
 /// Scratch buffers above this size are freed after use instead of kept for the thread's lifetime.
@@ -948,6 +979,27 @@ fn set_chunk_dparams_typesize(dparams: &mut DParams, header: &ChunkHeader) {
     if header.typesize != 1 || schunk_filter_typesize(dparams.schunk, dparams.typesize).is_none() {
         dparams.typesize = i32::from(header.typesize);
     }
+}
+
+/// Set the typesize for decoding `chunk` in place. Decoding it then does not have to
+/// copy `dparams`, which can hold a large b2nd metalayer.
+pub(crate) fn use_typesize_of_chunk(dparams: &mut DParams, chunk: &[u8]) {
+    // Decoding reports a damaged header.
+    if let Ok(header) = ChunkHeader::read(chunk) {
+        set_chunk_dparams_typesize(dparams, &header);
+    }
+}
+
+/// `dparams` with the typesize for decoding a chunk, copied only if it is another one.
+fn chunk_dparams<'a>(dparams: &'a DParams, header: &ChunkHeader) -> Cow<'a, DParams> {
+    if dparams.typesize == i32::from(header.typesize) {
+        return Cow::Borrowed(dparams);
+    }
+    let mut dparams = Cow::Borrowed(dparams);
+    if header.typesize != 1 || schunk_filter_typesize(dparams.schunk, dparams.typesize).is_none() {
+        set_chunk_dparams_typesize(dparams.to_mut(), header);
+    }
+    dparams
 }
 
 /// Typesize of the owning schunk when it differs from the capped chunk typesize.
@@ -1551,6 +1603,10 @@ pub fn blosc2_vldecompress_ctx_c(
         Ok(maskout) => maskout,
         Err(err) => return blosc2_error_code(err),
     };
+    let dict = match embedded_codec_dictionary(chunk, &header) {
+        Ok(dict) => dict.map(codecs::CodecDict::new),
+        Err(err) => return blosc2_error_code(err),
+    };
     for idx in 0..count {
         let block_size = match vl_block_nbytes(chunk, &header, idx) {
             Ok(size) => size,
@@ -1568,7 +1624,7 @@ pub fn blosc2_vldecompress_ctx_c(
             // claims only size parity and returns deterministic zeroes.
             continue;
         }
-        match decompress_validated_vl_block(chunk, &header, max_bsize, idx, &dparams) {
+        match decompress_validated_vl_block(chunk, &header, max_bsize, idx, dict, &dparams) {
             Ok(block) => {
                 blocks[idx] = block;
             }
@@ -1835,8 +1891,16 @@ fn normalized_typesize(typesize: i32) -> i32 {
 
 /// Cap the typesize to what a chunk header can hold.
 pub(crate) fn normalized_cparams(cparams: &CParams) -> CParams {
-    let mut normalized = cparams.clone();
-    normalized.typesize = normalized_typesize(normalized.typesize);
+    normalized_cparams_cow(cparams).into_owned()
+}
+
+/// [`normalized_cparams`], copied only if the typesize has to change.
+fn normalized_cparams_cow(cparams: &CParams) -> Cow<'_, CParams> {
+    let mut normalized = Cow::Borrowed(cparams);
+    let typesize = normalized_typesize(cparams.typesize);
+    if typesize != cparams.typesize {
+        normalized.to_mut().typesize = typesize;
+    }
     normalized
 }
 
@@ -3436,31 +3500,122 @@ fn filtered_zeros_decode_to_zeros(src: &[u8], cparams: &CParams) -> bool {
 #[derive(Clone, Copy)]
 struct DeltaReference<'a> {
     data: &'a [u8],
-    /// Set when `data` is the prefiltered block 0: whether the prefilter discarded it.
-    prefilter_discarded: Option<bool>,
+    /// The prefiltered block 0, and whether the prefilter discarded it.
+    prefiltered: Option<(&'a [u8], bool)>,
 }
 
 /// Get the reference data for DELTA, or `None` if there is nothing to encode against it.
 ///
 /// The decoder uses its decoded block 0, so with a prefilter this has to be the
-/// prefiltered block. (C takes the raw source, and such chunks decode to wrong data.)
-/// `scratch` holds that block; `apply_prefilter` then takes it from here, so that the
-/// prefilter does not run twice for it.
+/// prefiltered block, and with a lossy filter before DELTA what the decoder makes of it.
+/// (C takes the raw source, and such chunks decode to wrong data.)
+/// `scratch` holds the prefiltered block; `apply_prefilter` then takes it from here, so that
+/// the prefilter does not run twice for it. `decoded` holds the decoded one.
 fn delta_reference_block<'a>(
     src: &'a [u8],
     cparams: &CParams,
     blocksize: usize,
+    schunk_typesize: Option<usize>,
+    filters_can_be_undone: bool,
     scratch: &'a mut Vec<u8>,
+    decoded: &'a mut Vec<u8>,
 ) -> Result<Option<DeltaReference<'a>>, &'static str> {
     if src.len() <= blocksize || delta_filter_slot(&cparams.filters).is_none() {
         return Ok(None);
     }
     let block = &src[..blocksize];
     let block0 = apply_prefilter(cparams, block, 0, blocksize, scratch, 0, false, None)?;
-    Ok(Some(DeltaReference {
-        data: block0.as_ref().map_or(src, |block0| block0.data),
-        prefilter_discarded: block0.map(|block0| block0.skip_filters),
-    }))
+    let prefiltered = block0.map(|block0| (block0.data, block0.skip_filters));
+    let mut data = prefiltered.map_or(src, |(data, _)| data);
+    if filters_can_be_undone && delta_follows_lossy_filter(&cparams.filters) {
+        let typesize = cparams.typesize as usize;
+        *decoded = decoded_delta_reference(&data[..blocksize], cparams, typesize, schunk_typesize)?;
+        data = decoded;
+    }
+    Ok(Some(DeltaReference { data, prefiltered }))
+}
+
+/// Whether the decoded block 0, which DELTA is undone against, can differ from the original.
+fn delta_follows_lossy_filter(filters: &[u8; BLOSC2_MAX_FILTERS]) -> bool {
+    let last_delta = filters.iter().rposition(|&filter| filter == BLOSC_DELTA);
+    last_delta.is_some_and(|slot| {
+        let mut before = filters[..slot].iter();
+        before.any(|&filter| filters::filter_can_be_lossy(filter))
+    })
+}
+
+/// What the decoder makes of `block0`, the first block of a chunk.
+///
+/// Runs all filters forward and backward, so registered ones are called for this block in
+/// addition to the calls that encode it.
+fn decoded_delta_reference(
+    block0: &[u8],
+    cparams: &CParams,
+    typesize: usize,
+    schunk_typesize: Option<usize>,
+) -> Result<Vec<u8>, &'static str> {
+    let bsize = block0.len();
+    let filter_cparams = filter_cparams_context(cparams, bsize as i32);
+    let filter_dparams = filter_dparams_context(&DParams {
+        typesize: cparams.typesize,
+        nchunk: cparams.nchunk,
+        ..DParams::default()
+    });
+    let context = filters::FilterPipelineContext {
+        cparams: Some(&filter_cparams),
+        dparams: None,
+        chunk: filters::FilterChunkContext {
+            schunk: cparams.schunk,
+            nchunk: cparams.nchunk,
+            nblock: 0,
+            block_offset: 0,
+            blocksize: bsize,
+            bsize,
+        },
+        b2nd_metalayer: cparams.b2nd_metalayer.as_deref(),
+        user_data: cparams.prefilter_user_data,
+    };
+    let mut buf1 = vec![0u8; bsize];
+    let mut buf2 = vec![0u8; bsize];
+    let encoded = filters::apply_filter_pipeline_for_compression_with_schunk_typesize(
+        block0,
+        &mut buf1,
+        &mut buf2,
+        &cparams.filters,
+        &cparams.filters_meta,
+        typesize,
+        0,
+        None,
+        Some(context),
+        schunk_typesize,
+    );
+    if encoded == 0 {
+        return Err("Filter pipeline failed");
+    }
+    let decoded = filters::apply_filter_pipeline_for_decompression_with_schunk_typesize(
+        &mut buf1,
+        &mut buf2,
+        bsize,
+        &cparams.filters,
+        &cparams.filters_meta,
+        BLOSC2_VERSION_FORMAT_STABLE,
+        typesize,
+        0,
+        None,
+        encoded,
+        Some(filters::FilterPipelineContext {
+            cparams: None,
+            dparams: Some(&filter_dparams),
+            user_data: 0,
+            ..context
+        }),
+        schunk_typesize,
+    );
+    match decoded {
+        1 => Ok(buf1),
+        2 => Ok(buf2),
+        _ => Err("Filter pipeline failed"),
+    }
 }
 
 struct PrefilteredBlock<'a> {
@@ -3490,9 +3645,9 @@ fn apply_prefilter<'a>(
         cparams.prefilter_output_is_disposable && (discarded || simulate_disposable_zero)
     };
     if let (0, Some(block0)) = (block_start, delta_ref) {
-        if let Some(discarded) = block0.prefilter_discarded {
+        if let Some((data, discarded)) = block0.prefiltered {
             return Ok(Some(PrefilteredBlock {
-                data: block0.data,
+                data,
                 skip_filters: discarded,
                 force_zero_run: force_zero_run(discarded),
             }));
@@ -3596,7 +3751,7 @@ fn compress_pre_filtered_block_with_scratch(
     dont_split: bool,
     typesize: usize,
     is_leftover: bool,
-    dict: Option<&[u8]>,
+    dict: Option<codecs::CodecDict<'_>>,
     block_start: usize,
     blocksize: usize,
     nblock: i32,
@@ -3666,7 +3821,7 @@ fn compress_pre_filtered_block_with_scratch(
         ensure_scratch_len_uninit(result, payload_pos + max_out);
 
         let cbytes = match dict {
-            Some(dict) => codecs::compress_block_with_dict(
+            Some(dict) => codecs::compress_block_with_chunk_dict(
                 cparams.compcode,
                 cparams.clevel,
                 stream_data,
@@ -4025,8 +4180,8 @@ fn compress_chunk_impl(
     let nbytes = src.len() as i32;
     let blocksize = checked_blocksize(cparams, nbytes)? as usize;
     let less_than_an_item = nbytes < cparams.typesize;
-    let normalized_cparams = normalized_cparams(cparams);
-    let cparams = &normalized_cparams;
+    let normalized_cparams = normalized_cparams_cow(cparams);
+    let cparams: &CParams = &normalized_cparams;
 
     // Handle empty input
     if nbytes == 0 {
@@ -4084,8 +4239,9 @@ fn compress_chunk_impl(
     // `pipeline_forward` rotates the source buffer into the pipeline and overwrites it, so
     // later blocks are encoded against a damaged delta reference and the chunk cannot be
     // decoded by either library. Here the source stays intact, at the price of not being
-    // byte-equal to C's (broken) output: the chunk always decodes here, and in C too when
-    // DELTA is the first active filter (C's decoder is wrong for DELTA in later positions).
+    // byte-equal to C's (broken) output: the chunk decodes here, and in C too when DELTA is
+    // the first active filter (C's decoder is wrong for DELTA in later positions). See
+    // `delta_reference_block` for prefilters and for lossy filters before DELTA.
     let table_end = header_len
         .checked_add(bstarts_len)
         .ok_or("Invalid block table size")?;
@@ -4140,10 +4296,33 @@ fn compress_chunk_impl(
             .ok_or("Destination too small")
     };
 
-    let mut delta_ref_scratch = Vec::new();
-    let delta_ref = delta_reference_block(src, cparams, blocksize, &mut delta_ref_scratch)?;
+    // Without this only a raw chunk or a chunk of zeros can be stored.
+    let filters_can_be_undone = filters::check_filters_can_be_undone(
+        &cparams.filters,
+        &cparams.filters_meta,
+        cparams.b2nd_metalayer.as_deref(),
+    );
 
-    if cparams.use_dict && codecs::codec_supports_dict(cparams.compcode) && cparams.clevel > 0 {
+    let mut delta_ref_scratch = Vec::new();
+    let mut delta_ref_decoded = Vec::new();
+    let delta_ref = match delta_reference_block(
+        src,
+        cparams,
+        blocksize,
+        schunk_typesize,
+        filters_can_be_undone.is_ok(),
+        &mut delta_ref_scratch,
+        &mut delta_ref_decoded,
+    ) {
+        Ok(delta_ref) => delta_ref,
+        Err(err) => return raw_or_error(err),
+    };
+
+    if cparams.use_dict
+        && codecs::codec_supports_dict(cparams.compcode)
+        && cparams.clevel > 0
+        && filters_can_be_undone.is_ok()
+    {
         let filtered_blocks = match filtered_blocks_for_dict(
             src,
             cparams,
@@ -4200,6 +4379,7 @@ fn compress_chunk_impl(
             output[output_pos..output_pos + dict.len()].copy_from_slice(&dict);
             output_pos += dict.len();
 
+            let codec_dict = codecs::CodecDict::new(&dict);
             let mut compress_scratch: Vec<u8> = Vec::new();
             for (block_idx, filtered) in filtered_blocks.iter().enumerate() {
                 let block_start = block_idx * blocksize;
@@ -4219,7 +4399,7 @@ fn compress_chunk_impl(
                         dont_split,
                         typesize,
                         is_leftover,
-                        Some(&dict),
+                        Some(codec_dict),
                         block_start,
                         blocksize,
                         block_idx as i32,
@@ -4550,11 +4730,7 @@ fn compress_chunk_impl(
         blosc2_flags |= BLOSC2_SPECIAL_ZERO << 4;
         output_pos = header_len;
     } else {
-        filters::check_filters_can_be_undone(
-            &cparams.filters,
-            &cparams.filters_meta,
-            cparams.b2nd_metalayer.as_deref(),
-        )?;
+        filters_can_be_undone?;
     }
 
     let header = ChunkHeader {
@@ -4717,12 +4893,12 @@ fn compress_filtered_vl_block(
     cparams: &CParams,
     max_blocksize: usize,
     block_idx: i32,
-    dict: Option<&[u8]>,
+    dict: Option<codecs::CodecDict<'_>>,
 ) -> Result<Vec<u8>, &'static str> {
     let max_out = filtered.len() + (filtered.len() / 255) + 32;
     let mut compressed = vec![0u8; max_out];
     let cbytes = match dict {
-        Some(dict) => codecs::compress_block_with_dict(
+        Some(dict) => codecs::compress_block_with_chunk_dict(
             cparams.compcode,
             cparams.clevel,
             filtered,
@@ -4875,7 +5051,7 @@ fn compress_vl_blocks_with_output_limit(
             &zstd_sample_sizes,
         )
     });
-    let dict = dict.as_deref();
+    let dict = dict.as_deref().map(codecs::CodecDict::new);
 
     let pool = thread_pool_for_jobs(cparams.nthreads, blocks.len()).map(|(pool, _)| pool);
     let compressed_blocks: Vec<Vec<u8>> = match (filtered_blocks.as_ref(), dict, pool) {
@@ -4961,12 +5137,19 @@ fn compress_vl_blocks_with_output_limit(
     }
     check_output_budget(total_cbytes, output_limit)?;
 
+    // Every VL block is decoded through the filters, also if the codec did not shrink it.
+    filters::check_filters_can_be_undone(
+        &cparams.filters,
+        &cparams.filters_meta,
+        cparams.b2nd_metalayer.as_deref(),
+    )?;
+
     let mut output = vec![0u8; total_cbytes];
     let mut output_pos = header_len + bstarts_len;
     if let Some(dict) = dict {
         output[output_pos..output_pos + 4].copy_from_slice(&(dict.len() as i32).to_le_bytes());
         output_pos += 4;
-        output[output_pos..output_pos + dict.len()].copy_from_slice(dict);
+        output[output_pos..output_pos + dict.len()].copy_from_slice(dict.bytes());
         output_pos += dict.len();
     }
     for (idx, block) in compressed_blocks.iter().enumerate() {
@@ -5009,7 +5192,7 @@ fn decompress_block_data(
     is_leftover: bool,
     header: &ChunkHeader,
     dref: Option<&[u8]>,
-    dict: Option<&[u8]>,
+    dict: Option<codecs::CodecDict<'_>>,
     dparams: &DParams,
     block_limits: Option<&[usize]>,
 ) -> Result<Vec<u8>, &'static str> {
@@ -5105,7 +5288,7 @@ fn decompress_block_data(
             let cdata = &chunk[src_pos..block_end];
             let codec_dparams = codec_dparams_context(dparams);
             let dsize = match dict {
-                Some(dict) => codecs::decompress_block_with_dict(
+                Some(dict) => codecs::decompress_block_with_chunk_dict(
                     compcode,
                     cdata,
                     &mut buf1[dest_start..dest_start + neblock],
@@ -5206,7 +5389,7 @@ fn decompress_block_into(
     is_leftover: bool,
     header: &ChunkHeader,
     dref: Option<&[u8]>,
-    dict: Option<&[u8]>,
+    dict: Option<codecs::CodecDict<'_>>,
     dparams: &DParams,
     scratch1: &mut [u8],
     scratch2: &mut [u8],
@@ -5307,9 +5490,14 @@ fn decompress_block_into(
                 return Err("Chunk truncated reading compressed block");
             }
             let cdata = &chunk[src_pos..block_end];
+            if !filters_are_noop && !supported_core_or_static_codec(compcode) {
+                // A registered codec may claim more bytes than it wrote; do not give it
+                // what an earlier chunk left in the scratch buffer.
+                filtered[dest_start..dest_start + neblock].fill(0);
+            }
             let codec_dparams = codec_dparams_context(dparams);
             let dsize = match dict {
-                Some(dict) => codecs::decompress_block_with_dict(
+                Some(dict) => codecs::decompress_block_with_chunk_dict(
                     compcode,
                     cdata,
                     &mut filtered[dest_start..dest_start + neblock],
@@ -5905,7 +6093,8 @@ pub(crate) fn decompress_vl_block_with_dparams(
         return Err("Chunk does not use VL-blocks");
     }
     let max_bsize = validate_vl_layout(chunk, &header)?;
-    decompress_validated_vl_block(chunk, &header, max_bsize, nblock, dparams)
+    let dict = embedded_codec_dictionary(chunk, &header)?.map(codecs::CodecDict::new);
+    decompress_validated_vl_block(chunk, &header, max_bsize, nblock, dict, dparams)
 }
 
 /// Decompress one block of a VL-block chunk whose layout has been validated.
@@ -5917,6 +6106,7 @@ fn decompress_validated_vl_block(
     header: &ChunkHeader,
     max_bsize: usize,
     nblock: usize,
+    dict: Option<codecs::CodecDict<'_>>,
     dparams: &DParams,
 ) -> Result<Vec<u8>, &'static str> {
     let nblocks = header.blocksize as usize;
@@ -5935,7 +6125,6 @@ fn decompress_validated_vl_block(
 
     let payload = &span[4..];
     let typesize = header.typesize as usize;
-    let dict = embedded_codec_dictionary(chunk, header)?;
 
     let mut filtered = vec![0u8; bsize];
     if payload.len() == bsize {
@@ -5943,9 +6132,12 @@ fn decompress_validated_vl_block(
     } else {
         let codec_dparams = codec_dparams_context(dparams);
         let dsize = match dict {
-            Some(dict) => {
-                codecs::decompress_block_with_dict(header.compcode(), payload, &mut filtered, dict)
-            }
+            Some(dict) => codecs::decompress_block_with_chunk_dict(
+                header.compcode(),
+                payload,
+                &mut filtered,
+                dict,
+            ),
             None => codecs::decompress_block_with_context(
                 header.compcode(),
                 header.compcode_meta,
@@ -6048,8 +6240,11 @@ fn decompress_vl_blocks_with_dparams(
     let mut normalized_dparams = dparams.clone();
     set_chunk_dparams_typesize(&mut normalized_dparams, &header);
     let dparams = &normalized_dparams;
+    let dict = embedded_codec_dictionary(chunk, &header)?.map(codecs::CodecDict::new);
     (0..nblocks)
-        .map(|nblock| decompress_validated_vl_block(chunk, &header, max_bsize, nblock, dparams))
+        .map(|nblock| {
+            decompress_validated_vl_block(chunk, &header, max_bsize, nblock, dict, dparams)
+        })
         .collect()
 }
 
@@ -6139,7 +6334,7 @@ pub fn get_items_with_dparams(
         return Err("Item range out of bounds");
     }
 
-    let dict = embedded_codec_dictionary(chunk, &header)?;
+    let dict = embedded_codec_dictionary(chunk, &header)?.map(codecs::CodecDict::new);
     let has_delta = header.filters.contains(&BLOSC_DELTA);
     let mut effective_dparams = dparams.clone();
     set_chunk_dparams_typesize(&mut effective_dparams, &header);
@@ -6451,6 +6646,12 @@ pub fn replace_aligned_blocks(
         return Ok(None);
     }
     validate_cparams(cparams, nbytes)?;
+    // Such a chunk cannot be read, not even to store it in another way.
+    filters::check_filters_can_be_undone(
+        &cparams.filters,
+        &cparams.filters_meta,
+        cparams.b2nd_metalayer.as_deref(),
+    )?;
 
     let has_delta = header.filters.contains(&BLOSC_DELTA);
     if has_delta && first_block == 0 {
@@ -6460,7 +6661,7 @@ pub fn replace_aligned_blocks(
         }
     }
 
-    let dict = embedded_codec_dictionary(chunk, &header)?;
+    let dict = embedded_codec_dictionary(chunk, &header)?.map(codecs::CodecDict::new);
     let table_end = header_len
         .checked_add(nblocks.checked_mul(4).ok_or("Invalid block table size")?)
         .ok_or("Invalid block table size")?;
@@ -6497,7 +6698,23 @@ pub fn replace_aligned_blocks(
         None
     };
     let delta_ref = if has_delta && first_block == 0 {
-        Some(data[..blocksize.min(data.len())].to_vec())
+        let block0 = &data[..blocksize.min(data.len())];
+        if nblocks > 1 && delta_follows_lossy_filter(&header.filters) {
+            match decoded_delta_reference(
+                block0,
+                cparams,
+                header.typesize as usize,
+                schunk_filter_typesize(cparams.schunk, cparams.typesize),
+            ) {
+                Ok(decoded) => Some(decoded),
+                Err(err) if failure_is_stored_raw(err, cparams, nbytes, nblocks) => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            Some(block0.to_vec())
+        }
     } else {
         old_delta_ref.clone()
     };
@@ -6650,7 +6867,7 @@ pub fn replace_aligned_blocks(
         let data = decompress_chunk_with_dparams(&output, &block_dparams)?;
         return Ok(Some(memcpy_chunk(
             &data,
-            &normalized_cparams(cparams),
+            &normalized_cparams_cow(cparams),
             blocksize,
         )));
     }
@@ -7432,9 +7649,8 @@ fn decompress_chunk_into_with_header(
     dest: &mut [u8],
     dparams: &DParams,
 ) -> Result<usize, &'static str> {
-    let mut normalized_dparams = dparams.clone();
-    set_chunk_dparams_typesize(&mut normalized_dparams, header);
-    let dparams = &normalized_dparams;
+    let normalized_dparams = chunk_dparams(dparams, header);
+    let dparams: &DParams = &normalized_dparams;
     let nbytes = header.nbytes as usize;
     if dest.len() < nbytes {
         return Err("Destination too small");
@@ -7447,6 +7663,7 @@ fn decompress_chunk_into_with_header(
     if header.vl_blocks() {
         let nblocks = header.blocksize as usize;
         let maskout = validated_block_maskout(dparams, nblocks)?;
+        let dict = embedded_codec_dictionary(chunk, header)?.map(codecs::CodecDict::new);
         let mut output_len = 0usize;
         for nblock in 0..nblocks {
             let bsize = vl_block_nbytes(chunk, header, nblock)?;
@@ -7465,6 +7682,7 @@ fn decompress_chunk_into_with_header(
                 header,
                 layout.max_vl_block_nbytes,
                 nblock,
+                dict,
                 dparams,
             )?;
             if block.len() != bsize {
@@ -7582,7 +7800,7 @@ fn decompress_chunk_into_with_header(
         return Err("Chunk too small for memcpyed data");
     }
 
-    let dict = embedded_codec_dictionary(chunk, header)?;
+    let dict = embedded_codec_dictionary(chunk, header)?.map(codecs::CodecDict::new);
     let filters_are_noop = filters_effectively_noop(
         &header.filters,
         &header.filters_meta,
@@ -12057,6 +12275,161 @@ pub(crate) mod tests {
                 assert_eq!(chunk.len(), BLOSC_EXTENDED_HEADER_LENGTH);
             }
         }
+    }
+
+    #[cfg(all(feature = "plugin-ndmean", feature = "plugin-int-trunc"))]
+    #[test]
+    fn test_delta_after_a_lossy_filter_uses_the_decoded_reference() {
+        // Keeps the high four bits, and loses the rest only when undone.
+        fn forward(_: u8, _: usize, _: usize, src: &[u8], out: &mut [u8]) {
+            out.copy_from_slice(src);
+        }
+        fn backward(_: u8, _: usize, _: usize, src: &[u8], out: &mut [u8]) {
+            out.iter_mut().zip(src).for_each(|(o, i)| *o = i & 0xf0);
+        }
+        filters::register_filter(223, forward, backward).unwrap();
+
+        let meta = crate::b2nd::B2ndMeta::new(vec![64; 2], vec![64; 2], vec![16; 2], "<f4", 0);
+        // Only block 0, a row of 16 items repeated, is not constant.
+        let item = |i: i32| {
+            if i < 256 {
+                (i % 16 * 7919 % 2001) as f32 / 1e3 - 1.0
+            } else {
+                1000.0
+            }
+        };
+        let data: Vec<u8> = (0..4096).flat_map(|i| item(i).to_le_bytes()).collect();
+        let base = CParams {
+            typesize: 4,
+            blocksize: 1024,
+            b2nd_metalayer: Some(meta.unwrap().serialize().unwrap()),
+            ..Default::default()
+        };
+        let read = |chunk: &[u8]| {
+            let dparams = DParams {
+                b2nd_metalayer: base.b2nd_metalayer.clone(),
+                ..Default::default()
+            };
+            decompress_with_dparams(chunk, &dparams).unwrap()
+        };
+        let mut used_dict = false;
+        for (lossy, filter_meta) in [
+            (BLOSC_FILTER_NDMEAN, 4),
+            (BLOSC_TRUNC_PREC, 10),
+            (BLOSC_FILTER_INT_TRUNC, 20),
+            (223, 0),
+        ] {
+            for (nthreads, use_dict, prefilter) in [
+                (1, false, None),
+                (4, false, None),
+                (1, true, None),
+                (1, false, Some(xor_prefilter as PrefilterFn)),
+                (4, true, Some(xor_prefilter as PrefilterFn)),
+            ] {
+                let without_delta = CParams {
+                    compcode: BLOSC_LZ4,
+                    nthreads,
+                    use_dict,
+                    prefilter,
+                    filters: [0, 0, 0, 0, 0, lossy],
+                    filters_meta: [0, 0, 0, 0, 0, filter_meta],
+                    ..base.clone()
+                };
+                let expected = read(&compress(&data, &without_delta).unwrap());
+                for last in [BLOSC_NOFILTER, BLOSC_SHUFFLE] {
+                    let cparams = CParams {
+                        filters: [0, 0, 0, lossy, BLOSC_DELTA, last],
+                        filters_meta: [0, 0, 0, filter_meta, 0, 0],
+                        ..without_delta.clone()
+                    };
+                    let chunk = compress(&data, &cparams).unwrap();
+                    let header = ChunkHeader::read(&chunk).unwrap();
+                    used_dict |= header.use_dict();
+                    assert!(!header.memcpyed());
+                    let same = read(&chunk) == expected;
+                    assert!(same, "{lossy} {nthreads} {use_dict} {last}");
+
+                    if prefilter.is_none() {
+                        // Replace everything, block 0 included, and then only a part.
+                        let old = compress(&vec![3; data.len()], &cparams).unwrap();
+                        assert!(!ChunkHeader::read(&old).unwrap().memcpyed());
+                        let updated = replace_aligned_blocks(&old, 0, &data, &cparams);
+                        let updated = updated.unwrap().unwrap();
+                        assert!(!ChunkHeader::read(&updated).unwrap().memcpyed());
+                        assert!(read(&updated) == expected, "{lossy} {use_dict} {last}");
+                        let part =
+                            replace_aligned_blocks(&updated, 2048, &data[2048..4096], &cparams);
+                        let part = read(&part.unwrap().unwrap());
+                        assert!(part == expected, "{lossy} {use_dict} {last}");
+                    }
+                }
+            }
+        }
+        assert!(used_dict);
+    }
+
+    #[test]
+    fn test_delta_after_a_filter_that_cannot_be_undone_is_refused() {
+        fn forward(_: &mut filters::FilterCallbackContext<'_>, src: &[u8], out: &mut [u8]) -> i32 {
+            out.copy_from_slice(src);
+            0
+        }
+        fn backward(_: &mut filters::FilterCallbackContext<'_>, _: &[u8], _: &mut [u8]) -> i32 {
+            -1
+        }
+        filters::register_context_filter(222, forward, backward).unwrap();
+        let mut data = vec![5u8; 10_000];
+        let old_data = data.clone();
+        data[..100].fill(7);
+        for nthreads in [1, 4] {
+            for use_dict in [false, true] {
+                let cparams = CParams {
+                    compcode: BLOSC_LZ4,
+                    typesize: 4,
+                    blocksize: 1000,
+                    nthreads,
+                    use_dict,
+                    filters: [0, 0, 0, 0, 222, BLOSC_DELTA],
+                    ..Default::default()
+                };
+                assert_eq!(compress(&data, &cparams), Err("Filter pipeline failed"));
+                let nofilter = CParams {
+                    filters: [0; BLOSC2_MAX_FILTERS],
+                    ..cparams.clone()
+                };
+                let mut old = compress(&old_data, &nofilter).unwrap();
+                old[BLOSC2_CHUNK_FILTER_CODES..][..6].copy_from_slice(&cparams.filters);
+                let updated = replace_aligned_blocks(&old, 0, &data, &cparams);
+                assert_eq!(updated, Err("Filter pipeline failed"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_registered_codec_does_not_get_old_scratch_bytes() {
+        fn encode(_: u8, _: u8, _: &[u8], out: &mut [u8]) -> i32 {
+            out[..4].fill(1);
+            4
+        }
+        fn decode(_: u8, _: &[u8], out: &mut [u8]) -> i32 {
+            out.len() as i32
+        }
+        codecs::register_codec(232, encode, decode).unwrap();
+        let secret = noisy_bytes(4096);
+        let mut cparams = CParams {
+            compcode: BLOSC_LZ4,
+            typesize: 4,
+            blocksize: 1024,
+            splitmode: BLOSC_NEVER_SPLIT,
+            ..Default::default()
+        };
+        let other = compress(&secret, &cparams).unwrap();
+        assert!(!ChunkHeader::read(&other).unwrap().memcpyed());
+        cparams.compcode = 232;
+        let chunk = compress(&secret, &cparams).unwrap();
+        assert!(!ChunkHeader::read(&chunk).unwrap().memcpyed());
+        assert_eq!(decompress(&other).unwrap(), secret);
+        assert_eq!(decompress(&chunk).unwrap(), vec![0; 4096]);
     }
 
     #[test]

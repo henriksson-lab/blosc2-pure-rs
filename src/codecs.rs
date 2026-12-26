@@ -15,6 +15,7 @@ use crate::constants::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 #[cfg(feature = "plugin-zfp")]
 use zfp_rs::{
@@ -542,9 +543,10 @@ thread_local! {
     static LZ4_STREAM: RefCell<Option<Lz4Stream>> = const { RefCell::new(None) };
     static LZ4HC_STREAM: RefCell<Option<Lz4hcStream>> = const { RefCell::new(None) };
     static ZSTD_CCTX: RefCell<Option<Box<ZSTD_CCtx>>> = const { RefCell::new(None) };
-    // Cache one prepared dictionary per worker across blocks of the same chunk.
-    static ZSTD_CDICT: RefCell<Option<(Vec<u8>, Box<ZSTD_CDict>)>> = const { RefCell::new(None) };
-    static ZSTD_DDICT: RefCell<Option<Box<ZSTD_DDict>>> = const { RefCell::new(None) };
+    // Cache one prepared dictionary per worker across blocks of the same chunk, with the
+    // `CodecDict::id` it was last used for.
+    static ZSTD_CDICT: RefCell<Option<CachedCDict>> = const { RefCell::new(None) };
+    static ZSTD_DDICT: RefCell<Option<(u64, Box<ZSTD_DDict>)>> = const { RefCell::new(None) };
     static ZSTD_DICT_DCTX: RefCell<Box<ZSTD_DCtx>> = RefCell::new(ZSTD_createDCtx());
     static ZSTD_DCTX: RefCell<Box<ZSTD_DCtx>> = RefCell::new(ZSTD_createDCtx());
 }
@@ -1175,6 +1177,37 @@ pub fn registered_codec_code(name: &str) -> Option<u8> {
         .find_map(|&code| (codecs.get(&code)?.name == Some(name)).then_some(code))
 }
 
+/// The `CodecDict::id`, the dictionary bytes and the prepared dictionary.
+type CachedCDict = (u64, Vec<u8>, Box<ZSTD_CDict>);
+
+/// A dictionary for all blocks of a chunk.
+///
+/// The `id` is unique for each call of [`CodecDict::new`], so that a worker has to compare
+/// the dictionary with its cached one only once per chunk, not for every block.
+#[derive(Clone, Copy)]
+pub(crate) struct CodecDict<'a> {
+    bytes: &'a [u8],
+    id: u64,
+}
+
+impl<'a> CodecDict<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        CodecDict {
+            bytes,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
 /// Returns `true` if `compcode` supports compression and decompression
 /// using a preset dictionary (currently LZ4, LZ4HC and Zstd).
 pub fn codec_supports_dict(compcode: u8) -> bool {
@@ -1282,9 +1315,20 @@ pub fn compress_block_with_dict(
     dest: &mut [u8],
     dict: &[u8],
 ) -> i32 {
+    compress_block_with_chunk_dict(compcode, clevel, src, dest, CodecDict::new(dict))
+}
+
+/// [`compress_block_with_dict`] for many blocks with the same dictionary.
+pub(crate) fn compress_block_with_chunk_dict(
+    compcode: u8,
+    clevel: u8,
+    src: &[u8],
+    dest: &mut [u8],
+    dict: CodecDict<'_>,
+) -> i32 {
     match compcode {
-        BLOSC_LZ4 => lz4_compress_with_dict(clevel, src, dest, dict),
-        BLOSC_LZ4HC => lz4hc_compress_with_dict(clevel, src, dest, dict),
+        BLOSC_LZ4 => lz4_compress_with_dict(clevel, src, dest, dict.bytes),
+        BLOSC_LZ4HC => lz4hc_compress_with_dict(clevel, src, dest, dict.bytes),
         BLOSC_ZSTD => zstd_compress_with_dict(src, dest, clevel, dict),
         _ => compress_block(compcode, clevel, src, dest),
     }
@@ -1397,8 +1441,18 @@ fn normalize_user_decompress_result(result: i32, dest_len: usize) -> i32 {
 ///
 /// Returns 0 for codecs that do not support dictionary decompression.
 pub fn decompress_block_with_dict(compcode: u8, src: &[u8], dest: &mut [u8], dict: &[u8]) -> i32 {
+    decompress_block_with_chunk_dict(compcode, src, dest, CodecDict::new(dict))
+}
+
+/// [`decompress_block_with_dict`] for many blocks with the same dictionary.
+pub(crate) fn decompress_block_with_chunk_dict(
+    compcode: u8,
+    src: &[u8],
+    dest: &mut [u8],
+    dict: CodecDict<'_>,
+) -> i32 {
     match compcode {
-        BLOSC_LZ4 | BLOSC_LZ4HC => lz4_decompress_with_dict(src, dest, dict),
+        BLOSC_LZ4 | BLOSC_LZ4HC => lz4_decompress_with_dict(src, dest, dict.bytes),
         BLOSC_ZSTD => zstd_decompress_with_dict(src, dest, dict),
         _ => 0,
     }
@@ -1699,7 +1753,7 @@ fn zstd_compress(src: &[u8], dest: &mut [u8], clevel: u8) -> i32 {
 }
 
 /// Zstd compression of a single block, seeded with a preset dictionary.
-fn zstd_compress_with_dict(src: &[u8], dest: &mut [u8], _clevel: u8, dict: &[u8]) -> i32 {
+fn zstd_compress_with_dict(src: &[u8], dest: &mut [u8], _clevel: u8, dict: CodecDict<'_>) -> i32 {
     let n = ZSTD_CCTX.with(|slot| -> Option<usize> {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
@@ -1709,15 +1763,16 @@ fn zstd_compress_with_dict(src: &[u8], dest: &mut [u8], _clevel: u8, dict: &[u8]
         // C-Blosc2 prepares dictionaries at level 1 regardless of the chunk level.
         ZSTD_CDICT.with(|cache| {
             let mut cached = cache.borrow_mut();
-            if let Some((bytes, cdict)) = cached.as_ref() {
-                if bytes == dict {
+            if let Some((id, bytes, cdict)) = cached.as_mut() {
+                if *id == dict.id || bytes == dict.bytes {
+                    *id = dict.id;
                     return Some(ZSTD_compress_usingCDict(cctx, dest, src, cdict));
                 }
             }
-            let cdict = ZSTD_createCDict(dict, 1)?;
+            let cdict = ZSTD_createCDict(dict.bytes, 1)?;
             let n = ZSTD_compress_usingCDict(cctx, dest, src, &cdict);
             if dict.len() <= BLOSC2_MAXDICTSIZE {
-                *cached = Some((dict.to_vec(), cdict));
+                *cached = Some((dict.id, dict.bytes.to_vec(), cdict));
             }
             Some(n)
         })
@@ -1732,17 +1787,17 @@ fn zstd_decompress(src: &[u8], dest: &mut [u8]) -> i32 {
 }
 
 /// Decompress a zstd block that was compressed with the given preset dictionary.
-fn zstd_decompress_with_dict(src: &[u8], dest: &mut [u8], dict: &[u8]) -> i32 {
+fn zstd_decompress_with_dict(src: &[u8], dest: &mut [u8], dict: CodecDict<'_>) -> i32 {
     let n = ZSTD_DDICT.with(|cache| {
         let mut cached = cache.borrow_mut();
         // Compare the bytes: another chunk's dictionary may have the same address and length.
-        if !cached
-            .as_ref()
-            .is_some_and(|ddict| ZSTD_DDict_dictContent(ddict) == dict)
-        {
-            *cached = ZSTD_createDDict(dict);
+        match cached.as_mut() {
+            Some((id, ddict)) if *id == dict.id || ZSTD_DDict_dictContent(ddict) == dict.bytes => {
+                *id = dict.id;
+            }
+            _ => *cached = ZSTD_createDDict(dict.bytes).map(|ddict| (dict.id, ddict)),
         }
-        let ddict = cached.as_ref()?;
+        let (_, ddict) = cached.as_ref()?;
         let n = ZSTD_DICT_DCTX
             .with(|slot| ZSTD_decompress_usingDDict(&mut slot.borrow_mut(), dest, src, ddict));
         if dict.len() > BLOSC2_MAXDICTSIZE {
@@ -2980,12 +3035,16 @@ mod tests {
         let dict = b"payload dictionary payload dictionary";
         let data = b"dictionary payload";
         let mut compressed = vec![0; 128];
-        let cbytes = zstd_compress_with_dict(data, &mut compressed, 5, dict);
+        let cbytes = zstd_compress_with_dict(data, &mut compressed, 5, CodecDict::new(dict));
         assert!(cbytes > 0);
 
         let mut decoded = vec![0xaa; data.len() + 8];
         assert_eq!(
-            zstd_decompress_with_dict(&compressed[..cbytes as usize], &mut decoded, dict),
+            zstd_decompress_with_dict(
+                &compressed[..cbytes as usize],
+                &mut decoded,
+                CodecDict::new(dict)
+            ),
             data.len() as i32
         );
         assert_eq!(&decoded[..data.len()], data);
@@ -3002,7 +3061,7 @@ mod tests {
         let blocks = dicts.each_ref().map(|dict| {
             let data = dict[100..400].to_vec();
             let mut compressed = vec![0; 1024];
-            let cbytes = zstd_compress_with_dict(&data, &mut compressed, 5, dict);
+            let cbytes = zstd_compress_with_dict(&data, &mut compressed, 5, CodecDict::new(dict));
             assert!(cbytes > 0 && cbytes < 100);
             compressed.truncate(cbytes as usize);
             (data, compressed)
@@ -3013,7 +3072,7 @@ mod tests {
             let (data, compressed) = &blocks[idx];
             let mut decoded = vec![0; data.len()];
             assert_eq!(
-                zstd_decompress_with_dict(compressed, &mut decoded, &shared),
+                zstd_decompress_with_dict(compressed, &mut decoded, CodecDict::new(&shared)),
                 data.len() as i32
             );
             assert_eq!(&decoded, data);
@@ -4810,14 +4869,52 @@ mod tests {
                 *byte = (state >> 24) as u8;
             }
             let data = &dict[2048..3072];
-            let size = zstd_compress_with_dict(data, &mut encoded, 5, &dict);
+            let size = zstd_compress_with_dict(data, &mut encoded, 5, CodecDict::new(&dict));
             assert!(size > 0 && size < data.len() as i32);
             assert_eq!(
-                zstd_decompress_with_dict(&encoded[..size as usize], &mut decoded, &dict),
+                zstd_decompress_with_dict(
+                    &encoded[..size as usize],
+                    &mut decoded,
+                    CodecDict::new(&dict)
+                ),
                 data.len() as i32
             );
             assert_eq!(decoded, data);
         }
+    }
+
+    #[test]
+    fn zstd_dictionary_is_compared_once_per_chunk() {
+        let data = b"the quick brown fox jumps over the lazy dog".repeat(20);
+        let bytes = data[..300].to_vec();
+        let dict = CodecDict::new(&bytes);
+        let mut encoded = vec![0; data.len() + 1024];
+        let size = zstd_compress_with_dict(&data, &mut encoded, 5, dict) as usize;
+        let with_dict = encoded[..size].to_vec();
+        let mut decoded = vec![0; data.len()];
+        let decoded_len = zstd_decompress_with_dict(&with_dict, &mut decoded, dict);
+        assert_eq!(decoded_len as usize, data.len());
+
+        // With the same ID the cached dictionary is used without looking at these bytes.
+        let other = vec![9; 300];
+        let same_id = CodecDict {
+            bytes: &other,
+            id: dict.id,
+        };
+        let size = zstd_compress_with_dict(&data, &mut encoded, 5, same_id) as usize;
+        assert_eq!(encoded[..size], with_dict);
+        decoded.fill(0);
+        zstd_decompress_with_dict(&with_dict, &mut decoded, same_id);
+        assert_eq!(decoded, data);
+
+        // Another chunk gets another ID, so its dictionary is looked at.
+        let next = CodecDict::new(&other);
+        assert_ne!(next.id, dict.id);
+        decoded.fill(0);
+        zstd_decompress_with_dict(&with_dict, &mut decoded, next);
+        assert_ne!(decoded, data);
+        zstd_decompress_with_dict(&with_dict, &mut decoded, CodecDict::new(&bytes));
+        assert_eq!(decoded, data);
     }
 
     #[test]
@@ -4833,8 +4930,8 @@ mod tests {
         let mut buf1 = vec![0u8; data.len() + 1024];
         let mut buf9 = vec![0u8; data.len() + 1024];
 
-        let csize1 = zstd_compress_with_dict(&data, &mut buf1, 1, &dict);
-        let csize9 = zstd_compress_with_dict(&data, &mut buf9, 9, &dict);
+        let csize1 = zstd_compress_with_dict(&data, &mut buf1, 1, CodecDict::new(&dict));
+        let csize9 = zstd_compress_with_dict(&data, &mut buf9, 9, CodecDict::new(&dict));
 
         assert!(
             csize1 > 0 && csize9 > 0,
@@ -4847,7 +4944,11 @@ mod tests {
         assert_eq!(&buf9[..csize9 as usize], &buf1[..csize1 as usize]);
 
         let mut restored = vec![0; data.len()];
-        let dsize = zstd_decompress_with_dict(&buf9[..csize9 as usize], &mut restored, &dict);
+        let dsize = zstd_decompress_with_dict(
+            &buf9[..csize9 as usize],
+            &mut restored,
+            CodecDict::new(&dict),
+        );
         assert_eq!(dsize as usize, data.len());
         assert_eq!(restored, data);
     }
