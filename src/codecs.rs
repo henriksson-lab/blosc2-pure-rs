@@ -552,6 +552,9 @@ thread_local! {
     static ZSTD_DDICT: RefCell<Option<(u64, Box<ZSTD_DDict>)>> = const { RefCell::new(None) };
     static ZSTD_DICT_DCTX: RefCell<Box<ZSTD_DCtx>> = RefCell::new(ZSTD_createDCtx());
     static ZSTD_DCTX: RefCell<Box<ZSTD_DCtx>> = RefCell::new(ZSTD_createDCtx());
+    /// With the level that it was made for.
+    static ZLIB_COMPRESS: RefCell<Option<(u8, flate2::Compress)>> = const { RefCell::new(None) };
+    static ZLIB_DECOMPRESS: RefCell<Option<flate2::Decompress>> = const { RefCell::new(None) };
 }
 
 /// Lazily-initialized registry of user-defined codecs, keyed by codec ID.
@@ -1679,20 +1682,34 @@ fn lz4_decompress_with_dict(src: &[u8], dest: &mut [u8], dict: &[u8]) -> i32 {
 fn zlib_compress(src: &[u8], dest: &mut [u8], clevel: u8) -> i32 {
     use flate2::Compression;
 
-    // Use compress directly into dest buffer via flate2's low-level API
-    let level = Compression::new(clevel.min(9) as u32);
-    let mut compress = flate2::Compress::new(level, true);
+    let clevel = clevel.min(9);
+    ZLIB_COMPRESS.with_borrow_mut(|slot| {
+        // The state is large next to a small block, so use it again for the next one, but
+        // only after a finished stream: zlib-rs 0.6 does not reset all of it otherwise.
+        let mut compress = match slot.take() {
+            Some((level, mut compress)) if level == clevel => {
+                compress.reset();
+                compress
+            }
+            _ => flate2::Compress::new(Compression::new(clevel.into()), true),
+        };
 
-    let status = compress.compress(src, dest, flate2::FlushCompress::Finish);
+        // Use compress directly into dest buffer via flate2's low-level API
+        let status = compress.compress(src, dest, flate2::FlushCompress::Finish);
 
-    match status {
-        Ok(flate2::Status::StreamEnd) => compress.total_out() as i32,
-        Ok(flate2::Status::Ok | flate2::Status::BufError) => {
-            // Output buffer too small or incomplete
-            0
+        match status {
+            Ok(flate2::Status::StreamEnd) => {
+                let written = compress.total_out() as i32;
+                *slot = Some((clevel, compress));
+                written
+            }
+            Ok(flate2::Status::Ok | flate2::Status::BufError) => {
+                // Output buffer too small or incomplete
+                0
+            }
+            Err(_) => 0,
         }
-        Err(_) => 0,
-    }
+    })
 }
 
 /// Decompress a single zlib-encoded block.
@@ -1700,12 +1717,25 @@ fn zlib_decompress(src: &[u8], dest: &mut [u8]) -> i32 {
     use flate2::Decompress;
     use flate2::FlushDecompress;
 
-    let mut decompress = Decompress::new(true);
-    match decompress.decompress(src, dest, FlushDecompress::Finish) {
-        Ok(flate2::Status::StreamEnd) => decompress.total_out() as i32,
-        Ok(_) => 0,
-        Err(_) => 0,
-    }
+    ZLIB_DECOMPRESS.with_borrow_mut(|slot| {
+        // Used again only after a finished stream, like in `zlib_compress`.
+        let mut decompress = match slot.take() {
+            Some(mut decompress) => {
+                decompress.reset(true);
+                decompress
+            }
+            None => Decompress::new(true),
+        };
+        match decompress.decompress(src, dest, FlushDecompress::Finish) {
+            Ok(flate2::Status::StreamEnd) => {
+                let written = decompress.total_out() as i32;
+                *slot = Some(decompress);
+                written
+            }
+            Ok(_) => 0,
+            Err(_) => 0,
+        }
+    })
 }
 
 /// Map blosc clevel (0..=9) to the underlying zstd compression level,
@@ -4374,6 +4404,53 @@ mod tests {
                 let result = (encoded, block.to_vec());
                 assert_eq!(expected.get_or_insert(result.clone()), &result);
             }
+        }
+    }
+
+    /// Earlier blocks, also those that failed, must not change what a reused state gives.
+    #[test]
+    fn reused_zlib_states_act_like_new_ones() {
+        let mut state = 1u32;
+        let mut below = |limit: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as usize % limit
+        };
+        for round in 0..if cfg!(miri) { 5 } else { 600 } {
+            let len = [0, 1, 32, 256, 5000, 70_000][below(6)];
+            let values = [2, 5, 256][below(3)];
+            let src: Vec<u8> = (0..len).map(|_| below(values) as u8).collect();
+            // Often too small.
+            let mut dest = vec![0xA5; below(len + 100)];
+            let mut expected = dest.clone();
+            // Repeats levels, so that the state is really reused.
+            let clevel = [1, 1, 6, 9][round / 7 % 4];
+            let written = zlib_compress(&src, &mut dest, clevel);
+            let mut fresh = flate2::Compress::new(flate2::Compression::new(clevel.into()), true);
+            let status = fresh.compress(&src, &mut expected, flate2::FlushCompress::Finish);
+            if matches!(status, Ok(flate2::Status::StreamEnd)) {
+                assert_eq!(written as u64, fresh.total_out(), "round {round}");
+            } else {
+                assert_eq!(written, 0, "round {round}");
+            }
+            assert!(dest == expected, "round {round}");
+            if written == 0 {
+                continue;
+            }
+
+            let mut stream = dest[..written as usize].to_vec();
+            if below(3) == 0 {
+                let pos = below(stream.len());
+                stream[pos] ^= 1 << below(8);
+            }
+            let mut decoded = vec![0xA5; len];
+            let mut expected = decoded.clone();
+            let written = zlib_decompress(&stream, &mut decoded);
+            let mut fresh = flate2::Decompress::new(true);
+            match fresh.decompress(&stream, &mut expected, flate2::FlushDecompress::Finish) {
+                Ok(flate2::Status::StreamEnd) => assert_eq!(written as u64, fresh.total_out()),
+                _ => assert_eq!(written, 0, "round {round}"),
+            }
+            assert!(decoded == expected, "round {round}");
         }
     }
 

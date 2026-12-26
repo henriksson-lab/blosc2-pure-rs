@@ -24,7 +24,7 @@
 //! decompressing or even loading every chunk up front.
 
 use crate::codecs;
-use crate::compress::{self, CParams, DParams};
+use crate::compress::{self, CParams, ChunkBlocks, DParams};
 use crate::constants::*;
 use crate::header::ChunkHeader;
 use crate::utils::{normalize_urlpath, normalized_path};
@@ -101,6 +101,8 @@ struct EncodedVlMetalayer {
 thread_local! {
     /// Calls of [`EncodedVlMetalayer::fingerprint`] by this thread.
     static VLMETA_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Chunks that [`Schunk::publish_direct_edits`] compared in this thread.
+    static COMPARED_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl EncodedVlMetalayer {
@@ -168,12 +170,14 @@ pub struct Schunk {
     /// stay as they were before an edit that replaced a chunk by one of another
     /// size: small changes update them without looking at all chunks. For the same
     /// reason, slices can be read from or written to the wrong place after such an
-    /// edit, unless it was the last chunk. For another size, use
+    /// edit, unless it was the last chunk, or after edits that moved a smaller last
+    /// chunk forward by removing and adding chunks. For another size, use
     /// [`Self::replace_compressed_chunk`] instead of an edit.
     ///
     /// While B2ND metadata views exist, this public vector is a compatibility
     /// snapshot: use [`Schunk`] chunk mutator methods instead of mutating it
-    /// directly so sibling views can observe shared backing changes.
+    /// directly so sibling views can observe shared backing changes. The views get
+    /// an edited chunk once a method reads it here, or changes anything.
     pub chunks: Vec<Vec<u8>>,
     /// Uncompressed size of each chunk's data, or 0 if it varies.
     ///
@@ -381,7 +385,24 @@ pub(crate) struct ChunkSnapshot<'a> {
     schunk: &'a Schunk,
     /// `None` if the chunks were not shared; then only `schunk` holds them and
     /// nobody can change them during its borrow.
-    table: Option<Arc<ChunkTable>>,
+    shared: Option<SharedTable>,
+}
+
+/// Current shared chunks, and the ones that [`Schunk::chunks`] was last equal to.
+struct SharedTable {
+    table: Arc<ChunkTable>,
+    base: Arc<ChunkTable>,
+}
+
+impl SharedTable {
+    /// Whether no sibling has changed the chunk. The one in [`Schunk::chunks`] is then
+    /// the same, or a direct edit that takes its place.
+    fn is_own(&self, idx: usize) -> bool {
+        match (self.table.get(idx), self.base.get(idx)) {
+            (Some(current), Some(base)) => Arc::ptr_eq(current, base),
+            _ => false,
+        }
+    }
 }
 
 /// Where a byte slice is in a [`ChunkSnapshot`].
@@ -396,16 +417,19 @@ struct LocatedSlice {
 
 impl ChunkSnapshot<'_> {
     pub(crate) fn len(&self) -> usize {
-        self.table
+        self.shared
             .as_ref()
-            .map_or(self.schunk.chunks.len(), |table| table.len())
+            .map_or(self.schunk.chunks.len(), |shared| shared.table.len())
     }
 
     /// Compressed bytes of a chunk.
     pub(crate) fn chunk(&self, idx: usize) -> Result<&[u8], &'static str> {
-        match &self.table {
-            Some(table) => table.get(idx).map(|chunk| chunk.as_slice()),
-            None => self.schunk.chunks.get(idx).map(Vec::as_slice),
+        let own = &self.schunk.chunks;
+        match &self.shared {
+            Some(shared) if own.len() != shared.base.len() || !shared.is_own(idx) => {
+                shared.table.get(idx).map(|chunk| chunk.as_slice())
+            }
+            _ => own.get(idx).map(Vec::as_slice),
         }
         .ok_or("Chunk index out of range")
     }
@@ -469,7 +493,7 @@ impl ChunkSnapshot<'_> {
     /// [`Self::locate_slice`] without looking at other chunks than those of the slice
     /// and the last one, if all have the same size.
     fn locate_regular_slice(&self, start: usize, end: usize) -> Option<LocatedSlice> {
-        if self.table.is_some() || start >= end {
+        if self.shared.is_some() || start >= end {
             return None;
         }
         let size = self.schunk.regular_chunk_size()?;
@@ -511,7 +535,7 @@ impl ChunkSnapshot<'_> {
             if chunk.len() != nbytes {
                 return Err("Chunk uncompressed size mismatch");
             }
-            out.extend_from_slice(&chunk[local_start..local_end]);
+            out.extend_from_slice(chunk.get(local_start..local_end)?);
             chunk_start = chunk_end;
         }
         if out.len() != len {
@@ -541,6 +565,9 @@ pub(crate) struct ChunkReader<'a> {
 impl ChunkReader<'_> {
     fn prepare(&mut self, idx: usize) -> Result<(), &'static str> {
         let chunk = self.chunks.chunk(idx)?;
+        if self.chunks.shared.is_some() {
+            self.chunks.schunk.publish_direct_edits(Some(idx), false);
+        }
         self.dparams.nchunk = idx as i64;
         self.dparams.typesize = self.chunks.schunk.cparams.typesize;
         compress::use_typesize_of_chunk(&mut self.dparams, chunk);
@@ -557,37 +584,54 @@ impl ChunkReader<'_> {
         compress::decompress_chunk_into_with_dparams(self.chunks.chunk(idx)?, dest, &self.dparams)
     }
 
-    /// Read a chunk of which only the bytes in `range` are needed. The others may be zero.
+    /// Read a chunk of which only the bytes in `range` are needed.
     fn read_part(
         &mut self,
         idx: usize,
         range: std::ops::Range<usize>,
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> Result<ChunkBlocks, &'static str> {
         if self.dparams.block_maskout.is_some() {
-            // Set by the user.
-            return self.read(idx);
+            // Set by the user, for whom masked blocks are zeros.
+            return self.read(idx).map(ChunkBlocks::from);
         }
-        self.dparams.block_maskout = blocks_outside(self.chunks.chunk(idx)?, range);
-        let result = self.read(idx);
+        let maskout = blocks_outside(self.chunks.chunk(idx)?, range);
+        self.read_unmasked_blocks(idx, maskout)
+    }
+
+    fn read_unmasked_blocks(
+        &mut self,
+        idx: usize,
+        maskout: Option<Vec<bool>>,
+    ) -> Result<ChunkBlocks, &'static str> {
+        self.prepare(idx)?;
+        self.dparams.block_maskout = maskout;
+        let chunk = self.chunks.chunk(idx)?;
+        let result = compress::decompress_unmasked_blocks(chunk, &self.dparams);
         self.dparams.block_maskout = None;
         result
     }
 
     /// Read a chunk, except for the blocks set in `maskout`. All blocks are read if
     /// the chunk is divided in another way, since frames can hold such chunks.
-    pub(crate) fn read_masked(
+    pub(crate) fn read_blocks(
         &mut self,
         idx: usize,
         maskout: Option<Vec<bool>>,
-    ) -> Result<Vec<u8>, &'static str> {
-        let chunk = self.chunks.chunk(idx)?;
-        let (nbytes, _, blocksize) = compress::chunk_sizes(chunk)?;
-        // With VL blocks, the block size in the header is their number instead.
-        let is_vl = ChunkHeader::read(chunk).is_ok_and(|header| header.vl_blocks());
-        self.dparams.block_maskout = maskout
-            .filter(|maskout| !is_vl && maskout.len().checked_mul(blocksize) == Some(nbytes));
-        self.read(idx)
+    ) -> Result<ChunkBlocks, &'static str> {
+        let maskout = usable_maskout(self.chunks.chunk(idx)?, maskout)?;
+        self.read_unmasked_blocks(idx, maskout)
     }
+}
+
+/// `maskout` if `chunk` is divided into that many full blocks.
+fn usable_maskout(
+    chunk: &[u8],
+    maskout: Option<Vec<bool>>,
+) -> Result<Option<Vec<bool>>, &'static str> {
+    let (nbytes, _, blocksize) = compress::chunk_sizes(chunk)?;
+    // With VL blocks, the block size in the header is their number instead.
+    let is_vl = ChunkHeader::read(chunk).is_ok_and(|header| header.vl_blocks());
+    Ok(maskout.filter(|maskout| !is_vl && maskout.len().checked_mul(blocksize) == Some(nbytes)))
 }
 
 /// Mask for the blocks of a chunk that hold no byte of the non-empty `range`. `None` if
@@ -1466,14 +1510,17 @@ impl LazySchunk {
                 let local_end = end.min(chunk_end) - chunk_start;
                 let chunk = self.read_chunk_bytes(idx as i64)?;
                 self.set_lazy_dparams_for_chunk(&mut dparams, idx as i64, &chunk);
-                if !is_masked {
+                let chunk = if is_masked {
+                    // By the user, for whom masked blocks are zeros.
+                    compress::decompress_chunk_with_dparams(&chunk, &dparams)?.into()
+                } else {
                     dparams.block_maskout = blocks_outside(&chunk, local_start..local_end);
-                }
-                let chunk = compress::decompress_chunk_with_dparams(&chunk, &dparams)?;
+                    compress::decompress_unmasked_blocks(&chunk, &dparams)?
+                };
                 if chunk.len() != chunk_ref.nbytes {
                     return Err("Lazy chunk uncompressed size mismatch".into());
                 }
-                out.extend_from_slice(&chunk[local_start..local_end]);
+                out.extend_from_slice(chunk.get(local_start..local_end)?);
             }
             if chunk_end >= end {
                 break;
@@ -2346,6 +2393,8 @@ impl Schunk {
                 Some(_) => 0..0,
                 None => 0..self.chunks.len(),
             };
+            #[cfg(test)]
+            COMPARED_CHUNKS.set(COMPARED_CHUNKS.get() + range.len());
             let edited: Vec<_> = range
                 .filter(|&idx| *seen.base[idx] != self.chunks[idx])
                 .map(|idx| (idx, Arc::new(self.chunks[idx].clone())))
@@ -2362,6 +2411,8 @@ impl Schunk {
                 // Another thread was faster.
                 continue;
             }
+            // Else `make_mut` below would copy the table.
+            drop(seen);
             let mut shared = lock_recovering(&handle.backing.state);
             if shared.outdated {
                 return;
@@ -2391,17 +2442,51 @@ impl Schunk {
         }
     }
 
-    /// Current shared chunks, or `None` when nothing is shared. Direct edits
-    /// are looked for like in [`Self::publish_direct_edits`].
-    fn shared_table(&self, only: Option<usize>) -> Result<Option<Arc<ChunkTable>>, &'static str> {
-        self.publish_direct_edits(only, false);
+    /// Current shared chunks, or `None` when nothing is shared. Direct edits of
+    /// chunk `only` are looked for like in [`Self::publish_direct_edits`].
+    fn shared_table(&self, only: Option<usize>) -> Result<Option<SharedTable>, &'static str> {
+        self.stop_sharing_if_alone();
+        // A comparison of all chunks would cost more than most reads.
+        self.publish_direct_edits(only.or(Some(usize::MAX)), false);
         self.shared_chunks_handle()
-            .map(|handle| handle.current_table())
+            .map(|handle| {
+                Ok(SharedTable {
+                    table: handle.current_table()?,
+                    base: handle.base,
+                })
+            })
             .transpose()
     }
 
+    /// Whether no other schunk or thread uses the shared chunks, and they are the ones
+    /// in [`Self::chunks`]. New users copy the handle under the lock of `own`.
+    fn is_sole_user(own: &mut Option<SharedChunksHandle>) -> bool {
+        own.as_mut().is_some_and(|handle| {
+            // Also sees all that a view wrote before it was dropped.
+            let Some(backing) = Arc::get_mut(&mut handle.backing) else {
+                return false;
+            };
+            let shared = backing.state.get_mut();
+            let shared = shared.unwrap_or_else(|poisoned| poisoned.into_inner());
+            !handle.edited && !shared.outdated && Arc::ptr_eq(&shared.table, &handle.base)
+        })
+    }
+
+    /// Drop the shared chunks after the last view is gone. Direct edits from before
+    /// that are looked for once more, and keep them until the next change.
+    fn stop_sharing_if_alone(&self) {
+        if !Self::is_sole_user(&mut lock_recovering(&self.shared_chunks)) {
+            return;
+        }
+        self.publish_direct_edits(None, false);
+        let mut own = lock_recovering(&self.shared_chunks);
+        if Self::is_sole_user(&mut own) {
+            *own = None;
+        }
+    }
+
     /// Check that the chunks still have the layout they had when this schunk
-    /// became a view, and share direct edits of the public chunk vector.
+    /// became a view.
     pub(crate) fn sync_shared_chunks(&self) -> Result<(), &'static str> {
         self.shared_table(None).map(|_| ())
     }
@@ -2530,15 +2615,16 @@ impl Schunk {
         }
     }
 
-    /// The chunks as they are now, or just chunk `only`, for reading without a
-    /// lock: a postfilter or another thread may use the same backing.
+    /// The chunks as they are now, for reading without a lock: a postfilter or
+    /// another thread may use the same backing. They include all direct edits, but
+    /// siblings only get those of chunk `only` and of the chunks that are read.
     pub(crate) fn chunk_snapshot(
         &self,
         only: Option<usize>,
     ) -> Result<ChunkSnapshot<'_>, &'static str> {
         Ok(ChunkSnapshot {
             schunk: self,
-            table: self.shared_table(only)?,
+            shared: self.shared_table(only)?,
         })
     }
 
@@ -2929,12 +3015,12 @@ impl Schunk {
             return Err("Chunk index out of range");
         }
         let idx = nchunk as usize;
-        self.chunk_snapshot(Some(idx))?.reader().read(idx)
+        self.chunk_snapshot(None)?.reader().read(idx)
     }
 
     /// Read a chunk with [`ChunkSnapshot::unmasked_reader`].
     fn decompress_unmasked(&self, idx: usize) -> Result<Vec<u8>, &'static str> {
-        self.chunk_snapshot(Some(idx))?.unmasked_reader().read(idx)
+        self.chunk_snapshot(None)?.unmasked_reader().read(idx)
     }
 
     /// Decompress one variable-length block from a VL-block chunk.
@@ -2959,14 +3045,11 @@ impl Schunk {
             return Err("Chunk index out of range");
         }
         let idx = nchunk as usize;
-        if let Some(table) = self.shared_table(Some(idx))? {
-            let handle = self.shared_chunks_handle();
-            let base = handle.as_ref().and_then(|handle| handle.base.get(idx));
-            let is_current = match (table.get(idx), base) {
-                (Some(current), Some(base)) => Arc::ptr_eq(current, base),
-                _ => return Err("Chunk index out of range"),
-            };
-            if !is_current {
+        if let Some(shared) = self.shared_table(Some(idx))? {
+            if idx >= shared.table.len() {
+                return Err("Chunk index out of range");
+            }
+            if !shared.is_own(idx) {
                 return Err("Chunk backing changed; borrow a fresh Schunk view");
             }
         }
@@ -2982,7 +3065,8 @@ impl Schunk {
             return Err("Chunk index out of range");
         }
         match self.shared_table(Some(nchunk as usize))? {
-            Some(table) => table
+            Some(shared) => shared
+                .table
                 .get(nchunk as usize)
                 .map(|chunk| chunk.to_vec())
                 .ok_or("Chunk index out of range"),
@@ -3015,9 +3099,7 @@ impl Schunk {
             return Err("Chunk index out of range");
         }
         let idx = nchunk as usize;
-        self.chunk_snapshot(Some(idx))?
-            .reader()
-            .read_into(idx, dest)
+        self.chunk_snapshot(None)?.reader().read_into(idx, dest)
     }
 
     /// Compress and insert a data buffer before `nchunk`.
@@ -5978,6 +6060,13 @@ impl Schunk {
             if self.borrowed_frame.is_some() {
                 self.borrowed_frame = None;
                 self.frame_offsets = None;
+                // The frame also counted the data of chunks deleted from it. Small
+                // changes only adjust the total from here on.
+                let cbytes = self.chunks.iter().try_fold(0i64, |sum, chunk| {
+                    sum.checked_add(compress::chunk_sizes(chunk).ok()?.1 as i64)
+                });
+                // Damaged chunks are reported by what needs them.
+                self.cbytes = cbytes.unwrap_or(self.cbytes);
             }
             // The frame does not hold the new metalayers.
             self.attached_frame_len = None;
@@ -15419,6 +15508,104 @@ mod tests {
         assert_eq!(schunk.decompress_chunk(1).unwrap(), vec![6, 6]);
         assert_eq!(schunk.decompress_chunk(0).unwrap(), vec![7, 7]);
         assert_eq!(sibling.decompress_chunk(0).unwrap(), vec![7, 7]);
+    }
+
+    #[test]
+    fn test_reads_next_to_a_view_compare_only_their_chunks() {
+        const NCHUNKS: usize = 20;
+        let compressed = |data: &[u8]| {
+            let mut schunk = Schunk::new(CParams::default(), DParams::default());
+            schunk.append_buffer(data).unwrap();
+            schunk.chunks.remove(0)
+        };
+        let compared = |read: &dyn Fn()| {
+            COMPARED_CHUNKS.set(0);
+            read();
+            COMPARED_CHUNKS.get()
+        };
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        for idx in 0..NCHUNKS {
+            schunk.append_buffer(&[idx as u8; 40]).unwrap();
+        }
+        let view = schunk.clone_with_shared_chunks().unwrap();
+        let read = || assert_eq!(schunk.get_slice(210, 40).unwrap()[29..31], [5, 6]);
+        assert_eq!(compared(&read), 2);
+        let read = || assert_eq!(schunk.decompress_chunk(5).unwrap(), [5; 40]);
+        assert_eq!(compared(&read), 1);
+        schunk.sync_shared_chunks().unwrap();
+
+        // Reads of this schunk see direct edits at once, also of the size.
+        schunk.chunks[3] = compressed(&[33; 50]);
+        assert_eq!(schunk.get_slice(4 * 40, 10).unwrap(), [33; 10]);
+        assert_eq!(view.decompress_chunk(3).unwrap(), [33; 50]);
+        schunk.chunks[7] = compressed(&[77; 40]);
+        schunk.decompress_chunk(8).unwrap();
+        // Siblings do after a read of that chunk, or a change of any.
+        assert_eq!(view.decompress_chunk(7).unwrap(), [7; 40]);
+        schunk.update_chunk(8, &[88; 40]).unwrap();
+        assert_eq!(view.decompress_chunk(7).unwrap(), [77; 40]);
+
+        // All are compared once more after the last view is gone.
+        schunk.chunks[9] = compressed(&[99; 45]);
+        drop(view);
+        schunk.decompress_chunk(0).unwrap();
+        assert!(schunk.has_shared_chunks());
+        let read = || assert_eq!(schunk.decompress_chunk(9).unwrap(), [99; 45]);
+        assert_eq!(compared(&read), 1);
+        schunk.update_chunk(0, &[0; 40]).unwrap();
+        assert_eq!(schunk.nbytes, 40 * NCHUNKS as i64 + 10 + 5);
+        drop(schunk.clone_with_shared_chunks().unwrap());
+        let read = || assert_eq!(schunk.decompress_chunk(5).unwrap(), [5; 40]);
+        assert_eq!(compared(&read), NCHUNKS);
+        assert!(!schunk.has_shared_chunks());
+        assert_eq!(compared(&read), 0);
+
+        // What a view wrote before it was dropped is kept.
+        let mut view = schunk.clone_with_shared_chunks().unwrap();
+        view.update_chunk(5, &[55; 40]).unwrap();
+        drop(view);
+        let read = || assert_eq!(schunk.decompress_chunk(5).unwrap(), [55; 40]);
+        assert!(compared(&read) <= 1);
+        assert!(schunk.has_shared_chunks());
+    }
+
+    #[test]
+    fn test_views_come_and_go_while_others_read() {
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        for idx in 0..8 {
+            schunk.append_buffer(&[idx; 40]).unwrap();
+        }
+        for round in 0..200 {
+            let schunk = &schunk.clone();
+            let start = &std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    start.wait();
+                    for value in 0..round % 3 + 1 {
+                        let mut view = schunk.clone_with_shared_chunks().unwrap();
+                        view.update_chunk(1, &[value; 40]).unwrap();
+                        drop(view);
+                        assert_eq!(schunk.decompress_chunk(1).unwrap(), [value; 40]);
+                    }
+                });
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..5 {
+                        let view = schunk.clone_with_shared_chunks().unwrap();
+                        assert_eq!(view.decompress_chunk(2).unwrap(), [2; 40]);
+                    }
+                });
+                for idx in [3, 4] {
+                    scope.spawn(move || {
+                        start.wait();
+                        for _ in 0..10 {
+                            assert_eq!(schunk.decompress_chunk(idx).unwrap(), [idx as u8; 40]);
+                        }
+                    });
+                }
+            });
+            assert_eq!(schunk.decompress_chunk(1).unwrap(), [round % 3; 40]);
+        }
     }
 
     #[test]

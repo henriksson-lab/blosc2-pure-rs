@@ -524,3 +524,44 @@ fn slices_and_totals_follow_changed_chunk_sizes() {
     check_chunks(&schunk, &model);
     check_totals(&schunk, &model, true);
 }
+
+#[test]
+fn metalayers_on_an_owned_frame_drop_the_bytes_of_deleted_chunks() {
+    for vl in [false, true] {
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        for seed in 0..5 {
+            let data = noise(seed);
+            match vl {
+                true => schunk.append_vlblocks(&[&data[..9], &data[9..]]).unwrap(),
+                false => schunk.append_buffer(&data).unwrap(),
+            };
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        schunk.to_file(path.to_str().unwrap()).unwrap();
+        // This leaves the data of the chunk in the file.
+        let mut attached = Schunk::open(path.to_str().unwrap()).unwrap();
+        attached.delete_chunk(1).unwrap();
+        let frame = std::fs::read(&path).unwrap();
+        let open = || Schunk::from_owned_contiguous_frame(frame.clone()).unwrap();
+        let stored = |schunk: &Schunk| schunk.chunks.iter().map(|c| c.len() as i64).sum::<i64>();
+
+        let mut schunk = open();
+        assert!(schunk.cbytes > stored(&schunk), "vl {vl}");
+        schunk.add_vlmetalayer("layer", b"content").unwrap();
+        assert_eq!(schunk.cbytes, stored(&schunk), "vl {vl}");
+        let data = noise(9);
+        match vl {
+            true => schunk.update_vlblocks(0, &[&data]).unwrap(),
+            false => schunk.update_chunk(0, &data).unwrap(),
+        };
+        schunk.delete_chunk(2).unwrap();
+        assert_eq!(schunk.cbytes, stored(&schunk), "vl {vl}");
+
+        // A damaged chunk does not get in the way of the metalayer.
+        let mut schunk = open();
+        schunk.chunks[1].truncate(3);
+        schunk.add_vlmetalayer("layer", b"content").unwrap();
+        assert_eq!(schunk.vlmetalayer("layer"), Some(&b"content"[..]));
+    }
+}

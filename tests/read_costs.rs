@@ -2,7 +2,8 @@
 //! allocated bytes and decoded blocks instead of taking the time.
 
 use blosc2_pure_rs::b2nd::{B2ndArray, B2ndMeta};
-use blosc2_pure_rs::compress::{CParams, DParams, PostfilterParams};
+use blosc2_pure_rs::compress::{decompress, CContext, CParams, DParams, PostfilterParams};
+use blosc2_pure_rs::constants::{BLOSC_LZ4, BLOSC_ZLIB};
 use blosc2_pure_rs::header::ChunkHeader;
 use blosc2_pure_rs::schunk::Schunk;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -130,7 +131,67 @@ fn small_slices_do_not_write_the_whole_chunk() {
     let (item, mb) = allocated_mb(|| array.get_slice(&[70_000], &[70_001]).unwrap());
     assert_eq!(item, data[70_000..70_001]);
     assert!(mb < 4, "{mb} MB");
-    assert!(ZEROED.load(Ordering::Relaxed) - zeroed >= len as usize);
+    let zeroed = ZEROED.load(Ordering::Relaxed) - zeroed;
+    assert!(zeroed < 4 << 20, "{zeroed} zeroed bytes");
+}
+
+/// Bytes that `f` allocates, zeroed or not.
+fn all_allocated(f: impl FnOnce()) -> usize {
+    let count = || ALLOCATED.load(Ordering::Relaxed) + ZEROED.load(Ordering::Relaxed);
+    let before = count();
+    f();
+    count() - before
+}
+
+#[test]
+fn raw_chunks_are_written_straight_to_the_destination() {
+    let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    let len = 8 << 20;
+    let mut state = 1u64;
+    let data: Vec<u8> = std::iter::repeat_with(|| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 56) as u8
+    })
+    .take(len)
+    .collect();
+    let mut dest = vec![0; len + 32];
+    // With compression there is one buffer, for the chunk that turns out too large, and LZ4
+    // allocates a small table per stream.
+    for (clevel, limit) in [(5, len + (4 << 20)), (0, 1 << 20)] {
+        let context = CContext::new(CParams {
+            compcode: BLOSC_LZ4,
+            clevel,
+            nthreads: 1,
+            ..cparams(4)
+        });
+        let bytes = all_allocated(|| {
+            assert_eq!(context.compress_into(&data, &mut dest), Ok(len + 32));
+        });
+        assert!(ChunkHeader::read(&dest).unwrap().memcpyed());
+        assert!(dest[32..] == data[..]);
+        assert!(bytes < limit, "level {clevel}: {bytes} bytes");
+    }
+}
+
+#[test]
+fn zlib_does_not_allocate_its_state_for_every_block() {
+    let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    let len = 1 << 20;
+    let data: Vec<u8> = (0..len).map(|i| (i / 64 % 251) as u8).collect();
+    let context = CContext::new(CParams {
+        compcode: BLOSC_ZLIB,
+        blocksize: 256,
+        nthreads: 1,
+        ..cparams(1)
+    });
+    let mut chunk = Vec::new();
+    let bytes = all_allocated(|| chunk = context.compress(&data).unwrap());
+    assert!(!ChunkHeader::read(&chunk).unwrap().memcpyed());
+    assert!(bytes < 4 << 20, "compress: {bytes} bytes");
+    let bytes = all_allocated(|| assert!(decompress(&chunk).unwrap() == data));
+    assert!(bytes < 4 << 20, "decompress: {bytes} bytes");
 }
 
 static DECODED_BLOCKS: AtomicUsize = AtomicUsize::new(0);
