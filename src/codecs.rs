@@ -234,6 +234,9 @@ pub type ContextCodecDecompressFn =
     for<'a> fn(&mut CodecCallbackContext<'a>, src: &[u8], dest: &mut [u8]) -> i32;
 
 /// Raw C-ABI encoder callback signature for a `blosc2_codec`.
+///
+/// `output_len` is always the full stream length here, while C-Blosc2 passes less when its
+/// destination buffer is nearly full.
 pub type Blosc2CodecEncoderCb = unsafe extern "C" fn(
     input: *const u8,
     input_len: i32,
@@ -3215,7 +3218,7 @@ mod tests {
         src.len() as i32
     }
 
-    #[cfg(feature = "plugin-zfp")]
+    #[cfg(any(feature = "plugin-zfp", feature = "plugin-ndlz"))]
     fn codec_test_context<'a>(b2nd_metalayer: Option<&'a [u8]>) -> CodecCallbackContext<'a> {
         CodecCallbackContext {
             compcode: BLOSC_CODEC_NDLZ,

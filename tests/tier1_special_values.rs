@@ -350,7 +350,7 @@ fn test_special_uninit_decompress_and_getitem_preserve_dest_like_c() {
 
 #[test]
 fn test_special_value_use_dict_ignored_like_c_regression() {
-    let repeatval = 3.14f32.to_le_bytes();
+    let repeatval = 3.25f32.to_le_bytes();
     let nbytes = 1000 * std::mem::size_of::<f32>() as i32;
 
     for compcode in [BLOSC_BLOSCLZ, BLOSC_LZ4, BLOSC_ZLIB] {
@@ -412,7 +412,7 @@ fn test_special_chunk_c_adapter_error_returns_match_c() {
         nthreads: 1,
         ..Default::default()
     };
-    let repeatval = 3.14f32.to_le_bytes();
+    let repeatval = 3.25f32.to_le_bytes();
     let mut dest = vec![0u8; BLOSC_EXTENDED_HEADER_LENGTH + repeatval.len()];
     let destsize = dest.len() as i32;
 

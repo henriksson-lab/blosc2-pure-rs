@@ -3828,3 +3828,24 @@ fn test_tiny_blocks_that_a_plugin_refuses_give_the_bytes_of_c() {
         }
     }
 }
+
+#[test]
+fn cbuffer_sizes_clamps_blocksize_like_c() {
+    let _blosc2 = init_blosc2();
+    let chunk = compress(&[7u8; 1000], &CParams::default()).unwrap();
+    for blocksize in [1i32, 999, 1000, 1001, 1 << 20, 0, -1, i32::MAX] {
+        for nbytes in [1000i32, 1, 0, -1] {
+            let mut chunk = chunk.clone();
+            chunk[BLOSC2_CHUNK_NBYTES..BLOSC2_CHUNK_NBYTES + 4]
+                .copy_from_slice(&nbytes.to_le_bytes());
+            chunk[BLOSC2_CHUNK_BLOCKSIZE..BLOSC2_CHUNK_BLOCKSIZE + 4]
+                .copy_from_slice(&blocksize.to_le_bytes());
+            let mut c = (0, 0, 0, 0);
+            c.0 = unsafe {
+                ffi::blosc2_cbuffer_sizes(chunk.as_ptr().cast(), &mut c.1, &mut c.2, &mut c.3)
+            };
+            let rust = blosc2_pure_rs::blosc2_cbuffer_sizes(&chunk);
+            assert_eq!(rust, c, "nbytes {nbytes} blocksize {blocksize}");
+        }
+    }
+}

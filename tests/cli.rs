@@ -461,6 +461,37 @@ fn invalid_codec_filter_and_splitmode_fail_cleanly() {
 }
 
 #[test]
+fn unusable_parameters_leave_the_old_output_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.bin");
+    let output = dir.path().join("output.b2frame");
+    fs::write(&input, compressible_data(100_000)).unwrap();
+    fs::write(&output, b"old output").unwrap();
+
+    let cases: [&[&str]; 4] = [
+        &["--use-dict"],
+        &["--codec", "zlib", "--use-dict"],
+        &["--filter", "truncprec"],
+        &["-t", "4", "--filter", "truncprec", "--filter-meta", "60"],
+    ];
+    for flags in cases {
+        let mut args = vec![
+            OsStr::new("compress"),
+            input.as_os_str(),
+            output.as_os_str(),
+        ];
+        args.extend(flags.iter().map(OsStr::new));
+        // The reason follows the message of the C example.
+        assert_failure_code_stderr_contains(
+            run(args),
+            -1,
+            "Error in appending data to destination file: ",
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"old output", "{flags:?}");
+    }
+}
+
+#[test]
 fn invalid_thread_options_are_rejected() {
     // Rust-specific CLI validation for thread flags that the C examples do not parse.
     let dir = tempfile::tempdir().unwrap();
@@ -1120,6 +1151,7 @@ fn decompression_accepts_non_utf8_input_paths() {
     assert_eq!(fs::read(restored).unwrap(), b"payload");
 }
 
+#[cfg(feature = "plugin-bytedelta")]
 #[test]
 fn decompress_bytedelta_frame_that_needs_the_schunk_typesize() {
     use blosc2_pure_rs::constants::{BLOSC_FILTER_BYTEDELTA, BLOSC_SHUFFLE};

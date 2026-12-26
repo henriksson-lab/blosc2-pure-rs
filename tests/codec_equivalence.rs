@@ -1019,7 +1019,8 @@ fn test_private_registered_codec_range_and_lookup_match_c_private_path() {
         "C private register_codec_private rejects built-in codec IDs"
     );
 
-    let private_code = first_unused_codec_id(BLOSC2_GLOBAL_REGISTERED_CODECS_START);
+    // Not the first free ID, which another test needs to stay unregistered.
+    let private_code = first_unused_codec_id(BLOSC_CODEC_OPENZL + 2);
     let private_name = static_test_name("private-plugin-codec", private_code);
     assert!(
         codecs::register_private_codec_with_metadata(

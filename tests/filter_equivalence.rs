@@ -1805,6 +1805,7 @@ fn test_bitshuffle_matches_c() {
     }
 }
 
+#[cfg(feature = "plugin-bytedelta")]
 #[test]
 fn test_bytedelta_schunk_typesize_above_255_matches_c() {
     let _b = init_blosc2();
@@ -1934,6 +1935,9 @@ fn test_c_decodes_rust_delta_first_and_filter_tails() {
     // The backward pass of the truncation filters is a no-op or a full copy, so
     // C returns the trailing bytes too.
     for (filter, meta) in [(BLOSC_TRUNC_PREC, 20), (BLOSC_FILTER_INT_TRUNC, 0xFE)] {
+        if filter == BLOSC_FILTER_INT_TRUNC && !filters::is_static_global_filter_enabled(filter) {
+            continue;
+        }
         let cparams = CParams {
             compcode: BLOSC_BLOSCLZ,
             typesize: 4,

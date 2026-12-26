@@ -5761,9 +5761,10 @@ pub fn chunk_versions(chunk: &[u8]) -> Result<(u8, u8), &'static str> {
 /// C-style `blosc2_cbuffer_sizes`: returns `(rc, nbytes, cbytes, blocksize)`.
 ///
 /// On malformed 16-byte prefixes, C zeroes all outputs and returns the header
-/// read error instead of propagating a Rust `Result`.
+/// read error instead of propagating a Rust `Result`. A blocksize above `nbytes`
+/// is reported as `nbytes`, as in C.
 pub fn cbuffer_sizes_c(chunk: &[u8]) -> (i32, i32, i32, i32) {
-    match read_cbuffer_query_header(chunk) {
+    match read_cbuffer_query_header(chunk).map(normalize_cbuffer_header_for_query) {
         Ok(header) => (
             BLOSC2_ERROR_SUCCESS,
             header.nbytes,
@@ -8371,7 +8372,7 @@ pub(crate) mod tests {
                 BLOSC2_ERROR_SUCCESS,
                 data.len() as i32,
                 compressed.len() as i32,
-                data.len() as i32 + 4
+                data.len() as i32
             )
         );
         assert_eq!(

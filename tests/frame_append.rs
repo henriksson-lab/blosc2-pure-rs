@@ -1216,3 +1216,43 @@ fn files_of_sparse_frames_keep_their_permissions() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     set_mode(&path, 0o755);
 }
+
+/// C refuses special chunks of zeros that are not a multiple of the typesize.
+#[cfg(feature = "_ffi")]
+#[test]
+fn c_reads_vlmetalayers_of_zeros() {
+    use common::ffi;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let mut schunk = Schunk::new(cparams(), DParams::default());
+    let lens = [1usize, 7, 8, 31, 3569, 4000];
+    for len in lens {
+        schunk
+            .add_vlmetalayer(&format!("default{len}"), &vec![0; len])
+            .unwrap();
+        schunk
+            .add_vlmetalayer_with_cparams(&format!("own{len}"), &vec![0; len], cparams())
+            .unwrap();
+    }
+    schunk.to_file(path.to_str().unwrap()).unwrap();
+    let reopened = Schunk::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(reopened.vlmetalayers, schunk.vlmetalayers);
+
+    let _blosc2 = common::Blosc2::new();
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    unsafe {
+        let c_schunk = ffi::blosc2_schunk_open(path.as_ptr());
+        assert!(!c_schunk.is_null());
+        for layer in &schunk.vlmetalayers {
+            let name = std::ffi::CString::new(layer.name.as_str()).unwrap();
+            let (mut content, mut len) = (std::ptr::null_mut(), 0);
+            let rc = ffi::blosc2_vlmeta_get(c_schunk, name.as_ptr(), &mut content, &mut len);
+            assert!(rc >= 0, "{}: {rc}", layer.name);
+            assert_eq!(
+                std::slice::from_raw_parts(content, len as usize),
+                layer.content
+            );
+        }
+        ffi::blosc2_schunk_free(c_schunk);
+    }
+}

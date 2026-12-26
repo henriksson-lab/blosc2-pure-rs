@@ -34,6 +34,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::time::{Duration, Instant};
 
 /// Memory that opening a frame may spend on data that is not backed by bytes of
 /// its own in the file: special chunks, chunks sharing one offset and expanded
@@ -161,7 +162,12 @@ pub struct Schunk {
     /// snapshot: use [`Schunk`] chunk mutator methods instead of mutating it
     /// directly so sibling views can observe shared backing changes.
     pub chunks: Vec<Vec<u8>>,
-    /// Uncompressed size of each chunk's data
+    /// Uncompressed size of each chunk's data, or 0 if it varies.
+    ///
+    /// After deleting chunks, and with VL-blocks, this can differ from the value that
+    /// the frame gives when it is opened again: a frame whose chunks could all be of
+    /// one size, except for a smaller last one, may say so, and the other way round.
+    /// Reading does not depend on it.
     pub chunksize: usize,
     /// Total uncompressed bytes across all chunks
     pub nbytes: i64,
@@ -571,11 +577,43 @@ struct BorrowedFrame {
     metalayers: Arc<(Vec<Metalayer>, Vec<Metalayer>)>,
 }
 
+/// When a file or directory was created, if that is known. Other processes can replace
+/// it by a new one that gets its inode. Changing it in place, renaming it and changing
+/// its permissions keep this time.
+#[derive(Clone, Copy, Debug)]
+struct CreationTime(Option<std::time::SystemTime>);
+
+impl CreationTime {
+    /// On Linux this is a part of `metadata` that needs no other system call.
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        // Elsewhere it may be the time of the last change, or be kept for a new file
+        // of the same name.
+        let is_reliable = cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_vendor = "apple"
+        ));
+        Self(metadata.created().ok().filter(|_| is_reliable))
+    }
+}
+
+/// Unknown times are equal to all others.
+impl PartialEq for CreationTime {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.0, other.0) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+}
+
 /// Tells a frame file apart from other files and from later versions of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FileIdentity {
     /// Device and inode, where there are such things.
     file: (u64, u64),
+    created: CreationTime,
     len: u64,
     modified: std::time::SystemTime,
     /// Writing in place would change what the other links show, too.
@@ -598,6 +636,7 @@ impl FileIdentity {
         let file = inode_of(metadata);
         Some(Self {
             file,
+            created: CreationTime::of(metadata),
             len: metadata.len(),
             modified: metadata.modified().ok()?,
             has_other_links,
@@ -652,6 +691,8 @@ impl Drop for FrameWatch {
 #[derive(Clone, Debug)]
 struct FrameVersion {
     watch: Arc<FrameWatch>,
+    /// Not in `watch`, which does not notice when another process reuses the inode.
+    created: CreationTime,
     /// Without inodes any change counts, appended chunks as well.
     #[cfg(not(unix))]
     identity: Option<FileIdentity>,
@@ -672,14 +713,16 @@ impl FrameVersion {
         });
         Self {
             watch,
+            created: CreationTime::of(metadata),
             #[cfg(not(unix))]
             identity: FileIdentity::of(metadata),
         }
     }
 
     fn check(&self, metadata: &std::fs::Metadata) -> Result<(), String> {
-        let is_same =
-            inode_of(metadata) == self.watch.file && !self.watch.is_gone.load(Ordering::SeqCst);
+        let is_same = inode_of(metadata) == self.watch.file
+            && CreationTime::of(metadata) == self.created
+            && !self.watch.is_gone.load(Ordering::SeqCst);
         #[cfg(not(unix))]
         let is_same = is_same
             && FileIdentity::of(metadata).map(|new| (new.len, new.modified))
@@ -863,13 +906,70 @@ fn lock_sframe_for_writing(slot: usize) -> RwLockWriteGuard<'static, ()> {
 
 /// Whether `path` is a directory, even if it is just being replaced.
 fn is_frame_dir(path: &Path) -> bool {
-    match std::fs::metadata(path) {
-        Ok(metadata) => metadata.is_dir(),
-        Err(_) => {
+    let is_dir = || std::fs::metadata(path).map(|metadata| metadata.is_dir());
+    is_dir()
+        .or_else(|_| {
             let _lock = lock_sframe_for_reading(sframe_slot(path));
-            path.is_dir()
-        }
+            is_dir()
+        })
+        .or_else(|err| match wait_for_sframe_dir(path, &err) {
+            true => is_dir(),
+            false => Err(err),
+        })
+        .unwrap_or(false)
+}
+
+/// How long to wait for a sparse frame directory that another process is replacing.
+const SFRAME_REPLACE_WAIT: Duration = Duration::from_millis(200);
+
+/// Whether the directory at `path`, which gave `err`, is missing only because another
+/// process is replacing it: then its old version is next to it. A crash can leave that
+/// one there too.
+fn is_sframe_being_replaced(path: &Path, err: &std::io::Error) -> bool {
+    if err.kind() != std::io::ErrorKind::NotFound {
+        return false;
     }
+    let path = resolve_sframe_dir(path);
+    let backup = staging_name(&path, "sframe", "old", 0);
+    // Without the process ID and the number.
+    let backup = &backup[..backup.len() - format!("{}.0", std::process::id()).len()];
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let has_backup = std::fs::read_dir(parent.unwrap_or(Path::new("."))).is_ok_and(|dir| {
+        let mut names = dir.flatten().map(|entry| entry.file_name());
+        names.any(|name| name.as_encoded_bytes().starts_with(backup.as_bytes()))
+    });
+    // Without the old version, the new one may have been put in place just now.
+    has_backup || path.exists()
+}
+
+/// Wait a moment for a directory that [`is_sframe_being_replaced`]. Returns whether
+/// there is something at `path` now. The caller must not hold any lock.
+fn wait_for_sframe_dir(path: &Path, err: &std::io::Error) -> bool {
+    if !is_sframe_being_replaced(path, err) {
+        return false;
+    }
+    let start = Instant::now();
+    while !path.exists() {
+        if start.elapsed() > SFRAME_REPLACE_WAIT {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called before this thread opens a chunk file of a sparse frame.
+    static BEFORE_SFRAME_CHUNK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Open a chunk file of a sparse frame. Another process may have replaced the directory.
+fn open_sframe_chunk(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(test)]
+    BEFORE_SFRAME_CHUNK.with_borrow_mut(|hook| hook.as_mut().map(|hook| hook()));
+    std::fs::File::open(path)
 }
 
 /// Write chunk data and a new tail and header to the frame described by `state`.
@@ -1076,8 +1176,13 @@ const UNKNOWN_CHUNK_SIZE: &str =
 /// of the file or sparse directory, also of another frame in it, reading the stored
 /// chunks gives an error; then open the frame again. The
 /// same goes for appends that have to rewrite the frame, like the first one after
-/// opening it, and on systems other than Unix for all appends. Changes made by
-/// other programs may go unnoticed.
+/// opening it, and on systems other than Unix for all appends.
+///
+/// Changes that other programs make in place may go unnoticed. If they replace the file
+/// or directory, that is noticed too, on Unix by its inode and creation time. A new one
+/// can get the inode of the old one. It then goes unnoticed if the file system has no
+/// creation times, or if both were created within the same tick of its clock, which can
+/// be some milliseconds.
 #[derive(Clone, Debug)]
 pub struct LazySchunk {
     /// Compression parameters recorded in the frame header.
@@ -1318,10 +1423,16 @@ impl LazySchunk {
         }
         let path = sframe_chunk_path_for_id(&self.path, chunk_ref.offset)?;
         let _lock = lock_sframe_for_reading(self.sframe_slot);
-        if let Ok(dir) = std::fs::metadata(&self.path) {
-            self.version.check(&dir)?;
+        let file = open_sframe_chunk(&path);
+        // Last, since other processes do not wait for the lock.
+        match std::fs::metadata(&self.path) {
+            Ok(dir) => self.version.check(&dir)?,
+            Err(err) if is_sframe_being_replaced(&self.path, &err) => {
+                return Err(FRAME_REWRITTEN.into());
+            }
+            Err(_) => {}
         }
-        std::fs::File::open(path).map_err(|e| format!("Failed to open sparse frame chunk: {e}"))
+        file.map_err(|e| format!("Failed to open sparse frame chunk: {e}"))
     }
 
     fn check_frame_file(&self, file: &std::fs::File) -> Result<(), String> {
@@ -5187,9 +5298,17 @@ impl Schunk {
     /// are they written in place, as C does, and so are changes of metalayers
     /// between such appends. A failed write is undone then too, but
     /// a crash or power loss in the middle of it can leave a file that cannot be
-    /// read, and so can another process that reads or writes the file meanwhile.
+    /// read, and so can another process that writes the file meanwhile. One that opens
+    /// it during an append can get an error; then try again.
     /// If undoing fails too, later changes may keep failing: the returned schunk is
     /// still as it was before the failed one, so save it with [`Self::to_file`].
+    ///
+    /// A sparse frame directory is missing for a moment while it is replaced. Opening it
+    /// waits for that, also if another process does it, and starts again if the
+    /// directory was replaced meanwhile, so that all chunks belong together. This gives
+    /// up with an error if it happens for more than about a second. Other programs, like
+    /// C-Blosc2, may fail to open the directory in that moment. On systems other than
+    /// Unix, a replacement is only noticed by the size and time of its index file.
     ///
     /// Replacing the file works even if it is read-only, as long as its directory
     /// can be written to. Other hard links to it keep the old frame; a file that has
@@ -6998,8 +7117,16 @@ fn compress_vlmetalayer_content_with_cparams(
     content: &[u8],
     cparams: &CParams,
 ) -> Result<Vec<u8>, &'static str> {
+    let mut cparams = cparams.clone();
+    // C cannot read zeros that are not a multiple of the typesize.
+    if cparams.typesize > 0
+        && !content.len().is_multiple_of(cparams.typesize as usize)
+        && content.iter().all(|&byte| byte == 0)
+    {
+        cparams.typesize = 1;
+    }
     // Opening a frame decodes them with the default `DParams`.
-    compress::compress_schunk_chunk(content, cparams, 0)
+    compress::compress_schunk_chunk(content, &cparams, 0)
 }
 
 /// Reject VL-metalayer sets whose msgpack-encoded trailer would overflow the
@@ -9433,44 +9560,116 @@ pub mod frame {
         decoded: T,
     }
 
-    /// Read the index file of a sparse frame, and keep other threads from changing
-    /// the chunk files that belong to it until the guard is dropped.
+    /// The directory of a sparse frame, as it is while its files are being read.
+    struct SframeDir {
+        version: FrameVersion,
+        /// While it is open, no other directory can get its inode, whoever makes it.
+        #[cfg(unix)]
+        _open: Option<std::fs::File>,
+        /// Directories cannot be told apart safely without inodes.
+        #[cfg(not(unix))]
+        index_file: Option<(u64, std::time::SystemTime)>,
+    }
+
+    impl SframeDir {
+        fn open(path: &Path) -> std::io::Result<Self> {
+            // It may be allowed to use the directory, but not to list it.
+            #[cfg(unix)]
+            let open = std::fs::File::open(path).ok();
+            #[cfg(unix)]
+            let metadata = match &open {
+                Some(dir) => dir.metadata()?,
+                None => std::fs::metadata(path)?,
+            };
+            #[cfg(not(unix))]
+            let metadata = std::fs::metadata(path)?;
+            Ok(Self {
+                version: FrameVersion::of(&metadata),
+                #[cfg(unix)]
+                _open: open,
+                #[cfg(not(unix))]
+                index_file: Self::index_file(path),
+            })
+        }
+
+        #[cfg(not(unix))]
+        fn index_file(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+            let metadata = std::fs::metadata(path.join("chunks.b2frame")).ok()?;
+            Some((metadata.len(), metadata.modified().ok()?))
+        }
+
+        /// Whether the directory at `path` is still this one. Without inodes, appended
+        /// chunks make it another one too.
+        fn is_at(&self, path: &Path) -> bool {
+            let is_same = std::fs::metadata(path).is_ok_and(|dir| self.version.check(&dir).is_ok());
+            #[cfg(not(unix))]
+            let is_same = is_same && self.index_file == Self::index_file(path);
+            is_same
+        }
+    }
+
+    /// Keep trying for this long if a sparse frame is replaced while it is read, and at
+    /// least [`SFRAME_READ_TRIES`] times, since reading a large one may take longer.
+    const SFRAME_READ_TIME: Duration = Duration::from_secs(1);
+    const SFRAME_READ_TRIES: usize = 3;
+
+    /// Read the index file of a sparse frame, and then with `read_chunks` the chunk
+    /// files that belong to it.
     ///
     /// Decoding may run user codecs, which can use the frame as well, so there is no
-    /// lock meanwhile. If the directory was replaced then, all is read again. Appending
-    /// in place only replaces the index file and keeps all chunk files, so what was
-    /// read stays right. Starting again for that might never end.
-    fn lock_sframe_at<T>(
+    /// lock meanwhile. `read_chunks` runs with a lock and must not call any. Other
+    /// processes do not know the lock. If the directory was replaced in between, all is
+    /// read again. Appending in place only replaces the index file and keeps all chunk
+    /// files, so what was read stays right. Starting again for that might never end.
+    fn read_sframe_at<T, U>(
         path: &Path,
         offset: u64,
         decode: impl Fn(&[u8], usize, usize) -> Result<T, String>,
-    ) -> Result<(SframeIndex<T>, RwLockReadGuard<'static, ()>), String> {
+        read_chunks: impl Fn(SframeIndex<T>, &FrameVersion) -> Result<U, String>,
+    ) -> Result<U, String> {
         let slot = sframe_slot(path);
-        let directory =
-            || std::fs::metadata(path).map_err(|e| format!("Failed to read sframe directory: {e}"));
-        // Directories cannot be told apart safely without inodes.
-        let index_file = || {
-            let metadata = std::fs::metadata(path.join("chunks.b2frame"));
-            let metadata = metadata.ok().filter(|_| cfg!(not(unix)));
-            metadata.and_then(|m| FileIdentity::of(&m))
-        };
-        for _ in 0..1000 {
+        let mut start = None;
+        for tries in 1.. {
             let lock = lock_sframe_for_reading(slot);
-            let (version, found) = (FrameVersion::of(&directory()?), index_file());
-            let (bytes, header_size) = read_sframe_index_at(path, offset)?;
+            let dir = match SframeDir::open(path) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    drop(lock);
+                    let start = start.get_or_insert_with(Instant::now);
+                    if start.elapsed() < SFRAME_READ_TIME && wait_for_sframe_dir(path, &err) {
+                        continue;
+                    }
+                    return Err(format!("Failed to read sframe directory: {err}"));
+                }
+            };
+            let index = read_sframe_index_at(path, offset);
             drop(lock);
-            let (offsets, offsets_end) = parse_sframe_offsets(&bytes, header_size)?;
-            let decoded = decode(&bytes, header_size, offsets_end)?;
-            let lock = lock_sframe_for_reading(slot);
-            if version.check(&directory()?).is_ok() && index_file() == found {
+            let result = index.and_then(|(bytes, header_size)| {
+                let (offsets, offsets_end) = parse_sframe_offsets(&bytes, header_size)?;
                 let index = SframeIndex {
+                    decoded: decode(&bytes, header_size, offsets_end)?,
                     bytes,
                     header_size,
                     offsets,
                     offsets_end,
-                    decoded,
                 };
-                return Ok((index, lock));
+                let _lock = lock_sframe_for_reading(slot);
+                if !dir.is_at(path) {
+                    return Err(FRAME_REWRITTEN.into());
+                }
+                read_chunks(index, &dir.version)
+            });
+            // Errors may come from files of different versions as well.
+            let is_same = {
+                let _lock = lock_sframe_for_reading(slot);
+                dir.is_at(path)
+            };
+            if is_same {
+                return result;
+            }
+            let start = start.get_or_insert_with(Instant::now);
+            if tries >= SFRAME_READ_TRIES && start.elapsed() >= SFRAME_READ_TIME {
+                break;
             }
         }
         Err("Sparse frame keeps being replaced".into())
@@ -9760,7 +9959,7 @@ pub mod frame {
                 continue;
             }
             let chunk_path = sframe_chunk_path_for_id(path, chunk_id)?;
-            let mut file = std::fs::File::open(&chunk_path)
+            let mut file = open_sframe_chunk(&chunk_path)
                 .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))?;
             let file_len = file
                 .metadata()
@@ -9842,22 +10041,24 @@ pub mod frame {
     }
 
     pub fn read_sframe_dir_at(path: &Path, offset: u64) -> Result<Schunk, String> {
-        let (index, lock) = lock_sframe_at(path, offset, |_, _, _| Ok(()))?;
-        let frame = contiguous_frame_from_sframe_index(
-            &index.bytes,
-            index.header_size,
-            &index.offsets,
-            index.offsets_end,
-            path,
-        )?;
-        drop(lock);
-        let mut offsets = index.offsets;
+        let read_chunks = |index: SframeIndex<()>, _: &FrameVersion| {
+            let frame = contiguous_frame_from_sframe_index(
+                &index.bytes,
+                index.header_size,
+                &index.offsets,
+                index.offsets_end,
+                path,
+            )?;
+            Ok((frame, index.offsets, index.bytes.len()))
+        };
+        let (frame, mut offsets, index_len) =
+            read_sframe_at(path, offset, |_, _, _| Ok(()), read_chunks)?;
         let mut schunk = read_frame(&frame)?;
         schunk.storage = FrameStorage::Sparse;
         // Without the empty chunks at the end that were left out.
         offsets.truncate(schunk.chunks.len());
         schunk.frame_offsets = Some(offsets);
-        schunk.attached_frame_len = i64::try_from(index.bytes.len()).ok();
+        schunk.attached_frame_len = i64::try_from(index_len).ok();
         Ok(schunk)
     }
 
@@ -9867,11 +10068,21 @@ pub mod frame {
     }
 
     pub fn read_lazy_sframe_dir_at(path: &Path, offset: u64) -> Result<LazySchunk, String> {
-        let (index, _lock) = lock_sframe_at(path, offset, parse_sframe_index_metadata)?;
+        read_sframe_at(
+            path,
+            offset,
+            parse_sframe_index_metadata,
+            |index, version| read_lazy_sframe_chunks(path, index, version.clone()),
+        )
+    }
+
+    /// The part of [`read_lazy_sframe_dir_at`] that looks at the chunk files.
+    fn read_lazy_sframe_chunks(
+        path: &Path,
+        index: SframeIndex<FrameMetadata>,
+        version: FrameVersion,
+    ) -> Result<LazySchunk, String> {
         let (offsets, meta) = (index.offsets, index.decoded);
-        let dir = std::fs::metadata(path)
-            .map_err(|e| format!("Failed to read sframe directory metadata: {e}"))?;
-        let version = FrameVersion::of(&dir);
         let chunk_spec = FrameChunkSpec {
             typesize: meta.cparams.typesize,
         };
@@ -9945,7 +10156,7 @@ pub mod frame {
             let file_len = std::fs::metadata(&chunk_path)
                 .map_err(|e| format!("Failed to stat sparse frame chunk: {e}"))?
                 .len();
-            let mut file = std::fs::File::open(&chunk_path)
+            let mut file = open_sframe_chunk(&chunk_path)
                 .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))?;
             let header = read_chunk_header_at(&mut file, 0, file_len)?;
             validate_embedded_chunk_header(&header, &chunk_spec)?;
@@ -19013,5 +19224,314 @@ mod tests {
         ] {
             assert_eq!(err.unwrap(), "Invalid frame: invalid chunk header");
         }
+    }
+
+    /// A sparse frame of `len` chunks that are filled with `value`.
+    #[cfg(unix)]
+    fn write_filled_sframe(path: &Path, value: u8, len: usize) {
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        for idx in 0..len {
+            let mut data = vec![value; 400];
+            data[0] = idx as u8;
+            schunk.append_buffer(&data).unwrap();
+        }
+        schunk.write_sparse_frame_dir(path).unwrap();
+    }
+
+    /// Run `test` while `hook` is called before every chunk file that it opens, with
+    /// the number of earlier calls. Returns the number of calls too.
+    #[cfg(unix)]
+    fn with_chunk_hook<T>(
+        mut hook: impl FnMut(usize) + 'static,
+        test: impl FnOnce() -> T,
+    ) -> (T, usize) {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = std::rc::Rc::clone(&calls);
+        BEFORE_SFRAME_CHUNK.set(Some(Box::new(move || {
+            hook(counter.replace(counter.get() + 1));
+        })));
+        let result = test();
+        BEFORE_SFRAME_CHUNK.set(None);
+        (result, calls.get())
+    }
+
+    /// What all chunks of a frame are filled with, read eagerly or lazily.
+    #[cfg(unix)]
+    fn sframe_filling(path: &Path, lazy: bool) -> Result<(usize, Vec<u8>), String> {
+        let (nchunks, data) = match lazy {
+            true => {
+                let schunk = Schunk::open_lazy_frame(path)?;
+                (schunk.nchunks(), schunk.decompress_all()?)
+            }
+            false => {
+                let schunk = Schunk::open(path.to_str().unwrap())?;
+                (schunk.nchunks(), schunk.decompress_all()?)
+            }
+        };
+        let mut values: Vec<u8> = data.chunks(400).flat_map(|c| c[1..].to_vec()).collect();
+        values.dedup();
+        Ok((nchunks as usize, values))
+    }
+
+    /// Other processes replace a directory with plain renames, as this does.
+    #[cfg(unix)]
+    #[test]
+    fn sparse_frame_replaced_by_another_process_is_never_mixed() {
+        for (lazy, new_len) in [(false, 4), (false, 1), (true, 4), (true, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = ["frame", "new", ".frame.old.1.0"].map(|name| dir.path().join(name));
+            let [path, new, old] = paths.clone();
+            write_filled_sframe(&path, 1, 4);
+            write_filled_sframe(&new, 2, new_len);
+            let swap = move |call| {
+                if call == 1 {
+                    std::fs::rename(&path, &old).unwrap();
+                    std::fs::rename(&new, &path).unwrap();
+                }
+            };
+            let (filling, _) = with_chunk_hook(swap, || sframe_filling(&paths[0], lazy));
+            assert_eq!(filling, Ok((new_len, vec![2])), "lazy {lazy}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sparse_frame_missing_while_it_is_replaced_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let [path, old] = ["frame", ".frame.old.1.0"].map(|name| dir.path().join(name));
+        for lazy in [false, true] {
+            write_filled_sframe(&path, 1, 3);
+            std::fs::rename(&path, &old).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    std::fs::rename(&old, &path).unwrap();
+                });
+                assert_eq!(sframe_filling(&path, lazy), Ok((3, vec![1])));
+            });
+            // It goes away while its chunks are being read.
+            let (from, to) = (path.clone(), old.clone());
+            let hide = move |call| {
+                if call == 1 {
+                    std::fs::rename(&from, &to).unwrap();
+                    let (from, to) = (from.clone(), to.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(30));
+                        std::fs::rename(&to, &from).unwrap();
+                    });
+                }
+            };
+            let (filling, _) = with_chunk_hook(hide, || sframe_filling(&path, lazy));
+            assert_eq!(filling, Ok((3, vec![1])));
+        }
+
+        // Neither a frame that is not there nor a missing chunk is waited for.
+        let missing = dir.path().join("missing");
+        let not_found = std::io::ErrorKind::NotFound.into();
+        assert!(!is_sframe_being_replaced(&missing, &not_found));
+        let err = Schunk::open(missing.to_str().unwrap()).err().unwrap();
+        assert!(
+            err.starts_with("Failed to read file: No such file"),
+            "{err}"
+        );
+        let err = Schunk::open_sparse_frame(&missing).err().unwrap();
+        assert!(
+            err.starts_with("Failed to read sframe directory: No such file"),
+            "{err}"
+        );
+        std::fs::rename(sframe_chunk_path(&path, 1), dir.path().join("chunk")).unwrap();
+        let (result, calls) = with_chunk_hook(|_| (), || Schunk::open_sparse_frame(&path));
+        let err = result.err().unwrap();
+        assert!(
+            err.starts_with("Failed to open sparse frame chunk: No such file"),
+            "{err}"
+        );
+        assert_eq!(calls, 2);
+        // After a crash the old version may stay there without a new one.
+        std::fs::rename(&path, &old).unwrap();
+        let start = Instant::now();
+        assert!(Schunk::open_sparse_frame(&path).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_sparse_frame_that_is_always_replaced_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let [path, other] = ["frame", "other"].map(|name| dir.path().join(name));
+        let hidden = dir.path().join(".frame.old.1.0");
+        write_filled_sframe(&path, 1, 3);
+        write_filled_sframe(&other, 2, 3);
+        let target = path.clone();
+        let swap = move |_| {
+            std::fs::rename(&target, &hidden).unwrap();
+            std::fs::rename(&other, &target).unwrap();
+            std::fs::rename(&hidden, &other).unwrap();
+        };
+        let start = Instant::now();
+        // Three chunks are an odd number of swaps, so each try ends with the other one.
+        let (result, _) = with_chunk_hook(swap, || Schunk::open_sparse_frame(&path));
+        assert_eq!(result.err().unwrap(), "Sparse frame keeps being replaced");
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sparse_frame_is_not_read_again_for_each_append() {
+        for lazy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("frame");
+            write_filled_sframe(&path, 1, 3);
+            let (index, new_index) = (path.join("chunks.b2frame"), path.join("staging"));
+            let append = move |_| {
+                std::fs::copy(&index, &new_index).unwrap();
+                std::fs::rename(&new_index, &index).unwrap();
+            };
+            let (result, calls) = with_chunk_hook(append, || match lazy {
+                true => Schunk::open_lazy_frame(&path).map(|schunk| schunk.nchunks()),
+                false => Schunk::open_sparse_frame(&path).map(|schunk| schunk.nchunks()),
+            });
+            assert_eq!((result, calls), (Ok(3), 3));
+        }
+    }
+
+    /// Write a frame of either kind that is filled with `value`.
+    #[cfg(unix)]
+    fn write_filled_frame(path: &Path, value: u8, sparse: bool) {
+        write_filled_sframe(&path.with_extension("sparse"), value, 3);
+        let schunk = Schunk::open_sparse_frame(path.with_extension("sparse")).unwrap();
+        match sparse {
+            true => schunk.write_sparse_frame_dir(path).unwrap(),
+            false => schunk.to_file(path.to_str().unwrap()).unwrap(),
+        }
+    }
+
+    /// Other processes replace frames with plain file operations, as this does.
+    #[cfg(unix)]
+    #[test]
+    fn lazy_frame_notices_another_one_with_the_same_inode() {
+        for sparse in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let [path, source, new] = ["frame", "source", "new"].map(|n| dir.path().join(n));
+            write_filled_frame(&path, 1, sparse);
+            write_filled_frame(&source, 2, sparse);
+            let schunk = Schunk::open_lazy_frame(&path).unwrap();
+            let metadata = std::fs::metadata(&path).unwrap();
+
+            // This does not depend on the file system.
+            let mut version = FrameVersion::of(&metadata);
+            version.created = CreationTime(None);
+            assert!(version.check(&metadata).is_ok());
+            if let Some(created) = CreationTime::of(&metadata).0 {
+                version.created = CreationTime(Some(created - Duration::from_secs(1)));
+                assert!(version.check(&metadata).is_err());
+            } else {
+                eprintln!("no creation times here, so this is not tested");
+                continue;
+            }
+
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(20));
+                if sparse {
+                    std::fs::create_dir(&new).unwrap();
+                    for entry in std::fs::read_dir(&source).unwrap() {
+                        let entry = entry.unwrap();
+                        std::fs::copy(entry.path(), new.join(entry.file_name())).unwrap();
+                    }
+                    std::fs::remove_dir_all(&path).unwrap();
+                } else {
+                    std::fs::copy(&source, &new).unwrap();
+                }
+                std::fs::rename(&new, &path).unwrap();
+                // With another inode, or with the same one.
+                assert_eq!(schunk.decompress_chunk(0), Err(FRAME_REWRITTEN.into()));
+                if inode_of(&std::fs::metadata(&path).unwrap()) == inode_of(&metadata) {
+                    break;
+                }
+            }
+            assert_eq!(sframe_filling(&path, true), Ok((3, vec![2])));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harmless_changes_do_not_make_a_frame_another_one() {
+        use std::os::unix::fs::PermissionsExt;
+        for sparse in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let [path, other] = ["frame", "other"].map(|name| dir.path().join(name));
+            write_filled_frame(&path, 1, sparse);
+            let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+            // The first append rewrites the frame.
+            schunk.append_buffer(&[1; 400]).unwrap();
+            let index = match sparse {
+                true => path.join("chunks.b2frame"),
+                false => path.clone(),
+            };
+            let inode = || inode_of(&std::fs::metadata(&path).unwrap());
+            let before = inode();
+            let lazy = Schunk::open_lazy_frame(&path).unwrap();
+            let check = |step: &str| {
+                assert_eq!(inode(), before, "{step}");
+                let data = lazy.decompress_all();
+                assert_eq!(
+                    data.map(|data| data.len()),
+                    Ok(1600),
+                    "{step}, sparse {sparse}"
+                );
+            };
+            for step in 0..3 {
+                std::thread::sleep(Duration::from_millis(20));
+                schunk.append_buffer(&[1; 400]).unwrap();
+                check("append");
+                schunk
+                    .add_vlmetalayer(&format!("vl{step}"), b"abc")
+                    .unwrap();
+                schunk.append_buffer(&[1; 400]).unwrap();
+                check("metalayer and append");
+                let mode = std::fs::Permissions::from_mode(0o600);
+                std::fs::set_permissions(&index, mode).unwrap();
+                schunk.append_buffer(&[1; 400]).unwrap();
+                check("permissions of the file");
+                if sparse {
+                    let mode = std::fs::Permissions::from_mode(0o700);
+                    std::fs::set_permissions(&path, mode).unwrap();
+                    schunk.append_buffer(&[1; 400]).unwrap();
+                    check("permissions of the directory");
+                } else {
+                    std::fs::copy(&path, &other).unwrap();
+                    assert!(sframe_filling(&other, true).is_ok());
+                    check("copy");
+                }
+                let moved = dir.path().join("moved");
+                std::fs::rename(&path, &moved).unwrap();
+                std::fs::rename(&moved, &path).unwrap();
+                check("renamed and back");
+                schunk.append_buffer(&[1; 400]).unwrap();
+                check("append after renaming");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lazy_chunk_of_a_frame_replaced_while_it_is_opened_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["frame", "new", ".frame.old.1.0"];
+        let paths = names.map(|name| dir.path().join(name));
+        let [path, new, old] = paths.clone();
+        write_filled_sframe(&path, 1, 3);
+        write_filled_sframe(&new, 2, 3);
+        let schunk = Schunk::open_lazy_frame(&path).unwrap();
+        let swap = move |call| match call {
+            0 => std::fs::rename(&path, &old).unwrap(),
+            _ => std::fs::rename(&new, &path).unwrap(),
+        };
+        let read = || [0, 0].map(|idx| schunk.decompress_chunk(idx).err());
+        let (errors, _) = with_chunk_hook(swap, read);
+        assert_eq!(
+            errors,
+            [Some(FRAME_REWRITTEN.into()), Some(FRAME_REWRITTEN.into())]
+        );
     }
 }

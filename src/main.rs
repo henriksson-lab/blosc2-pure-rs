@@ -114,7 +114,8 @@ fn parse_chunksize(value: &str) -> Result<usize, String> {
 ///
 /// Reads the input file in `chunksize` segments, appends each as a chunk to a [`Schunk`]
 /// configured with `options`, streams the super-chunk frame to disk, and prints ratio and
-/// throughput statistics. Read the first input chunk before replacing the destination.
+/// throughput statistics. The first input chunk is read and compressed before the destination
+/// is replaced, so parameters that cannot work leave an existing file alone.
 fn compress_file(input: &Path, output: &Path, options: CompressOptions) -> io::Result<()> {
     if options.chunksize == 0 {
         return Err(io::Error::new(
@@ -158,13 +159,18 @@ fn compress_file(input: &Path, output: &Path, options: CompressOptions) -> io::R
 
     let first_read = read_next_chunk(&mut finput, &mut buf)?;
 
-    // The first chunk is the largest one, so check it before replacing the output.
+    // The first chunk is the largest one, so check and compress it before replacing the output.
     if first_read.min(options.blocksize as usize) > BLOSC2_MAXBLOCKSIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("blocksize must not exceed {BLOSC2_MAXBLOCKSIZE} bytes"),
         ));
     }
+
+    let first_chunk = match first_read {
+        0 => Vec::new(),
+        _ => compress_input_chunk(&schunk, &buf[..first_read], 0)?,
+    };
 
     remove_existing_output_like_c(output);
     if c_frame_storage_output_still_exists(output) {
@@ -193,14 +199,14 @@ fn compress_file(input: &Path, output: &Path, options: CompressOptions) -> io::R
     let file = File::create(final_output.as_ref())?;
     let mut stream = frame::FixedFrameStreamWriter::new(&schunk, file)
         .map_err(|_| io::Error::other("Error in appending data to destination file"))?;
-    let mut nchunk = 0i64;
-    append_streamed_compressed_chunk(&schunk, &mut stream, &buf[..first_read], nchunk)?;
-    nchunk += 1;
+    append_streamed_compressed_chunk(&mut stream, &first_chunk)?;
+    let mut nchunk = 1i64;
 
     if first_read == options.chunksize {
         loop {
             let bytes_read = read_next_chunk(&mut finput, &mut buf)?;
-            append_streamed_compressed_chunk(&schunk, &mut stream, &buf[..bytes_read], nchunk)?;
+            let chunk = compress_input_chunk(&schunk, &buf[..bytes_read], nchunk)?;
+            append_streamed_compressed_chunk(&mut stream, &chunk)?;
             nchunk += 1;
             if bytes_read < options.chunksize {
                 break;
@@ -220,19 +226,23 @@ fn compress_file(input: &Path, output: &Path, options: CompressOptions) -> io::R
     Ok(())
 }
 
-fn append_streamed_compressed_chunk<W: Write + io::Seek>(
-    schunk: &Schunk,
-    stream: &mut frame::FixedFrameStreamWriter<W>,
-    chunk: &[u8],
-    nchunk: i64,
-) -> io::Result<()> {
+/// Message of the C example; the reason follows it if there is one to tell.
+const APPEND_ERROR: &str = "Error in appending data to destination file";
+
+fn compress_input_chunk(schunk: &Schunk, chunk: &[u8], nchunk: i64) -> io::Result<Vec<u8>> {
     let mut cparams = schunk.cparams.clone();
     cparams.nchunk = nchunk;
     cparams.schunk = schunk as *const Schunk as usize;
-    let compressed = compress::compress_chunk(chunk, &cparams)
-        .map_err(|_| io::Error::other("Error in appending data to destination file"))?;
+    compress::compress_chunk(chunk, &cparams)
+        .map_err(|err| io::Error::other(format!("{APPEND_ERROR}: {err}")))
+}
+
+fn append_streamed_compressed_chunk<W: Write + io::Seek>(
+    stream: &mut frame::FixedFrameStreamWriter<W>,
+    compressed: &[u8],
+) -> io::Result<()> {
     stream
-        .append_compressed_chunk(&compressed)
+        .append_compressed_chunk(compressed)
         .map_err(|_| io::Error::other("Error in appending data to destination file"))
 }
 
@@ -421,7 +431,7 @@ fn write_decompressed_chunks<W: Write>(schunk: &Schunk, writer: &mut W) -> io::R
 
 fn c_example_exit_status(error: &io::Error) -> i32 {
     let message = error.to_string();
-    if message == "Error in appending data to destination file" {
+    if message.starts_with(APPEND_ERROR) {
         return -1;
     }
     if let Some(code) = message
@@ -454,7 +464,10 @@ fn c_example_write_error<WOut: Write, WErr: Write>(
             let _ = stderr.write_all(message.as_bytes());
             let _ = stderr.flush();
         }
-        message if message.starts_with("Decompression error.  Error code: ") => {
+        message
+            if message.starts_with(APPEND_ERROR)
+                || message.starts_with("Decompression error.  Error code: ") =>
+        {
             let _ = writeln!(stderr, "{message}");
         }
         _ => {

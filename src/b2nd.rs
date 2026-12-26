@@ -2068,6 +2068,10 @@ pub struct B2ndMeta {
     /// Shape of each block in items per dimension.
     pub blockshape: Vec<i32>,
     /// Data type as a string (NumPy dtype string when `dtype_format = 0`).
+    ///
+    /// A changed dtype is stored when the shape of the array changes next. It must
+    /// not be longer than the stored one then; [`B2ndArray::copy_with_meta`] has no
+    /// such limit.
     pub dtype: String,
     /// Format of the data type string. `0` means NumPy.
     pub dtype_format: i8,
@@ -2397,10 +2401,9 @@ impl B2ndMeta {
                 let dtype = std::str::from_utf8(&data[pos..end])
                     .map_err(|_| "B2ND dtype is not UTF-8")?
                     .to_string();
+                // As in C, more bytes may follow: a metalayer keeps its size when a
+                // shorter dtype is stored in it.
                 pos = end;
-                if pos != data.len() {
-                    return Err("Invalid B2ND metadata length");
-                }
                 (dtype, dtype_format, true)
             }
         };
@@ -2810,6 +2813,12 @@ impl B2ndArray {
     ///
     /// The returned array has independent metadata but shares chunk backing
     /// with the source for B2ND methods.
+    ///
+    /// Plugins that depend on the block shape see the one of the view, as in C.
+    /// Views of ZFP arrays give an error for compressed blocks, and so can those of
+    /// NDCELL and NDMEAN arrays. Views of NDLZ arrays can be read but usually not
+    /// written. Use [`Self::to_dense_buffer`] on the source and
+    /// [`Self::from_dense_buffer`] for such arrays instead.
     pub fn expand_dims_view(&self, axes: &[bool]) -> Result<Self, &'static str> {
         self.ensure_viewable_metalayers()?;
         if axes.len() > B2ND_MAX_DIM {
@@ -3621,6 +3630,8 @@ impl B2ndArray {
             }
             return Err("Cannot resize a view of a file-backed array");
         }
+        // Fail before any chunk is compressed.
+        self.encoded_meta(&new_meta)?;
 
         self.atomic_mutation(|array| array.resize_chunks(new_meta, &resize, fill))
     }
@@ -3717,6 +3728,19 @@ impl B2ndArray {
         self.commit_chunks_and_meta(&deleted, None, &fresh, chunk_nbytes, replaced, new_meta)
     }
 
+    /// `meta` as it goes into the present b2nd metalayer. That cannot change its
+    /// size, so the rest of it is zeros after a shorter dtype.
+    fn encoded_meta(&self, meta: &B2ndMeta) -> Result<Vec<u8>, &'static str> {
+        let mut encoded = meta.serialize()?;
+        if let Some(stored) = self.schunk.metalayer(B2ND_METALAYER_NAME) {
+            if encoded.len() > stored.len() {
+                return Err("B2ND dtype is longer than the stored one, copy the array instead");
+            }
+            encoded.resize(stored.len(), 0);
+        }
+        Ok(encoded)
+    }
+
     /// Store changed chunks (see [`Schunk::rearrange_chunks`]) and their metadata.
     fn commit_chunks_and_meta(
         &mut self,
@@ -3727,7 +3751,7 @@ impl B2ndArray {
         replaced: Vec<(usize, Vec<u8>)>,
         meta: B2ndMeta,
     ) -> Result<(), &'static str> {
-        let encoded = meta.serialize()?;
+        let encoded = self.encoded_meta(&meta)?;
         self.schunk
             .rearrange_chunks(deleted, appended, fresh, chunk_nbytes, replaced, &encoded)?;
         self.schunk.cparams.b2nd_metalayer = Some(encoded.clone());
@@ -6236,10 +6260,12 @@ mod tests {
     }
 
     #[test]
-    fn test_b2nd_meta_rejects_trailing_bytes() {
+    fn test_b2nd_meta_ignores_trailing_bytes_like_c() {
         let meta = B2ndMeta::new(vec![2], vec![2], vec![1], "|u1", 0).unwrap();
         let mut encoded = meta.serialize().unwrap();
         encoded.push(0xff);
+        assert_eq!(B2ndMeta::deserialize(&encoded).unwrap(), meta);
+        encoded.truncate(encoded.len() - 2);
         assert_eq!(
             B2ndMeta::deserialize(&encoded).err(),
             Some("Invalid B2ND metadata length")
@@ -6956,8 +6982,8 @@ mod tests {
         let mut content_with_trailer = content.clone();
         content_with_trailer.extend_from_slice(b"extra");
         assert_eq!(
-            B2ndMeta::deserialize(&content_with_trailer).err(),
-            Some("Invalid B2ND metadata length")
+            B2ndMeta::deserialize(&content_with_trailer).unwrap(),
+            scalar_meta
         );
 
         let empty_meta = B2ndMeta::new(vec![0, 3], vec![2, 2], vec![1, 1], "", 0).unwrap();
@@ -8096,6 +8122,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_b2nd_changed_dtype_is_stored_in_the_old_space() {
+        let dir = tempfile::tempdir().unwrap();
+        for sparse in [false, true] {
+            let path = dir.path().join(format!("array-{sparse}"));
+            let old_dtype = "[('a', '<i4')]";
+            let meta = B2ndMeta::new(vec![8], vec![4], vec![2], old_dtype, 0).unwrap();
+            let cparams = CParams {
+                typesize: 4,
+                ..Default::default()
+            };
+            let array =
+                B2ndArray::from_dense_buffer(meta, &[3; 32], cparams, DParams::default()).unwrap();
+            match sparse {
+                true => array.save_sframe(&path).unwrap(),
+                false => array.schunk.to_file(path.to_str().unwrap()).unwrap(),
+            }
+            let mut array = B2ndArray::open(&path).unwrap();
+            let layer = array.schunk.metalayer(B2ND_METALAYER_NAME).unwrap();
+            let layer_len = layer.len();
+
+            array.meta.dtype = format!("{old_dtype} ");
+            let expected = Err("B2ND dtype is longer than the stored one, copy the array instead");
+            assert_eq!(array.resize(vec![9]), expected);
+            assert_eq!(array.append(0, &[4], &[1; 16]), expected);
+            assert_eq!(array.shape(), [8]);
+            let stored = B2ndArray::open(&path).unwrap();
+            assert_eq!((stored.shape(), &*stored.meta.dtype), (&[8][..], old_dtype));
+
+            array.meta.dtype = "<i4".to_string();
+            array.resize(vec![9]).unwrap();
+            array.append(0, &[1], &[7; 4]).unwrap();
+            let layer = array.schunk.metalayer(B2ND_METALAYER_NAME).unwrap();
+            assert_eq!(layer.len(), layer_len);
+            assert!(layer.ends_with(&[0; 11]));
+            let view = array.expand_dims_view(&[true, false]).unwrap();
+            // Nothing changes, so the view stays valid.
+            array.resize(vec![10]).unwrap();
+            let expected = [&[3; 32][..], &[0; 4], &[7; 4]].concat();
+            assert_eq!(view.to_dense_buffer().unwrap(), expected);
+            let stored = B2ndArray::open(&path).unwrap();
+            assert_eq!(stored.meta, array.meta);
+            assert_eq!(stored.to_dense_buffer().unwrap(), expected);
+        }
+    }
+
+    #[cfg(feature = "plugin-zfp")]
+    #[test]
+    fn test_b2nd_zfp_array_works_after_a_shorter_dtype() {
+        let meta = B2ndMeta::new(vec![16], vec![8], vec![8], "[('a', '<f4')]", 0).unwrap();
+        let data: Vec<u8> = (0..16).flat_map(|i| (i as f32).to_ne_bytes()).collect();
+        let cparams = CParams {
+            compcode: BLOSC_CODEC_ZFP_FIXED_RATE,
+            compcode_meta: 60,
+            typesize: 4,
+            filters: [0; BLOSC2_MAX_FILTERS],
+            ..Default::default()
+        };
+        let mut array =
+            B2ndArray::from_dense_buffer(meta, &data, cparams, DParams::default()).unwrap();
+        array.meta.dtype = "<f4".to_string();
+        array.resize(vec![12]).unwrap();
+        assert_eq!(array.to_dense_buffer().unwrap().len(), 48);
+        array.set_slice(&[0], &[8], &data[..32]).unwrap();
+        assert_eq!(array.to_dense_buffer().unwrap().len(), 48);
     }
 
     #[test]
