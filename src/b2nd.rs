@@ -3805,24 +3805,32 @@ impl B2ndArray {
                 let Some(old_chunk) = old_chunk(linear_chunk) else {
                     continue;
                 };
-                let old_data = reader.read(old_chunk)?;
-                if old_data.len() != chunk_nbytes {
+                let cells = growth_cells_in_chunk(new_meta, &chunk_index, &growth)?;
+                let block_nbytes = layout.block_nitems * typesize;
+                let mut maskout = vec![true; chunk_nbytes / block_nbytes];
+                for_each_growth_run(new_meta, &layout, &cells, |start, _| {
+                    maskout[start / block_nbytes] = false;
+                })?;
+                let is_partial = maskout.contains(&true);
+                let mut data = reader.read_masked(old_chunk, is_partial.then_some(maskout))?;
+                if data.len() != chunk_nbytes {
                     return Err("B2ND chunk size does not match metadata");
                 }
-                let mut data = old_data.clone();
-                zero_growth_cells_in_chunk(
-                    new_meta,
-                    &layout,
-                    &chunk_index,
-                    &growth,
-                    &mut data,
-                    typesize,
-                )?;
                 // Usually the padding is zero already; then leave the chunk as it is.
-                if data != old_data {
-                    let chunk = writer.compress(linear_chunk, &data)?;
-                    replaced.push((linear_chunk, chunk));
+                let mut is_zero = true;
+                for_each_growth_run(new_meta, &layout, &cells, |start, len| {
+                    is_zero &= data[start..start + len].iter().all(|&byte| byte == 0);
+                })?;
+                if is_zero {
+                    continue;
                 }
+                if is_partial {
+                    data = reader.read_masked(old_chunk, None)?;
+                }
+                for_each_growth_run(new_meta, &layout, &cells, |start, len| {
+                    data[start..start + len].fill(0);
+                })?;
+                replaced.push((linear_chunk, writer.compress(linear_chunk, &data)?));
             }
         }
         Ok(replaced)
@@ -4403,101 +4411,56 @@ fn chunk_origin_in_resize_region(
     Ok(false)
 }
 
-fn zero_growth_cells_in_chunk(
+/// New cells of a chunk, as one box for each axis that grows inside it: the first
+/// item in the chunk and the extents. Boxes can overlap.
+fn growth_cells_in_chunk(
     meta: &B2ndMeta,
-    layout: &B2ndLayout,
     chunk_index: &[usize],
     growth: &[Option<std::ops::Range<usize>>],
-    chunk: &mut [u8],
-    typesize: usize,
-) -> Result<(), &'static str> {
-    let ndim = meta.ndim();
-    let mut extents = vec![0usize; ndim];
-    for axis in 0..ndim {
-        let chunk_start = chunk_index[axis]
-            .checked_mul(meta.chunkshape[axis] as usize)
-            .ok_or("B2ND chunk index overflow")?;
-        let chunk_stop = chunk_start
-            .checked_add(meta.chunkshape[axis] as usize)
-            .ok_or("B2ND chunk index overflow")?
-            .min(meta.shape[axis] as usize);
-        extents[axis] = chunk_stop - chunk_start;
+) -> Result<Vec<(Vec<usize>, Vec<usize>)>, &'static str> {
+    let (origin, extents) = chunk_logical_region(meta, chunk_index)?;
+    let mut boxes = Vec::new();
+    for (axis, cells) in growth.iter().enumerate() {
+        let Some(cells) = cells else {
+            continue;
+        };
+        let start = cells.start.max(origin[axis]);
+        let stop = cells.end.min(origin[axis] + extents[axis]);
+        if start < stop {
+            let mut box_start = vec![0; extents.len()];
+            let mut box_extents = extents.clone();
+            box_start[axis] = start - origin[axis];
+            box_extents[axis] = stop - start;
+            boxes.push((box_start, box_extents));
+        }
     }
-
-    let mut idx = vec![0usize; ndim];
-    zero_growth_cells_in_chunk_inner(
-        0,
-        &extents,
-        &mut idx,
-        meta,
-        layout,
-        chunk_index,
-        growth,
-        chunk,
-        typesize,
-    )
+    Ok(boxes)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn zero_growth_cells_in_chunk_inner(
-    dim: usize,
-    extents: &[usize],
-    idx: &mut [usize],
+/// Call `visit` with the byte offset in the chunk and the length of every run of
+/// `cells` from [`growth_cells_in_chunk`]. A run never crosses a block border.
+fn for_each_growth_run(
     meta: &B2ndMeta,
     layout: &B2ndLayout,
-    chunk_index: &[usize],
-    growth: &[Option<std::ops::Range<usize>>],
-    chunk: &mut [u8],
-    typesize: usize,
+    cells: &[(Vec<usize>, Vec<usize>)],
+    mut visit: impl FnMut(usize, usize),
 ) -> Result<(), &'static str> {
-    if dim < extents.len() {
-        for value in 0..extents[dim] {
-            idx[dim] = value;
-            zero_growth_cells_in_chunk_inner(
-                dim + 1,
-                extents,
-                idx,
-                meta,
-                layout,
-                chunk_index,
-                growth,
-                chunk,
-                typesize,
-            )?;
-        }
-        return Ok(());
+    // There is no dense buffer, so its offsets do not matter.
+    let unused = vec![0; meta.ndim()];
+    for (start, extents) in cells {
+        for_each_chunk_run(
+            meta,
+            layout,
+            start,
+            extents,
+            &unused,
+            &unused,
+            |chunk_start, _, len| {
+                visit(chunk_start, len);
+                Ok(())
+            },
+        )?;
     }
-
-    let mut is_new = false;
-    for axis in 0..idx.len() {
-        let global_idx = chunk_index[axis]
-            .checked_mul(meta.chunkshape[axis] as usize)
-            .and_then(|start| start.checked_add(idx[axis]))
-            .ok_or("B2ND chunk index overflow")?;
-        if growth[axis]
-            .as_ref()
-            .is_some_and(|range| range.contains(&global_idx))
-        {
-            is_new = true;
-        }
-    }
-    if !is_new {
-        return Ok(());
-    }
-
-    let dst = b2nd_chunk_offset(
-        idx,
-        &layout.extchunkshape,
-        &meta.blockshape,
-        &layout.blocks_in_chunk,
-        layout.block_nitems,
-        layout.typesize,
-    )?;
-    let dst_end = dst.checked_add(typesize).ok_or("B2ND copy overflow")?;
-    let dst_item = chunk
-        .get_mut(dst..dst_end)
-        .ok_or("B2ND destination too small")?;
-    dst_item.fill(0);
     Ok(())
 }
 
@@ -5629,52 +5592,6 @@ fn for_each_chunk_run(
         idx[dim] += 1;
         idx[dim + 1..].fill(0);
     }
-}
-
-/// Byte offset of item `idx` inside a padded chunk laid out as a grid of
-/// row-major blocks (the C-Blosc2 b2nd in-chunk layout).
-fn b2nd_chunk_offset(
-    idx: &[usize],
-    extchunkshape: &[i32],
-    blockshape: &[i32],
-    blocks_in_chunk: &[usize],
-    block_nitems: usize,
-    typesize: usize,
-) -> Result<usize, &'static str> {
-    let ndim = idx.len();
-    let block_index = b2nd_block_index(idx, blockshape, blocks_in_chunk)?;
-    let mut inblock_index = 0usize;
-    for dim in 0..ndim {
-        let block = blockshape[dim] as usize;
-        let extchunk = extchunkshape[dim] as usize;
-        if idx[dim] >= extchunk {
-            return Err("B2ND chunk index out of range");
-        }
-        inblock_index = inblock_index
-            .checked_mul(block)
-            .and_then(|value| value.checked_add(idx[dim] % block))
-            .ok_or("B2ND chunk offset overflow")?;
-    }
-    block_index
-        .checked_mul(block_nitems)
-        .and_then(|value| value.checked_add(inblock_index))
-        .and_then(|value| value.checked_mul(typesize))
-        .ok_or("B2ND chunk offset overflow")
-}
-
-fn b2nd_block_index(
-    idx: &[usize],
-    blockshape: &[i32],
-    blocks_in_chunk: &[usize],
-) -> Result<usize, &'static str> {
-    idx.iter().zip(blockshape).zip(blocks_in_chunk).try_fold(
-        0usize,
-        |acc, ((&coord, &block), &blocks)| {
-            acc.checked_mul(blocks)
-                .and_then(|value| value.checked_add(coord / block as usize))
-                .ok_or("B2ND chunk offset overflow")
-        },
-    )
 }
 
 #[cfg(test)]
@@ -8076,6 +7993,149 @@ mod tests {
             expected[row * 4..row * 4 + 2].copy_from_slice(&old[row * 4..row * 4 + 2]);
         }
         assert_eq!(array.to_dense_buffer().unwrap(), expected);
+    }
+
+    static RESIZE_DECODED_BLOCKS: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_decoded_block(_: u8, _: usize, _: usize, src: &[u8], dest: &mut [u8]) {
+        RESIZE_DECODED_BLOCKS.fetch_add(1, Ordering::SeqCst);
+        dest.copy_from_slice(src);
+    }
+
+    #[test]
+    fn test_b2nd_resize_only_decodes_blocks_with_new_cells() {
+        fn forward(_: u8, _: usize, _: usize, src: &[u8], dest: &mut [u8]) {
+            dest.copy_from_slice(src);
+        }
+        const FILTER_ID: u8 = BLOSC2_USER_DEFINED_FILTERS_START + 55;
+        filters::register_filter(FILTER_ID, forward, count_decoded_block).unwrap();
+        let decoded = |resize: &mut dyn FnMut()| {
+            RESIZE_DECODED_BLOCKS.store(0, Ordering::SeqCst);
+            resize();
+            RESIZE_DECODED_BLOCKS.load(Ordering::SeqCst)
+        };
+        let mut filters = [0; BLOSC2_MAX_FILTERS];
+        filters[BLOSC2_MAX_FILTERS - 1] = FILTER_ID;
+        let cparams = CParams {
+            typesize: 1,
+            filters,
+            ..Default::default()
+        };
+        // Two chunks of 4 x 4 blocks, which hold 128 x 100 items.
+        let meta =
+            B2ndMeta::with_default_dtype(vec![256, 100], vec![128, 128], vec![32, 32], 1).unwrap();
+        let data: Vec<u8> = (0..25600).map(|i| 1 + (i / 100 % 200) as u8).collect();
+        let mut array =
+            B2ndArray::from_dense_buffer(meta, &data, cparams, DParams::default()).unwrap();
+        let chunks = array.schunk.chunks.clone();
+        assert!(chunks.iter().all(|chunk| chunk.len() < 100 * 128));
+
+        // The padding is zero: only the last column of blocks is looked at.
+        assert_eq!(decoded(&mut || array.resize(vec![256, 110]).unwrap()), 8);
+        assert_eq!(array.schunk.chunks, chunks);
+        assert_eq!(array.resize(vec![256, 60]), Ok(()));
+        // Old items are left in three columns. The new ones need whole chunks.
+        assert_eq!(
+            decoded(&mut || array.resize(vec![256, 100]).unwrap()),
+            24 + 32
+        );
+        assert!((0..2).all(|idx| array.schunk.chunks[idx] != chunks[idx]));
+        let mut expected = data;
+        for row in expected.chunks_mut(100) {
+            row[60..].fill(0);
+        }
+        assert_eq!(array.to_dense_buffer().unwrap(), expected);
+    }
+
+    #[test]
+    fn test_b2nd_resize_clears_stale_cells_in_all_layouts() {
+        fn hide_low_values(params: &mut PostfilterParams<'_>) -> i32 {
+            for (out, &value) in params.output.iter_mut().zip(params.input) {
+                *out = if value < 100 { 0 } else { value };
+            }
+            0
+        }
+        // Chunk and block shape; in the first two every block gets new cells.
+        let layouts = [
+            ([6, 5, 8], [6, 5, 8]),
+            ([3, 2, 4], [1, 2, 4]),
+            ([6, 5, 8], [2, 2, 3]),
+            ([4, 6, 7], [3, 1, 2]),
+        ];
+        let old: Vec<u8> = (0..6 * 5 * 8).map(|i| 1 + (i * 37 % 250) as u8).collect();
+        for (chunk, block) in layouts {
+            for (slot, filter) in [(4, BLOSC_DELTA), (5, BLOSC_DELTA), (5, BLOSC_SHUFFLE)] {
+                for nthreads in [1, 2] {
+                    let mut cparams = CParams {
+                        typesize: 1,
+                        nthreads,
+                        ..Default::default()
+                    };
+                    cparams.filters = [0; BLOSC2_MAX_FILTERS];
+                    cparams.filters[slot] = filter;
+                    let mut array = audit_array(&[6, 5, 8], &chunk, &block, &cparams);
+                    array.set_slice(&[0; 3], &[6, 5, 8], &old).unwrap();
+                    array.schunk.dparams.nthreads = nthreads;
+                    // Must not make old items look like zeros.
+                    array.schunk.dparams.postfilter = Some(hide_low_values);
+                    let view = array.expand_dims_view(&[true, false, false, false]);
+                    array.resize(vec![5, 3, 6]).unwrap();
+                    array.resize(vec![6, 5, 8]).unwrap();
+                    // Views got outdated by the resize, or keep their old items.
+                    let view = view.unwrap().to_dense_buffer();
+                    assert!(view.is_err() || view.unwrap().len() == old.len());
+
+                    array.schunk.dparams.postfilter = None;
+                    let mut expected = old.clone();
+                    for (idx, value) in expected.iter_mut().enumerate() {
+                        if idx / 40 >= 5 || idx / 8 % 5 >= 3 || idx % 8 >= 6 {
+                            *value = 0;
+                        }
+                    }
+                    assert_eq!(array.to_dense_buffer().unwrap(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_b2nd_failed_resize_leaves_the_array_alone() {
+        let cparams = CParams {
+            typesize: 1,
+            ..Default::default()
+        };
+        let mut array = audit_array(&[2, 200], &[1, 200], &[1, 50], &cparams);
+        array.resize(vec![2, 150]).unwrap();
+        let chunk = array.schunk.chunks[1].len();
+        array.schunk.chunks[1].truncate(chunk - 1);
+        let (chunks, meta) = (array.schunk.chunks.clone(), array.meta.clone());
+        // The first chunk has been changed by then.
+        assert!(array.resize(vec![2, 200]).is_err());
+        assert_eq!(array.schunk.chunks, chunks);
+        assert_eq!(array.meta, meta);
+    }
+
+    #[test]
+    fn test_b2nd_slices_of_vl_block_chunks() {
+        // Four VL blocks of three bytes, while the array has three blocks of four.
+        let mut schunk = Schunk::new(
+            CParams {
+                typesize: 1,
+                ..Default::default()
+            },
+            DParams::default(),
+        );
+        let data: Vec<u8> = (1..13).collect();
+        let blocks: Vec<&[u8]> = data.chunks(3).collect();
+        schunk.append_vlblocks(&blocks).unwrap();
+        let meta = B2ndMeta::with_default_dtype(vec![12], vec![12], vec![4], 1).unwrap();
+        schunk
+            .add_metalayer(B2ND_METALAYER_NAME, &meta.serialize().unwrap())
+            .unwrap();
+        let array = B2ndArray::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        assert_eq!(array.to_dense_buffer().unwrap(), data);
+        assert_eq!(array.get_slice(&[5], &[7]).unwrap(), data[5..7]);
+        assert_eq!(array.select_orthogonal(&[vec![11]]).unwrap(), [12]);
     }
 
     fn add_one_prefilter(params: &mut PrefilterParams<'_>) -> i32 {

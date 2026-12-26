@@ -511,9 +511,12 @@ impl ChunkReader<'_> {
         idx: usize,
         maskout: Option<Vec<bool>>,
     ) -> Result<Vec<u8>, &'static str> {
-        let (nbytes, _, blocksize) = compress::chunk_sizes(self.chunks.chunk(idx)?)?;
-        self.dparams.block_maskout =
-            maskout.filter(|maskout| maskout.len().checked_mul(blocksize) == Some(nbytes));
+        let chunk = self.chunks.chunk(idx)?;
+        let (nbytes, _, blocksize) = compress::chunk_sizes(chunk)?;
+        // With VL blocks, the block size in the header is their number instead.
+        let is_vl = ChunkHeader::read(chunk).is_ok_and(|header| header.vl_blocks());
+        self.dparams.block_maskout = maskout
+            .filter(|maskout| !is_vl && maskout.len().checked_mul(blocksize) == Some(nbytes));
         self.read(idx)
     }
 }
@@ -521,13 +524,15 @@ impl ChunkReader<'_> {
 /// Compresses chunks for a schunk one after another, see [`ChunkReader`].
 pub(crate) struct ChunkWriter {
     cparams: CParams,
+    /// `postfilter_user_data` for reading the chunks.
+    decode_user_data: usize,
 }
 
 impl ChunkWriter {
     /// Compress `data` like [`Schunk::update_chunk`] would for chunk `nchunk`.
     pub(crate) fn compress(&mut self, nchunk: usize, data: &[u8]) -> Result<Vec<u8>, &'static str> {
         self.cparams.nchunk = nchunk as i64;
-        compress::compress_schunk_chunk(data, &self.cparams)
+        compress::compress_schunk_chunk(data, &self.cparams, self.decode_user_data)
     }
 }
 
@@ -1068,7 +1073,8 @@ const UNKNOWN_CHUNK_SIZE: &str =
 ///
 /// Chunks that another handle of this process appends to the frame are not seen, and
 /// neither are its changes of metalayers between such appends. After any other change
-/// of the frame, reading its stored chunks gives an error; then open it again. The
+/// of the file or sparse directory, also of another frame in it, reading the stored
+/// chunks gives an error; then open the frame again. The
 /// same goes for appends that have to rewrite the frame, like the first one after
 /// opening it, and on systems other than Unix for all appends. Changes made by
 /// other programs may go unnoticed.
@@ -2770,11 +2776,7 @@ impl Schunk {
             return Err("Chunk index out of range");
         }
 
-        let mut cparams = self.cparams.clone();
-        cparams.nchunk = nchunk;
-        cparams.schunk = self as *const Self as usize;
-        cparams.b2nd_metalayer = schunk_b2nd_metalayer(self);
-        let chunk = compress::compress_schunk_chunk(data, &cparams)?;
+        let chunk = self.chunk_writer().compress(nchunk as usize, data)?;
         self.nbytes
             .checked_add(data.len() as i64)
             .ok_or("Schunk nbytes overflow")?;
@@ -3087,11 +3089,7 @@ impl Schunk {
         }
 
         let idx = nchunk as usize;
-        let mut cparams = self.cparams.clone();
-        cparams.nchunk = nchunk;
-        cparams.schunk = self as *const Self as usize;
-        cparams.b2nd_metalayer = schunk_b2nd_metalayer(self);
-        let chunk = compress::compress_schunk_chunk(data, &cparams)?;
+        let chunk = self.chunk_writer().compress(nchunk as usize, data)?;
         let force_variable_chunksize = self.update_forces_variable_chunksize(idx, &chunk)?;
         let persistent_offsets = self.persistent_offsets_after_update(idx, &chunk);
         self.commit_replaced_chunk(idx, chunk, persistent_offsets, force_variable_chunksize)?;
@@ -3103,7 +3101,10 @@ impl Schunk {
         let mut cparams = self.cparams.clone();
         cparams.schunk = self as *const Self as usize;
         cparams.b2nd_metalayer = schunk_b2nd_metalayer(self);
-        ChunkWriter { cparams }
+        ChunkWriter {
+            cparams,
+            decode_user_data: self.dparams.postfilter_user_data,
+        }
     }
 
     /// Like [`Self::chunk_writer`], but without the user's prefilter.
@@ -4229,11 +4230,12 @@ impl Schunk {
                 replacement_pos += copy_len;
 
                 writer.cparams.nchunk = idx as i64;
-                if let Some(chunk) = compress::replace_aligned_blocks(
+                if let Some(chunk) = compress::replace_aligned_blocks_with_user_data(
                     chunk,
                     local_start,
                     replacement,
                     &writer.cparams,
+                    writer.decode_user_data,
                 )? {
                     replacements.push((idx, chunk));
                 } else {
@@ -5191,7 +5193,8 @@ impl Schunk {
     ///
     /// Replacing the file works even if it is read-only, as long as its directory
     /// can be written to. Other hard links to it keep the old frame; a file that has
-    /// any is not written in place.
+    /// any is not written in place. A read-only sparse frame directory can only be
+    /// replaced by its owner.
     ///
     /// After an operation that failed, C can leave a frame whose header describes
     /// fewer chunks than the file holds. Like C, this then shows what the header says,
@@ -6995,7 +6998,8 @@ fn compress_vlmetalayer_content_with_cparams(
     content: &[u8],
     cparams: &CParams,
 ) -> Result<Vec<u8>, &'static str> {
-    compress::compress_schunk_chunk(content, cparams)
+    // Opening a frame decodes them with the default `DParams`.
+    compress::compress_schunk_chunk(content, cparams, 0)
 }
 
 /// Reject VL-metalayer sets whose msgpack-encoded trailer would overflow the
@@ -7636,16 +7640,21 @@ pub mod frame {
             return Ok(None);
         }
 
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut added = Vec::new();
         let write = || {
+            #[cfg(unix)]
+            let permissions = std::fs::metadata(&index_path)?.permissions();
             for (chunk_id, data) in chunks {
                 let path = sframe_chunk_path_for_id(dir, chunk_id)
                     .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)?;
+                let mut file = options.open(&path)?;
                 added.push(path);
+                #[cfg(unix)]
+                let _ = file.set_permissions(permissions.clone());
                 file.write_all(data)?;
             }
             let (staging, mut file) = ContiguousFrameStagingFile::create(&index_path)?;
@@ -7662,8 +7671,16 @@ pub mod frame {
             }
         }
         match result {
-            // Somebody else's file has the name of a new chunk.
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            // Somebody else's file has the name of a new chunk, or the directory is
+            // read-only. Replacing the directory may still work.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(None)
+            }
             result => result,
         }
     }
@@ -7793,6 +7810,16 @@ pub mod frame {
     /// Remove the frame files of a sparse frame directory, and the directory
     /// itself once nothing else is left in it.
     fn remove_sframe_dir(path: &Path) {
+        #[cfg(unix)]
+        if let Ok(metadata) = std::fs::metadata(path) {
+            // Nothing can be removed from a read-only directory.
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                let mode = std::fs::Permissions::from_mode(mode | 0o700);
+                let _ = std::fs::set_permissions(path, mode);
+            }
+        }
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten() {
                 if is_sframe_file_name(&entry.file_name()) {
@@ -7825,6 +7852,16 @@ pub mod frame {
                 // Private until `publish` gives it the permissions of the old one.
                 std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
             }
+            #[cfg(unix)]
+            if let Ok(old) = std::fs::metadata(target) {
+                // `remove_sframe_dir` can remove the old files if we own the directory,
+                // so that we may set its permissions, or if we may write to it.
+                if std::fs::set_permissions(target, old.permissions()).is_err() {
+                    let probe = target.join(staging_name(target, "sframe", "probe", 0));
+                    std::fs::create_dir(&probe)?;
+                    std::fs::remove_dir(&probe)?;
+                }
+            }
             for attempt in 0..1000u32 {
                 let staging = parent.join(staging_name(target, "sframe", "tmp", attempt));
                 match builder.create(&staging) {
@@ -7848,8 +7885,25 @@ pub mod frame {
             &self.path
         }
 
+        /// Give the new files the permissions of the index file they replace.
+        #[cfg(unix)]
+        fn take_file_permissions(&self, target: &Path) -> std::io::Result<()> {
+            let Ok(old) = std::fs::metadata(target.join("chunks.b2frame")) else {
+                return Ok(());
+            };
+            let new = std::fs::metadata(self.path.join("chunks.b2frame"))?;
+            if new.permissions() != old.permissions() {
+                for entry in std::fs::read_dir(&self.path)? {
+                    let _ = std::fs::set_permissions(entry?.path(), old.permissions());
+                }
+            }
+            Ok(())
+        }
+
         /// Put the directory in place. Returns the identity of its index file.
         fn publish(mut self, target: &Path) -> std::io::Result<Option<FileIdentity>> {
+            #[cfg(unix)]
+            self.take_file_permissions(target)?;
             let _lock = lock_sframe_for_writing(sframe_slot(target));
             let index = std::fs::metadata(self.path.join("chunks.b2frame"))?;
             let identity = FileIdentity::of_written(&index);
@@ -8366,7 +8420,7 @@ pub mod frame {
             filters: [0, 0, 0, 0, 0, BLOSC_SHUFFLE],
             ..Default::default()
         };
-        compress::compress_schunk_chunk(data, &cparams)
+        compress::compress_schunk_chunk(data, &cparams, 0)
             .expect("offset index compression uses valid parameters")
     }
 
@@ -9368,9 +9422,6 @@ pub mod frame {
             .collect())
     }
 
-    /// Load the `chunks.b2frame` index of a sparse frame directory and
-    /// return its raw bytes, header size, decoded chunk-file IDs, and the
-    /// byte position where the offsets chunk ends.
     /// Parsed index file of a sparse frame.
     struct SframeIndex<T> {
         /// Header, offsets chunk and trailer.
@@ -9386,26 +9437,32 @@ pub mod frame {
     /// the chunk files that belong to it until the guard is dropped.
     ///
     /// Decoding may run user codecs, which can use the frame as well, so there is no
-    /// lock meanwhile. If the frame was changed then, all is read again.
+    /// lock meanwhile. If the directory was replaced then, all is read again. Appending
+    /// in place only replaces the index file and keeps all chunk files, so what was
+    /// read stays right. Starting again for that might never end.
     fn lock_sframe_at<T>(
         path: &Path,
         offset: u64,
         decode: impl Fn(&[u8], usize, usize) -> Result<T, String>,
     ) -> Result<(SframeIndex<T>, RwLockReadGuard<'static, ()>), String> {
         let slot = sframe_slot(path);
-        let identity = || {
+        let directory =
+            || std::fs::metadata(path).map_err(|e| format!("Failed to read sframe directory: {e}"));
+        // Directories cannot be told apart safely without inodes.
+        let index_file = || {
             let metadata = std::fs::metadata(path.join("chunks.b2frame"));
-            metadata.ok().and_then(|m| FileIdentity::of(&m))
+            let metadata = metadata.ok().filter(|_| cfg!(not(unix)));
+            metadata.and_then(|m| FileIdentity::of(&m))
         };
         for _ in 0..1000 {
             let lock = lock_sframe_for_reading(slot);
-            let found = identity();
+            let (version, found) = (FrameVersion::of(&directory()?), index_file());
             let (bytes, header_size) = read_sframe_index_at(path, offset)?;
             drop(lock);
             let (offsets, offsets_end) = parse_sframe_offsets(&bytes, header_size)?;
             let decoded = decode(&bytes, header_size, offsets_end)?;
             let lock = lock_sframe_for_reading(slot);
-            if identity() == found {
+            if version.check(&directory()?).is_ok() && index_file() == found {
                 let index = SframeIndex {
                     bytes,
                     header_size,

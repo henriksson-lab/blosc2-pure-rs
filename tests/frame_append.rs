@@ -1051,3 +1051,168 @@ fn replaced_frames_keep_their_permissions() {
         }
     }
 }
+
+static DURING_OPEN: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> = std::sync::Mutex::new(None);
+
+/// Appending keeps the chunk files, so whoever is opening the frame can go on. Only
+/// a new directory makes it start again.
+#[test]
+fn sparse_frames_can_be_opened_during_endless_appends() {
+    use blosc2_pure_rs::codecs::register_codec;
+    use std::sync::{atomic::AtomicUsize, atomic::Ordering::SeqCst, Arc};
+    const CODEC: u8 = 233;
+    register_codec(
+        CODEC,
+        |_, _, input, output| {
+            output[..8].copy_from_slice(&input[..8]);
+            8
+        },
+        |_, input, output| {
+            if let Some(change) = DURING_OPEN.lock().unwrap().as_mut() {
+                change();
+            }
+            for chunk in output.chunks_mut(8) {
+                chunk.copy_from_slice(&input[..chunk.len()]);
+            }
+            output.len() as i32
+        },
+    )
+    .unwrap();
+    let changes: [(bool, fn(&mut Schunk, usize)); 4] = [
+        (true, |schunk, step| {
+            schunk.append_buffer(&noise(step as u64, CHUNK)).unwrap();
+        }),
+        (true, |schunk, step| {
+            let content = (step as u32).to_le_bytes();
+            schunk.update_metalayer("fixed", &content).unwrap();
+        }),
+        // Every new directory may get the inode of the one before the last.
+        (false, |schunk, step| {
+            for seed in [50, 51] {
+                let data = noise(seed + 2 * step as u64, CHUNK);
+                schunk.update_chunk(0, &data).unwrap();
+            }
+        }),
+        (false, |schunk, _| {
+            assert!(schunk.delete_chunk(0).unwrap() > 0);
+        }),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (idx, (in_place, change)) in changes.into_iter().enumerate() {
+        let path = dir.path().join(format!("frame{idx}"));
+        let (mut schunk, _) = create(&path, true);
+        let codec = CParams {
+            compcode: CODEC,
+            filters: [0; 6],
+            ..cparams()
+        };
+        schunk
+            .add_vlmetalayer_with_cparams("vl", &b"contents".repeat(1000), codec)
+            .unwrap();
+        // The first one after opening writes all of the frame.
+        schunk.append_buffer(&noise(3, CHUNK)).unwrap();
+        let before = schunk.decompress_all().unwrap();
+        let (calls, handle) = (Arc::new(AtomicUsize::new(0)), schunk.copy_schunk());
+        let after = Arc::new(std::sync::Mutex::new(handle));
+        let (counter, copy) = (Arc::clone(&calls), Arc::clone(&after));
+        *DURING_OPEN.lock().unwrap() = Some(Box::new(move || {
+            let step = counter.fetch_add(1, SeqCst);
+            // Stop some time, or a reader that starts again needs very long.
+            if step < if in_place { 20 } else { 2 } {
+                change(&mut schunk, step);
+                *copy.lock().unwrap() = schunk.copy_schunk();
+            }
+        }));
+        let lazy = Schunk::open_lazy_frame(&path).unwrap();
+        *DURING_OPEN.lock().unwrap() = None;
+        let after = after.lock().unwrap().decompress_all().unwrap();
+        let data = lazy.decompress_all().unwrap();
+        if in_place && cfg!(unix) {
+            assert!(data == before, "change {idx}");
+        } else {
+            assert!(data == after, "change {idx}");
+        }
+        if cfg!(unix) {
+            // Once for every start.
+            assert_eq!(calls.load(SeqCst), if in_place { 1 } else { 3 });
+        }
+    }
+}
+
+/// Another frame in the index file only changes with a new directory.
+#[test]
+fn sparse_frame_at_an_offset_can_be_opened_while_another_one_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    drop(create(&path, true));
+    let index = path.join("chunks.b2frame");
+    let one = std::fs::read(&index).unwrap();
+    std::fs::write(&index, one.repeat(2)).unwrap();
+    let offset = one.len() as u64;
+    let expected = [noise(1, CHUNK), vec![0; CHUNK]].concat();
+    let mut first = Schunk::open_frame_at(&path, 0).unwrap();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            for step in 0..60u32 {
+                first
+                    .update_metalayer("fixed", &step.to_le_bytes())
+                    .unwrap();
+            }
+        });
+        while !writer.is_finished() {
+            let eager = Schunk::open_frame_at(&path, offset).unwrap();
+            assert!(eager.decompress_all().unwrap() == expected);
+            let lazy = Schunk::open_lazy_frame_at(&path, offset).unwrap();
+            assert_eq!(lazy.metalayers[0].content, b"0000");
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn files_of_sparse_frames_keep_their_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let set_mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let (mut schunk, _) = create(&path, true);
+    for wanted in [0o600, 0o640, 0o444] {
+        for (file, _) in files(&path) {
+            set_mode(&file, wanted);
+        }
+        schunk.update_chunk(0, &noise(2, CHUNK)).unwrap();
+        // The second one is written in place.
+        for seed in 3..5 {
+            schunk.append_buffer(&noise(seed, CHUNK)).unwrap();
+        }
+        for (file, _) in files(&path) {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, wanted, "{file:?}");
+        }
+    }
+
+    // The old files of a read-only directory are removed too.
+    set_mode(&path, 0o555);
+    schunk.update_chunk(0, &noise(7, CHUNK)).unwrap();
+    for seed in 3..6 {
+        schunk.append_buffer(&noise(seed, CHUNK)).unwrap();
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o555);
+    let reopened = Schunk::open(path.to_str().unwrap()).unwrap();
+    assert!(chunks_of(&reopened) == chunks_of(&schunk));
+
+    // Other files cannot be moved out of it. Then nothing changes.
+    set_mode(&path, 0o755);
+    std::fs::write(path.join("other"), b"other").unwrap();
+    set_mode(&path, 0o555);
+    let before = files(&path);
+    let result = schunk.update_chunk(0, &noise(8, CHUNK));
+    // A privileged user can still move them.
+    assert!(result.is_ok() || files(&path) == before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    set_mode(&path, 0o755);
+}

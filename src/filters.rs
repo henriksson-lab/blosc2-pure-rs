@@ -1403,6 +1403,10 @@ pub fn known_global_filter_info(filter_id: u8) -> Option<(&'static str, u8)> {
 /// are reserved for built-in and globally registered C-Blosc2 filters.
 /// Re-registering an existing ID is rejected so existing chunks do not change
 /// behavior after accidental callback replacement.
+///
+/// If the filter comes before `BLOSC_DELTA` in the pipeline, compressing a chunk also calls
+/// both callbacks for its first block, to get the data that DELTA is undone against. The
+/// backward callback must then give the same result as when the chunk is read.
 pub fn register_filter(
     filter_id: u8,
     forward: FilterForwardFn,
@@ -1447,6 +1451,17 @@ pub fn register_fallible_filter(
 }
 
 /// Register a user-defined filter with C-compatible contextual callbacks.
+///
+/// The backward callback is also called while writing: for the first block if the filter
+/// comes before `BLOSC_DELTA` (see [`register_filter`]), and for blocks that are replaced
+/// partly. As `user_data` it then gets
+/// [`DParams::postfilter_user_data`](crate::compress::DParams::postfilter_user_data) of the
+/// super-chunk. Functions without decompression parameters, like
+/// [`compress`](crate::compress::compress), pass
+/// [`CParams::prefilter_user_data`](crate::compress::CParams::prefilter_user_data) instead.
+///
+/// If the filter depends on `user_data`, a chunk must be read with the value that was used
+/// for this when it was written. Otherwise its data can be wrong without an error.
 pub fn register_context_filter(
     filter_id: u8,
     forward: ContextFilterForwardFn,

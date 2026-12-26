@@ -823,6 +823,9 @@ pub struct CParams {
     /// Stream split mode, such as `BLOSC_FORWARD_COMPAT_SPLIT`.
     pub splitmode: i32,
     /// Filter pipeline codes. The last position is commonly used for the primary filter.
+    ///
+    /// Use `BLOSC_DELTA` at most once: chunks that C wrote with two of them can decode to
+    /// wrong data here.
     pub filters: [u8; BLOSC2_MAX_FILTERS],
     /// Per-filter metadata bytes.
     pub filters_meta: [u8; BLOSC2_MAX_FILTERS],
@@ -845,7 +848,11 @@ pub struct CParams {
     pub b2nd_metalayer: Option<Vec<u8>>,
     /// Optional prefilter hook applied before the standard filter pipeline.
     pub prefilter: Option<PrefilterFn>,
-    /// User data pointer exposed to `prefilter`.
+    /// User data pointer exposed to `prefilter`, and to registered context filters and codecs.
+    ///
+    /// Some writes have to decode data, see
+    /// [`register_context_filter`](crate::filters::register_context_filter). A super-chunk
+    /// then uses [`DParams::postfilter_user_data`], other functions use this value.
     pub prefilter_user_data: usize,
     /// Output typesize reported to `prefilter`. `0` means use the input typesize.
     pub prefilter_output_typesize: i32,
@@ -897,7 +904,7 @@ pub struct DParams {
     /// Partial writes, such as [`Schunk::set_slice`](crate::schunk::Schunk::set_slice),
     /// may read the rest of a chunk through the postfilter and store the result, as C does.
     pub postfilter: Option<PostfilterFn>,
-    /// User data pointer exposed to `postfilter`.
+    /// User data pointer exposed to `postfilter`, and to registered context filters and codecs.
     pub postfilter_user_data: usize,
     /// Logical typesize reported to `postfilter`.
     pub typesize: i32,
@@ -3511,12 +3518,14 @@ struct DeltaReference<'a> {
 /// (C takes the raw source, and such chunks decode to wrong data.)
 /// `scratch` holds the prefiltered block; `apply_prefilter` then takes it from here, so that
 /// the prefilter does not run twice for it. `decoded` holds the decoded one.
+#[allow(clippy::too_many_arguments)]
 fn delta_reference_block<'a>(
     src: &'a [u8],
     cparams: &CParams,
     blocksize: usize,
     schunk_typesize: Option<usize>,
     filters_can_be_undone: bool,
+    decode_user_data: usize,
     scratch: &'a mut Vec<u8>,
     decoded: &'a mut Vec<u8>,
 ) -> Result<Option<DeltaReference<'a>>, &'static str> {
@@ -3529,7 +3538,13 @@ fn delta_reference_block<'a>(
     let mut data = prefiltered.map_or(src, |(data, _)| data);
     if filters_can_be_undone && delta_follows_lossy_filter(&cparams.filters) {
         let typesize = cparams.typesize as usize;
-        *decoded = decoded_delta_reference(&data[..blocksize], cparams, typesize, schunk_typesize)?;
+        *decoded = decoded_delta_reference(
+            &data[..blocksize],
+            cparams,
+            typesize,
+            schunk_typesize,
+            decode_user_data,
+        )?;
         data = decoded;
     }
     Ok(Some(DeltaReference { data, prefiltered }))
@@ -3547,18 +3562,22 @@ fn delta_follows_lossy_filter(filters: &[u8; BLOSC2_MAX_FILTERS]) -> bool {
 /// What the decoder makes of `block0`, the first block of a chunk.
 ///
 /// Runs all filters forward and backward, so registered ones are called for this block in
-/// addition to the calls that encode it.
+/// addition to the calls that encode it. `decode_user_data` has to be the user data that
+/// the backward filters get when the chunk is read; otherwise a filter that depends on it
+/// gives another reference then, and all blocks after the first one decode to wrong data.
 fn decoded_delta_reference(
     block0: &[u8],
     cparams: &CParams,
     typesize: usize,
     schunk_typesize: Option<usize>,
+    decode_user_data: usize,
 ) -> Result<Vec<u8>, &'static str> {
     let bsize = block0.len();
     let filter_cparams = filter_cparams_context(cparams, bsize as i32);
     let filter_dparams = filter_dparams_context(&DParams {
         typesize: cparams.typesize,
         nchunk: cparams.nchunk,
+        postfilter_user_data: decode_user_data,
         ..DParams::default()
     });
     let context = filters::FilterPipelineContext {
@@ -3606,7 +3625,7 @@ fn decoded_delta_reference(
         Some(filters::FilterPipelineContext {
             cparams: None,
             dparams: Some(&filter_dparams),
-            user_data: 0,
+            user_data: decode_user_data,
             ..context
         }),
         schunk_typesize,
@@ -4154,11 +4173,15 @@ pub fn compress(src: &[u8], cparams: &CParams) -> Result<Vec<u8>, &'static str> 
 /// Compress `src` for storage in a super-chunk: like [`compress_chunk`], but store the data
 /// raw when the chunk would be larger than that. C gets the same from giving
 /// `blosc2_compress_ctx` a destination of `nbytes + BLOSC2_MAX_OVERHEAD` bytes.
+///
+/// `decode_user_data` is what the callbacks get when the chunk is read, that is
+/// `postfilter_user_data` of the [`DParams`]; see [`decoded_delta_reference`].
 pub(crate) fn compress_schunk_chunk(
     src: &[u8],
     cparams: &CParams,
+    decode_user_data: usize,
 ) -> Result<Vec<u8>, &'static str> {
-    compress_chunk_impl(src, cparams, None, true)
+    compress_chunk_impl(src, cparams, None, true, decode_user_data)
 }
 
 fn compress_chunk_with_output_limit(
@@ -4166,7 +4189,8 @@ fn compress_chunk_with_output_limit(
     cparams: &CParams,
     output_limit: Option<usize>,
 ) -> Result<Vec<u8>, &'static str> {
-    compress_chunk_impl(src, cparams, output_limit, false)
+    let decode_user_data = cparams.prefilter_user_data;
+    compress_chunk_impl(src, cparams, output_limit, false, decode_user_data)
 }
 
 fn compress_chunk_impl(
@@ -4174,6 +4198,7 @@ fn compress_chunk_impl(
     cparams: &CParams,
     output_limit: Option<usize>,
     raw_if_larger: bool,
+    decode_user_data: usize,
 ) -> Result<Vec<u8>, &'static str> {
     validate_cparams(cparams, src.len())?;
     let schunk_typesize = schunk_filter_typesize(cparams.schunk, cparams.typesize);
@@ -4311,6 +4336,7 @@ fn compress_chunk_impl(
         blocksize,
         schunk_typesize,
         filters_can_be_undone.is_ok(),
+        decode_user_data,
         &mut delta_ref_scratch,
         &mut delta_ref_decoded,
     ) {
@@ -6577,11 +6603,27 @@ fn read_block_payload_span(
 /// Replace a byte range by recompressing only the compressed blocks it touches.
 ///
 /// Returns `Ok(None)` when callers should fall back to a full chunk rewrite.
+///
+/// Partly replaced blocks have to be decoded first. Registered filters and codecs then
+/// get `cparams.prefilter_user_data`, so it must also be the value for reading the chunk.
 pub fn replace_aligned_blocks(
     chunk: &[u8],
     byte_start: usize,
     data: &[u8],
     cparams: &CParams,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    let decode_user_data = cparams.prefilter_user_data;
+    replace_aligned_blocks_with_user_data(chunk, byte_start, data, cparams, decode_user_data)
+}
+
+/// [`replace_aligned_blocks`] for a chunk that is read with `decode_user_data` as
+/// `postfilter_user_data`.
+pub(crate) fn replace_aligned_blocks_with_user_data(
+    chunk: &[u8],
+    byte_start: usize,
+    data: &[u8],
+    cparams: &CParams,
+    decode_user_data: usize,
 ) -> Result<Option<Vec<u8>>, &'static str> {
     let header = normalize_header_for_regular_decompression(ChunkHeader::read(chunk)?);
     validate_header(&header, chunk.len())?;
@@ -6674,6 +6716,7 @@ pub fn replace_aligned_blocks(
         nchunk: cparams.nchunk,
         schunk: cparams.schunk,
         b2nd_metalayer: cparams.b2nd_metalayer.clone(),
+        postfilter_user_data: decode_user_data,
         ..DParams::default()
     };
     // Partially replaced blocks still have to be decoded against the old block 0,
@@ -6705,6 +6748,7 @@ pub fn replace_aligned_blocks(
                 cparams,
                 header.typesize as usize,
                 schunk_filter_typesize(cparams.schunk, cparams.typesize),
+                decode_user_data,
             ) {
                 Ok(decoded) => Some(decoded),
                 Err(err) if failure_is_stored_raw(err, cparams, nbytes, nblocks) => {
@@ -12401,6 +12445,178 @@ pub(crate) mod tests {
                 old[BLOSC2_CHUNK_FILTER_CODES..][..6].copy_from_slice(&cparams.filters);
                 let updated = replace_aligned_blocks(&old, 0, &data, &cparams);
                 assert_eq!(updated, Err("Filter pipeline failed"));
+            }
+        }
+    }
+
+    /// Registered filters and codecs that depend on `user_data`, also with another value for
+    /// decoding than for encoding.
+    #[test]
+    fn test_writes_decode_with_the_user_data_of_the_reader() {
+        use crate::b2nd::{B2ndArray, B2ndMeta};
+        use crate::schunk::Schunk;
+
+        // Adds the key when encoding. The value for decoding holds the key times two.
+        fn key(user_data: usize, encoding: bool) -> u8 {
+            if encoding {
+                user_data as u8
+            } else {
+                (user_data / 2) as u8
+            }
+        }
+        fn forward(
+            ctx: &mut filters::FilterCallbackContext<'_>,
+            src: &[u8],
+            out: &mut [u8],
+        ) -> i32 {
+            let key = key(ctx.user_data, true);
+            assert_eq!(ctx.cparams.unwrap().user_data, ctx.user_data);
+            out.iter_mut()
+                .zip(src)
+                .for_each(|(o, i)| *o = i.wrapping_add(key));
+            0
+        }
+        fn backward(
+            ctx: &mut filters::FilterCallbackContext<'_>,
+            src: &[u8],
+            out: &mut [u8],
+        ) -> i32 {
+            let key = key(ctx.user_data, false);
+            assert_eq!(ctx.dparams.unwrap().user_data, ctx.user_data);
+            out.iter_mut()
+                .zip(src)
+                .for_each(|(o, i)| *o = i.wrapping_sub(key));
+            0
+        }
+        // Stores every eighth byte, plus the key.
+        fn encode(ctx: &mut codecs::CodecCallbackContext<'_>, src: &[u8], out: &mut [u8]) -> i32 {
+            for (o, i) in out.iter_mut().zip(src.iter().step_by(8)) {
+                *o = i.wrapping_add(key(ctx.user_data, true));
+            }
+            src.len().div_ceil(8) as i32
+        }
+        fn decode(ctx: &mut codecs::CodecCallbackContext<'_>, src: &[u8], out: &mut [u8]) -> i32 {
+            for (o, i) in out.chunks_mut(8).zip(src) {
+                o.fill(i.wrapping_sub(key(ctx.user_data, false)));
+            }
+            out.len() as i32
+        }
+        filters::register_context_filter(221, forward, backward).unwrap();
+        codecs::register_context_codec(238, encode, decode).unwrap();
+
+        // Runs of 40 bytes, so also after the updates every 8 bytes are equal.
+        let data: Vec<u8> = (0..20_000).map(|i| (i / 40) as u8).collect();
+        let part = [9; 80];
+        let mut changed = data.clone();
+        changed[5120..5200].copy_from_slice(&part);
+        for (compcode, filters) in [
+            (BLOSC_LZ4, [0, 0, 0, 0, 0, 221]),
+            (BLOSC_LZ4, [0, 0, 0, 0, 221, BLOSC_SHUFFLE]),
+            (BLOSC_LZ4, [0, 0, 0, 0, 221, BLOSC_DELTA]),
+            (BLOSC_LZ4, [0, 0, 0, 0, BLOSC_DELTA, 221]),
+            (238, [0; BLOSC2_MAX_FILTERS]),
+        ] {
+            let cparams = CParams {
+                compcode,
+                typesize: 4,
+                blocksize: 1000,
+                splitmode: BLOSC_NEVER_SPLIT,
+                filters,
+                prefilter_user_data: 77,
+                ..Default::default()
+            };
+            let dparams = DParams {
+                postfilter_user_data: 154,
+                ..Default::default()
+            };
+            let mut schunk = Schunk::new(cparams.clone(), dparams.clone());
+            schunk.append_buffer(&data).unwrap();
+            schunk.insert_buffer(0, &data).unwrap();
+            for nchunk in 0..2 {
+                let chunk = &schunk.chunks[nchunk as usize];
+                assert!(!ChunkHeader::read(chunk).unwrap().memcpyed());
+                assert!(
+                    schunk.decompress_chunk(nchunk).unwrap() == data,
+                    "{filters:?}"
+                );
+            }
+            // Part of a block, then whole blocks including the first one.
+            schunk.set_slice(5120, &part).unwrap();
+            assert!(
+                schunk.decompress_chunk(0).unwrap() == changed,
+                "{filters:?}"
+            );
+            schunk.set_slice(20_000, &changed).unwrap();
+            assert!(
+                schunk.decompress_chunk(1).unwrap() == changed,
+                "{filters:?}"
+            );
+            schunk.update_chunk(1, &data).unwrap();
+            assert!(schunk.decompress_chunk(1).unwrap() == data, "{filters:?}");
+            let copy = schunk.copy_schunk_with_params(cparams.clone(), dparams.clone());
+            assert!(copy.unwrap().decompress_all().unwrap() == [&changed[..], &data].concat());
+
+            let meta = B2ndMeta::new(vec![5000], vec![5000], vec![250], "<i4", 0).unwrap();
+            let mut array = B2ndArray::from_dense_buffer(meta, &data, cparams, dparams).unwrap();
+            assert!(array.to_dense_buffer().unwrap() == data, "{filters:?}");
+            array.set_slice(&[1280], &[1300], &part).unwrap();
+            assert!(array.to_dense_buffer().unwrap() == changed, "{filters:?}");
+        }
+    }
+
+    #[test]
+    fn test_writes_without_dparams_decode_with_the_prefilter_user_data() {
+        fn xor(ctx: &mut filters::FilterCallbackContext<'_>, src: &[u8], out: &mut [u8]) -> i32 {
+            let key = ctx.user_data as u8;
+            out.iter_mut().zip(src).for_each(|(o, i)| *o = i ^ key);
+            0
+        }
+        fn encode(ctx: &mut codecs::CodecCallbackContext<'_>, src: &[u8], out: &mut [u8]) -> i32 {
+            for (o, i) in out.iter_mut().zip(src.iter().step_by(8)) {
+                *o = i ^ ctx.user_data as u8;
+            }
+            src.len().div_ceil(8) as i32
+        }
+        fn decode(ctx: &mut codecs::CodecCallbackContext<'_>, src: &[u8], out: &mut [u8]) -> i32 {
+            for (o, i) in out.chunks_mut(8).zip(src) {
+                o.fill(i ^ ctx.user_data as u8);
+            }
+            out.len() as i32
+        }
+        filters::register_context_filter(220, xor, xor).unwrap();
+        codecs::register_context_codec(237, encode, decode).unwrap();
+        let data: Vec<u8> = (0..20_000).map(|i| (i / 40) as u8).collect();
+        let mut changed = data.clone();
+        changed[5120..5200].fill(9);
+        for (compcode, filters) in [
+            (BLOSC_LZ4, [0, 0, 0, 0, 0, 220]),
+            (BLOSC_LZ4, [0, 0, 0, 0, 220, BLOSC_DELTA]),
+            (BLOSC_LZ4, [0, 0, 0, 0, BLOSC_DELTA, 220]),
+            (237, [0; BLOSC2_MAX_FILTERS]),
+        ] {
+            for (nthreads, use_dict) in [(1, false), (4, false), (1, compcode == BLOSC_LZ4)] {
+                let cparams = CParams {
+                    compcode,
+                    typesize: 4,
+                    blocksize: 1000,
+                    nthreads,
+                    use_dict,
+                    filters,
+                    prefilter_user_data: 77,
+                    ..Default::default()
+                };
+                let dparams = DParams {
+                    postfilter_user_data: 77,
+                    ..Default::default()
+                };
+                let chunk = compress(&data, &cparams).unwrap();
+                let header = ChunkHeader::read(&chunk).unwrap();
+                assert!(!header.memcpyed() && header.use_dict() == use_dict);
+                assert!(decompress_with_dparams(&chunk, &dparams).unwrap() == data);
+                let updated = replace_aligned_blocks(&chunk, 5120, &[9; 80], &cparams);
+                let updated = updated.unwrap().unwrap();
+                let read = decompress_with_dparams(&updated, &dparams).unwrap();
+                assert!(read == changed, "{compcode} {filters:?}");
             }
         }
     }
