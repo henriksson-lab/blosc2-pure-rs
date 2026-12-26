@@ -462,6 +462,100 @@ fn zstd_dict_content(dict: &[u8]) -> Vec<u8> {
     ZSTD_DDict_dictContent(&ddict).to_vec()
 }
 
+/// Compress the way C's schunk functions do, with the smallest output buffer that always fits.
+fn c_compress_like_schunk(data: &[u8], cparams: &CParams) -> Vec<u8> {
+    let mut dest = vec![0u8; data.len() + BLOSC2_MAX_OVERHEAD];
+    let csize = unsafe {
+        let mut c_cparams =
+            ffi_special_cparams_for(cparams.compcode, cparams.typesize, cparams.blocksize);
+        c_cparams.clevel = cparams.clevel;
+        c_cparams.splitmode = cparams.splitmode;
+        c_cparams.filters = cparams.filters;
+        c_cparams.use_dict = i32::from(cparams.use_dict);
+        let cctx = ffi::blosc2_create_cctx(c_cparams);
+        assert!(!cctx.is_null());
+        let csize = ffi::blosc2_compress_ctx(
+            cctx,
+            data.as_ptr() as *const c_void,
+            data.len() as i32,
+            dest.as_mut_ptr() as *mut c_void,
+            dest.len() as i32,
+        );
+        ffi::blosc2_free_ctx(cctx);
+        csize
+    };
+    assert!(csize > 0, "C compression failed: {csize}");
+    dest.truncate(csize as usize);
+    dest
+}
+
+// Chunks with very many tiny blocks are stored uncompressed when they do not shrink.
+#[test]
+fn test_many_tiny_blocks_match_c_bytes() {
+    let _b = init_blosc2();
+    let zeros = vec![0u8; 200_000];
+    let runs: Vec<u8> = (0..200_000u32).map(|i| (i / 3000) as u8).collect();
+    let ramp: Vec<u8> = (0..50_000u32)
+        .flat_map(|i| (i / 40).to_le_bytes())
+        .collect();
+    let mut noise = vec![0u8; 200_000];
+    let mut state = 1u32;
+    for byte in &mut noise {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *byte = (state >> 24) as u8;
+    }
+
+    let mut memcpyed = 0;
+    let mut compressed = 0;
+    for data in [&zeros, &runs, &ramp, &noise] {
+        for (blocksize, typesize) in [(1, 1), (4, 1), (5, 1), (8, 4), (16, 4), (32, 8), (40, 4)] {
+            let data = &data[..blocksize as usize * 5000 - 3];
+            for (compcode, use_dict) in [
+                (BLOSC_BLOSCLZ, false),
+                (BLOSC_LZ4, false),
+                (BLOSC_LZ4, true),
+                (BLOSC_ZSTD, false),
+                (BLOSC_ZSTD, true),
+            ] {
+                for filters in [
+                    [0; BLOSC2_MAX_FILTERS],
+                    [0, 0, 0, 0, 0, BLOSC_SHUFFLE],
+                    [0, 0, 0, 0, BLOSC_DELTA, BLOSC_SHUFFLE],
+                ] {
+                    for splitmode in [BLOSC_NEVER_SPLIT, BLOSC_ALWAYS_SPLIT] {
+                        let cparams = CParams {
+                            compcode,
+                            typesize,
+                            blocksize,
+                            filters,
+                            splitmode,
+                            use_dict,
+                            nthreads: 4,
+                            ..Default::default()
+                        };
+                        let chunk = compress(data, &cparams).unwrap();
+                        assert!(decompress(&chunk).unwrap() == data, "{cparams:?}");
+                        let mut c_chunk = c_compress_like_schunk(data, &cparams);
+                        if ChunkHeader::read(&chunk).unwrap().memcpyed() {
+                            // C marks uncompressed chunks as having a dictionary if it
+                            // tried one, although none is stored.
+                            c_chunk[BLOSC2_CHUNK_BLOSC2_FLAGS] &= !BLOSC2_USEDICT;
+                            memcpyed += 1;
+                        } else {
+                            compressed += 1;
+                        }
+                        assert!(chunk == c_chunk, "{cparams:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        memcpyed > 100 && compressed > 100,
+        "{memcpyed} {compressed}"
+    );
+}
+
 #[test]
 fn test_compress_roundtrip_csv_fixtures_match_c_behavior() {
     let _b = init_blosc2();

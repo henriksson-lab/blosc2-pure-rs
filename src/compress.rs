@@ -51,6 +51,11 @@ const MAX_CACHED_THREAD_POOLS: usize = 4;
 const MEMCPY_PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
 const MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD: usize = 2 * 1024 * 1024;
 
+/// Chunks with more than `MANY_BLOCKS` blocks smaller than this get C's output limit,
+/// because everything kept per block then takes far more memory than the data.
+const TINY_BLOCKSIZE: usize = 64;
+const MANY_BLOCKS: usize = 4096;
+
 type CompressScratch = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
 thread_local! {
@@ -2777,6 +2782,11 @@ fn special_chunk_c(
     usize_to_c_return(chunk.len())
 }
 
+/// Whether a chunk has so many tiny blocks that per-block bookkeeping outweighs its data.
+fn has_many_tiny_blocks(blocksize: usize, nblocks: usize) -> bool {
+    blocksize < TINY_BLOCKSIZE && nblocks > MANY_BLOCKS
+}
+
 fn prefiltered_memcpy_chunk(
     src: &[u8],
     cparams: &CParams,
@@ -3695,6 +3705,24 @@ fn compress_pre_filtered_block_with_scratch(
     Ok((result_len, all_zero_runs, any_literal_stream))
 }
 
+/// Filtered blocks, stored back to back because there can be very many small ones.
+struct FilteredBlocks {
+    data: Vec<u8>,
+    /// End of each block in `data`.
+    ends: Vec<usize>,
+}
+
+impl FilteredBlocks {
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let block = &self.data[start..end];
+            start = end;
+            block
+        })
+    }
+}
+
 /// Run the forward filter pipeline over every block of `src`, returning the filtered
 /// payloads. Used to gather training samples for dictionary construction.
 fn filtered_blocks_for_dict(
@@ -3706,10 +3734,12 @@ fn filtered_blocks_for_dict(
     schunk_typesize: Option<usize>,
     filters_are_noop: bool,
     delta_ref: Option<DeltaReference<'_>>,
-) -> Result<Vec<Vec<u8>>, &'static str> {
+) -> Result<FilteredBlocks, &'static str> {
     let single_shuffle = single_shuffle_filter(&cparams.filters, &cparams.filters_meta, typesize);
     let mut scratch: Vec<u8> = Vec::new();
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(nblocks);
+    let mut buf1: Vec<u8> = Vec::new();
+    let mut data: Vec<u8> = Vec::with_capacity(src.len());
+    let mut ends = Vec::with_capacity(nblocks);
     let mut prefilter_scratch: Vec<u8> = Vec::new();
     for block_idx in 0..nblocks {
         let block_start = block_idx * blocksize;
@@ -3734,16 +3764,19 @@ fn filtered_blocks_for_dict(
         let bsize = block_data.len();
         // The decoder undoes DELTA for discarded (zero) blocks too.
         if filters_are_noop || (skip_filters && delta_ref.is_none()) {
-            out.push(block_data.to_vec());
+            data.extend_from_slice(block_data);
+            ends.push(data.len());
             continue;
         }
         if let Some(shuffle_typesize) = single_shuffle {
-            let mut filtered = vec![0u8; bsize];
-            filters::shuffle(shuffle_typesize, block_data, &mut filtered);
-            out.push(filtered);
+            let start = data.len();
+            data.resize(start + bsize, 0);
+            filters::shuffle(shuffle_typesize, block_data, &mut data[start..]);
+            ends.push(data.len());
             continue;
         }
-        let mut buf1 = vec![0u8; bsize];
+        buf1.clear();
+        buf1.resize(bsize, 0);
         scratch.resize(bsize, 0);
         let filter_cparams = filter_cparams_context(cparams, blocksize as i32);
         let fb = filters::apply_filter_pipeline_for_compression_with_schunk_typesize(
@@ -3772,16 +3805,13 @@ fn filtered_blocks_for_dict(
             schunk_typesize,
         );
         match fb {
-            1 => out.push(buf1),
-            2 => {
-                std::mem::swap(&mut buf1, &mut scratch);
-                buf1.truncate(bsize);
-                out.push(buf1);
-            }
+            1 => data.extend_from_slice(&buf1),
+            2 => data.extend_from_slice(&scratch[..bsize]),
             _ => return Err("Filter pipeline failed"),
         }
+        ends.push(data.len());
     }
-    Ok(out)
+    Ok(FilteredBlocks { data, ends })
 }
 
 /// Train a Zstd dictionary from the same sample window C feeds into
@@ -3945,6 +3975,9 @@ fn compress_chunk_with_output_limit(
     let typesize = cparams.typesize as usize;
     let blocksize = checked_blocksize(cparams, nbytes)? as usize;
     let nblocks = (nbytes as usize).div_ceil(blocksize);
+    let output_limit = output_limit.or_else(|| {
+        has_many_tiny_blocks(blocksize, nblocks).then(|| BLOSC_EXTENDED_HEADER_LENGTH + src.len())
+    });
 
     let filter_flags = compute_filter_flags(&cparams.filters);
     let do_split = should_split(
@@ -3977,7 +4010,16 @@ fn compress_chunk_with_output_limit(
         .checked_add(bstarts_len)
         .ok_or("Invalid block table size")?;
     if let Err(err) = check_output_budget(table_end, output_limit) {
-        let header_fallback_flags = BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE;
+        // C notices this before it sets the codec flags, except after preparing a dictionary.
+        let header_fallback_flags = if cparams.use_dict
+            && codecs::codec_supports_dict(cparams.compcode)
+            && cparams.clevel > 0
+            && src.len() >= BLOSC_MIN_BUFFERSIZE
+        {
+            flags
+        } else {
+            BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE
+        };
         if let Some(memcpyed) = maybe_memcpy_fallback_for_budget(
             src,
             cparams,
@@ -4026,10 +4068,15 @@ fn compress_chunk_with_output_limit(
         .max(8);
         let sample_size = (nbytes as usize) / sample_nblocks / 16;
         let training_buffer_len = sample_nblocks.saturating_mul(sample_size);
-        let training_buffer = dictionary_training_buffer(&filtered_blocks, training_buffer_len);
-        let zstd_sample_sizes = vec![sample_size; sample_nblocks];
+        let training_buffer = filtered_blocks.data.get(..training_buffer_len);
+        // Samples of no bytes give no dictionary, however many there are.
+        let zstd_sample_sizes = if sample_size == 0 {
+            Vec::new()
+        } else {
+            vec![sample_size; sample_nblocks]
+        };
         if let Some(dict) = build_codec_dictionary(
-            training_buffer.as_deref().unwrap_or(&[]),
+            training_buffer.unwrap_or(&[]),
             nbytes as usize,
             cparams.compcode,
             training_buffer_len,
@@ -6152,50 +6199,44 @@ fn getitem_special_with_dparams(
     Ok(out)
 }
 
-/// Read every block's compressed payload byte range from the block-offset table.
+/// Read one block's compressed payload byte range from the block-offset table.
 ///
 /// `min_payload_start` is the smallest legal payload offset (header end plus block
 /// table and any embedded dictionary). Used by [`replace_aligned_blocks`].
-fn read_block_payload_spans(
+fn read_block_payload_span(
     chunk: &[u8],
     header: &ChunkHeader,
+    block_idx: usize,
     min_payload_start: usize,
     block_limits: &[usize],
-) -> Result<Vec<std::ops::Range<usize>>, &'static str> {
-    let nblocks = header.nblocks();
-    let header_len = header.header_len();
+) -> Result<std::ops::Range<usize>, &'static str> {
     let chunk_limit = header.cbytes as usize;
-    let mut spans = Vec::with_capacity(nblocks);
-
-    for block_idx in 0..nblocks {
-        let bstart_pos = header_len
-            .checked_add(block_idx.checked_mul(4).ok_or("Invalid block table size")?)
-            .ok_or("Invalid block table offset")?;
-        let bstart_end = bstart_pos
-            .checked_add(4)
-            .ok_or("Invalid block table offset")?;
-        if bstart_end > chunk_limit || bstart_end > chunk.len() {
-            return Err("Chunk too small for bstarts");
-        }
-
-        let start_i32 = i32::from_le_bytes(chunk[bstart_pos..bstart_end].try_into().unwrap());
-        if start_i32 < 0 {
-            return Err("Invalid negative block offset");
-        }
-        let start = start_i32 as usize;
-        if start < min_payload_start || start > chunk_limit || start > chunk.len() {
-            return Err("Invalid block offset");
-        }
-
-        let end = *block_limits.get(block_idx).ok_or("Invalid block index")?;
-
-        if end <= start || end > chunk_limit || end > chunk.len() {
-            return Err("Invalid block offset order");
-        }
-        spans.push(start..end);
+    let bstart_pos = header
+        .header_len()
+        .checked_add(block_idx.checked_mul(4).ok_or("Invalid block table size")?)
+        .ok_or("Invalid block table offset")?;
+    let bstart_end = bstart_pos
+        .checked_add(4)
+        .ok_or("Invalid block table offset")?;
+    if bstart_end > chunk_limit || bstart_end > chunk.len() {
+        return Err("Chunk too small for bstarts");
     }
 
-    Ok(spans)
+    let start_i32 = i32::from_le_bytes(chunk[bstart_pos..bstart_end].try_into().unwrap());
+    if start_i32 < 0 {
+        return Err("Invalid negative block offset");
+    }
+    let start = start_i32 as usize;
+    if start < min_payload_start || start > chunk_limit || start > chunk.len() {
+        return Err("Invalid block offset");
+    }
+
+    let end = *block_limits.get(block_idx).ok_or("Invalid block index")?;
+
+    if end <= start || end > chunk_limit || end > chunk.len() {
+        return Err("Invalid block offset order");
+    }
+    Ok(start..end)
 }
 
 /// Replace a byte range by recompressing only the compressed blocks it touches.
@@ -6285,8 +6326,6 @@ pub fn replace_aligned_blocks(
     let min_payload_start = table_end
         .checked_add(dict.map_or(0, |dict| 4 + dict.len()))
         .ok_or("Invalid dictionary size")?;
-    let old_spans =
-        read_block_payload_spans(chunk, &header, min_payload_start, &layout.block_limits)?;
 
     let block_dparams = DParams {
         typesize: cparams.typesize,
@@ -6322,7 +6361,10 @@ pub fn replace_aligned_blocks(
         old_delta_ref.clone()
     };
 
-    let mut block_payloads: Vec<Vec<u8>> = Vec::with_capacity(nblocks);
+    let mut output = Vec::with_capacity(chunk.len());
+    output.extend_from_slice(&chunk[..header_len]);
+    output.resize(table_end, 0);
+    output.extend_from_slice(&chunk[table_end..min_payload_start]);
     let single_shuffle = single_shuffle_filter(
         &header.filters,
         &header.filters_meta,
@@ -6331,9 +6373,19 @@ pub fn replace_aligned_blocks(
     let mut buf1: Vec<u8> = Vec::new();
     let mut buf2: Vec<u8> = Vec::new();
     let mut compress_scratch: Vec<u8> = Vec::new();
-    for (block_idx, old_span) in old_spans.iter().enumerate() {
+    for block_idx in 0..nblocks {
+        let old_span = read_block_payload_span(
+            chunk,
+            &header,
+            block_idx,
+            min_payload_start,
+            &layout.block_limits,
+        )?;
+        let payload_offset = i32::try_from(output.len()).map_err(|_| "Chunk too large")?;
+        let bstart_offset = header_len + block_idx * 4;
+        output[bstart_offset..bstart_offset + 4].copy_from_slice(&payload_offset.to_le_bytes());
         if block_idx < first_block || block_idx > last_block {
-            block_payloads.push(chunk[old_span.clone()].to_vec());
+            output.extend_from_slice(&chunk[old_span]);
             continue;
         }
 
@@ -6423,27 +6475,17 @@ pub fn replace_aligned_blocks(
             &mut compress_scratch,
             None,
         )?;
-        block_payloads.push(compress_scratch[..block_len].to_vec());
+        output.extend_from_slice(&compress_scratch[..block_len]);
     }
 
-    let total_len = block_payloads
-        .iter()
-        .try_fold(min_payload_start, |acc, payload| {
-            acc.checked_add(payload.len()).ok_or("Chunk too large")
-        })?;
-    if total_len > i32::MAX as usize {
+    if output.len() > i32::MAX as usize {
         return Err("Chunk too large");
     }
-
-    let mut output = vec![0u8; table_end];
-    output[..header_len].copy_from_slice(&chunk[..header_len]);
-    output.extend_from_slice(&chunk[table_end..min_payload_start]);
-
-    for (block_idx, payload) in block_payloads.iter().enumerate() {
-        let bstart_offset = header_len + block_idx * 4;
-        let payload_offset = output.len() as i32;
-        output[bstart_offset..bstart_offset + 4].copy_from_slice(&payload_offset.to_le_bytes());
-        output.extend_from_slice(payload);
+    // A full rewrite stores such a chunk uncompressed.
+    if has_many_tiny_blocks(blocksize, nblocks)
+        && output.len() > BLOSC_EXTENDED_HEADER_LENGTH + nbytes
+    {
+        return Ok(None);
     }
 
     let mut updated_header = header;
@@ -11235,6 +11277,108 @@ pub(crate) mod tests {
                     .all(|(a, b)| a.wrapping_sub(*b) == call));
             }
         }
+    }
+
+    // Without a limit, such chunks used to take 8 bytes per byte of data, and many times
+    // that in memory while compressing.
+    #[test]
+    fn test_many_tiny_blocks_do_not_inflate_chunk() {
+        let mut data = vec![0u8; 1 << 20];
+        data[5] = 1;
+        for blocksize in [1, 8] {
+            for nthreads in [1, 4] {
+                for use_dict in [false, true] {
+                    let cparams = CParams {
+                        compcode: BLOSC_LZ4,
+                        typesize: 1,
+                        blocksize,
+                        filters: [0; BLOSC2_MAX_FILTERS],
+                        nthreads,
+                        use_dict,
+                        ..Default::default()
+                    };
+                    let chunk = compress(&data, &cparams).unwrap();
+                    assert_eq!(chunk.len(), BLOSC_EXTENDED_HEADER_LENGTH + data.len());
+                    assert!(ChunkHeader::read(&chunk).unwrap().memcpyed());
+                    assert_eq!(decompress(&chunk).unwrap(), data);
+                }
+            }
+        }
+    }
+
+    // Each block sees the prefilter once, and once more if the chunk is stored uncompressed
+    // after compressing some blocks (all of them are then prefiltered again).
+    #[test]
+    fn test_prefilter_with_many_tiny_blocks() {
+        fn inverting_prefilter(params: &mut PrefilterParams<'_>) -> i32 {
+            for (dst, src) in params.output.iter_mut().zip(params.input) {
+                *dst = !src;
+            }
+            let calls = unsafe { &*(params.user_data as *const AtomicUsize) };
+            calls.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        let runs: Vec<u8> = (0..200_000u32).map(|i| (i / 3000) as u8).collect();
+        let noise: Vec<u8> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for (data, blocksize, memcpyed) in
+            [(&runs, 1, true), (&runs, 32, false), (&noise, 32, true)]
+        {
+            for filters in [[0; BLOSC2_MAX_FILTERS], [0, 0, 0, 0, BLOSC_DELTA, 0]] {
+                let calls = AtomicUsize::new(0);
+                let cparams = CParams {
+                    compcode: BLOSC_LZ4,
+                    typesize: 1,
+                    blocksize,
+                    filters,
+                    nthreads: 4,
+                    prefilter: Some(inverting_prefilter),
+                    prefilter_user_data: &calls as *const AtomicUsize as usize,
+                    ..Default::default()
+                };
+                let chunk = compress(data, &cparams).unwrap();
+                let expected: Vec<u8> = data.iter().map(|byte| !byte).collect();
+                assert_eq!(decompress(&chunk).unwrap(), expected);
+                assert_eq!(ChunkHeader::read(&chunk).unwrap().memcpyed(), memcpyed);
+                let nblocks = data.len().div_ceil(blocksize as usize);
+                let calls = calls.load(Ordering::SeqCst);
+                if blocksize == 1 || !memcpyed {
+                    assert_eq!(calls, nblocks);
+                } else {
+                    assert!((nblocks + 1..=2 * nblocks).contains(&calls), "{calls}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_replace_aligned_blocks_with_many_tiny_blocks() {
+        let mut data: Vec<u8> = (0..200_000u32).map(|i| (i / 3000) as u8).collect();
+        let cparams = CParams {
+            compcode: BLOSC_LZ4,
+            typesize: 1,
+            blocksize: 32,
+            filters: [0; BLOSC2_MAX_FILTERS],
+            ..Default::default()
+        };
+        let chunk = compress(&data, &cparams).unwrap();
+        assert!(!ChunkHeader::read(&chunk).unwrap().memcpyed());
+
+        let replacement = [9u8; 100];
+        let updated = replace_aligned_blocks(&chunk, 70_001, &replacement, &cparams)
+            .unwrap()
+            .unwrap();
+        data[70_001..70_101].copy_from_slice(&replacement);
+        assert_eq!(updated, compress(&data, &cparams).unwrap());
+
+        // Noise makes the chunk larger than its data, so it has to be rewritten.
+        let noise: Vec<u8> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        assert!(replace_aligned_blocks(&chunk, 0, &noise, &cparams)
+            .unwrap()
+            .is_none());
     }
 
     fn third_block_failing_prefilter(params: &mut PrefilterParams<'_>) -> i32 {

@@ -302,6 +302,16 @@ pub(crate) struct ChunkSnapshot<'a> {
     table: Option<Arc<ChunkTable>>,
 }
 
+/// Where a byte slice is in a [`ChunkSnapshot`].
+struct LocatedSlice {
+    start: usize,
+    end: usize,
+    /// The chunks that hold its bytes.
+    chunks: std::ops::Range<usize>,
+    /// Position of the first of them.
+    first_start: usize,
+}
+
 impl ChunkSnapshot<'_> {
     pub(crate) fn len(&self) -> usize {
         self.table
@@ -333,23 +343,61 @@ impl ChunkSnapshot<'_> {
         compress::decompress_chunk_into_with_dparams(self.chunk(idx)?, dest, &self.dparams(idx))
     }
 
-    /// End of a byte slice. This adds up the sizes of the chunks instead of using
-    /// [`Schunk::nbytes`], which does not follow writes through other views.
-    fn checked_slice_end(&self, start: usize, len: usize) -> Result<usize, &'static str> {
+    /// Find a byte slice in one pass over the chunk headers. This adds up the
+    /// sizes of the chunks instead of using [`Schunk::nbytes`], which does not
+    /// follow writes through other views.
+    fn locate_slice(&self, start: usize, len: usize) -> Result<LocatedSlice, &'static str> {
         let end = start.checked_add(len).ok_or("Slice range overflow")?;
+        let mut first = None;
         let mut nbytes = 0usize;
-        for idx in 0..self.len() {
-            if nbytes >= end {
-                break;
-            }
+        let mut idx = 0;
+        while nbytes < end && idx < self.len() {
+            let chunk_start = nbytes;
             nbytes = nbytes
                 .checked_add(compress::chunk_sizes(self.chunk(idx)?)?.0)
                 .ok_or("Slice offset overflow")?;
+            if first.is_none() && nbytes > start {
+                first = Some((idx, chunk_start));
+            }
+            idx += 1;
         }
         if end > nbytes {
             return Err("Slice range out of bounds");
         }
-        Ok(end)
+        let (first, first_start) = first.unwrap_or((idx, nbytes));
+        Ok(LocatedSlice {
+            start,
+            end,
+            chunks: first..idx,
+            first_start,
+        })
+    }
+
+    /// Decompress the chunks of a slice found by [`Self::locate_slice`].
+    fn read_slice(&self, slice: &LocatedSlice) -> Result<Vec<u8>, &'static str> {
+        let &LocatedSlice { start, end, .. } = slice;
+        let len = end - start;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = output_with_capacity(len)?;
+        let mut chunk_start = slice.first_start;
+        for idx in slice.chunks.clone() {
+            let (nbytes, _, _) = compress::chunk_sizes(self.chunk(idx)?)?;
+            let chunk = self.decompress(idx)?;
+            if chunk.len() != nbytes {
+                return Err("Chunk uncompressed size mismatch");
+            }
+            let chunk_end = chunk_start + nbytes;
+            let local_start = start.saturating_sub(chunk_start);
+            let local_end = end.min(chunk_end) - chunk_start;
+            out.extend_from_slice(&chunk[local_start..local_end]);
+            chunk_start = chunk_end;
+        }
+        if out.len() != len {
+            return Err("Slice range out of bounds");
+        }
+        Ok(out)
     }
 
     fn dparams(&self, idx: usize) -> DParams {
@@ -3368,38 +3416,9 @@ impl Schunk {
     /// Read a byte slice spanning one or more chunks.
     pub fn get_slice(&self, start: usize, len: usize) -> Result<Vec<u8>, &'static str> {
         let chunks = self.chunk_snapshot(None)?;
-        let end = chunks.checked_slice_end(start, len)?;
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut out = output_with_capacity(len)?;
-        let mut chunk_start = 0usize;
-        for idx in 0..chunks.len() {
-            // Locate the slice from headers so unrelated chunks never run postfilters.
-            let (nbytes, _, _) = compress::chunk_sizes(chunks.chunk(idx)?)?;
-            let chunk_end = chunk_start
-                .checked_add(nbytes)
-                .ok_or("Slice offset overflow")?;
-            if chunk_end > start && chunk_start < end {
-                let chunk = chunks.decompress(idx)?;
-                if chunk.len() != nbytes {
-                    return Err("Chunk uncompressed size mismatch");
-                }
-                let local_start = start.saturating_sub(chunk_start);
-                let local_end = end.min(chunk_end) - chunk_start;
-                out.extend_from_slice(&chunk[local_start..local_end]);
-            }
-            if chunk_end >= end {
-                break;
-            }
-            chunk_start = chunk_end;
-        }
-
-        if out.len() != len {
-            return Err("Slice range out of bounds");
-        }
-        Ok(out)
+        // Only headers are read before the bounds are known to be right.
+        let slice = chunks.locate_slice(start, len)?;
+        chunks.read_slice(&slice)
     }
 
     /// Read an item slice `[start, stop)` using `self.cparams.typesize`.
@@ -3419,7 +3438,8 @@ impl Schunk {
         }
         let end = self
             .chunk_snapshot(None)?
-            .checked_slice_end(start, data.len())?;
+            .locate_slice(start, data.len())?
+            .end;
         if data.is_empty() {
             return Ok(());
         }
@@ -3560,21 +3580,14 @@ impl Schunk {
         offsets
     }
 
-    /// C-name-style frame offsets accessor.
+    /// C-name-style frame offsets accessor. Like in C, offsets that stand for
+    /// special chunks have the top bit set, so they are negative.
     pub fn frame_get_offsets(&self) -> Result<Vec<i64>, &'static str> {
-        if self.has_shared_chunks() {
-            return self
-                .chunk_offsets()
-                .into_iter()
-                .map(|offset| i64::try_from(offset).map_err(|_| "Frame offset too large"))
-                .collect();
-        }
-        self.frame_offsets
-            .as_ref()
-            .map_or_else(|| self.chunk_offsets(), Clone::clone)
-            .into_iter()
-            .map(|offset| i64::try_from(offset).map_err(|_| "Frame offset too large"))
-            .collect()
+        let offsets = match &self.frame_offsets {
+            Some(offsets) if !self.has_shared_chunks() => offsets.clone(),
+            _ => self.chunk_offsets(),
+        };
+        Ok(offsets.into_iter().map(|offset| offset as i64).collect())
     }
 
     /// Return the chunk indexes touched by the half-open byte slice `start..stop`.
@@ -3594,43 +3607,24 @@ impl Schunk {
         start: usize,
         len: usize,
     ) -> Result<std::ops::Range<usize>, &'static str> {
-        let end = self.chunk_snapshot(None)?.checked_slice_end(start, len)?;
-        let chunks = self.active_chunks();
-        if len == 0 {
-            let mut offset = 0usize;
-            for (idx, chunk) in chunks.iter().enumerate() {
-                let (nbytes, _, _) = compress::chunk_sizes(chunk)?;
-                let next_offset = offset.checked_add(nbytes).ok_or("Slice offset overflow")?;
-                if start == offset {
-                    return Ok(idx..idx);
-                }
-                if start < next_offset {
-                    return Ok(idx..idx + 1);
-                }
-                offset = next_offset;
-            }
-            return Ok(chunks.len()..chunks.len());
+        let chunks = self.chunk_snapshot(None)?;
+        let slice = chunks.locate_slice(start, len)?;
+        if len > 0 {
+            return Ok(slice.chunks);
         }
-
-        let mut first = None;
-        let mut last = None;
-        let mut chunk_start = 0usize;
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let (nbytes, _, _) = compress::chunk_sizes(chunk)?;
-            let chunk_end = chunk_start
-                .checked_add(nbytes)
-                .ok_or("Slice offset overflow")?;
-            if chunk_end > start && chunk_start < end {
-                first.get_or_insert(idx);
-                last = Some(idx + 1);
+        let mut offset = 0usize;
+        for idx in 0..chunks.len() {
+            let (nbytes, _, _) = compress::chunk_sizes(chunks.chunk(idx)?)?;
+            let next_offset = offset.checked_add(nbytes).ok_or("Slice offset overflow")?;
+            if start == offset {
+                return Ok(idx..idx);
             }
-            if chunk_end >= end {
-                break;
+            if start < next_offset {
+                return Ok(idx..idx + 1);
             }
-            chunk_start = chunk_end;
+            offset = next_offset;
         }
-
-        Ok(first.unwrap_or(chunks.len())..last.unwrap_or(chunks.len()))
+        Ok(chunks.len()..chunks.len())
     }
 
     fn recompute_metadata_from_current_chunks(&mut self) -> Result<(), &'static str> {
@@ -4335,10 +4329,7 @@ impl Schunk {
             }
             FrameStorage::Sparse => {
                 // As the writer does, so that they stay equal to those in the frame.
-                self.frame_offsets = self
-                    .frame_offsets
-                    .take()
-                    .and_then(|offsets| frame::normalized_sparse_offsets(self, &offsets));
+                self.frame_offsets = Some(frame::sparse_offsets(self));
                 let index_len = self
                     .write_attached_sparse_frame_at(&attached.path, attached.offset)
                     .map_err(|_| "Failed to write attached frame")?;
@@ -5490,25 +5481,22 @@ pub fn blosc2_schunk_get_slice_buffer(
             }
             Err(err) => return schunk_error_code(err),
         };
-    let end = schunk
-        .chunk_snapshot(None)
-        .and_then(|chunks| chunks.checked_slice_end(byte_start, byte_len));
-    if let Err(err) = end {
-        return match err {
-            "Slice range out of bounds" | "Slice range overflow" => BLOSC2_ERROR_FAILURE,
-            _ => schunk_error_code(err),
-        };
-    }
+    let located = schunk.chunk_snapshot(None).and_then(|chunks| {
+        let slice = chunks.locate_slice(byte_start, byte_len)?;
+        Ok((chunks, slice))
+    });
+    let (chunks, slice) = match located {
+        Ok(located) => located,
+        Err("Slice range out of bounds" | "Slice range overflow") => return BLOSC2_ERROR_FAILURE,
+        Err(err) => return schunk_error_code(err),
+    };
     if dest.len() < byte_len {
         return BLOSC2_ERROR_WRITE_BUFFER;
     }
-    match schunk.get_slice_items(start, stop) {
+    match chunks.read_slice(&slice) {
         Ok(data) => {
             dest[..data.len()].copy_from_slice(&data);
             BLOSC2_ERROR_SUCCESS
-        }
-        Err("Invalid item slice range" | "Slice data size does not match item range") => {
-            BLOSC2_ERROR_INVALID_PARAM
         }
         Err("Slice range out of bounds" | "Slice range overflow") => BLOSC2_ERROR_FAILURE,
         Err(err) => schunk_error_code(err),
@@ -5553,26 +5541,23 @@ pub fn blosc2_schunk_get_slice_buffer_size_c(
             }
             Err(err) => return schunk_error_code(err),
         };
-    let end = schunk
-        .chunk_snapshot(None)
-        .and_then(|chunks| chunks.checked_slice_end(byte_start, byte_len));
-    if let Err(err) = end {
-        return match err {
-            "Slice range out of bounds" | "Slice range overflow" => BLOSC2_ERROR_FAILURE,
-            _ => schunk_error_code(err),
-        };
-    }
+    let located = schunk.chunk_snapshot(None).and_then(|chunks| {
+        let slice = chunks.locate_slice(byte_start, byte_len)?;
+        Ok((chunks, slice))
+    });
+    let (chunks, slice) = match located {
+        Ok(located) => located,
+        Err("Slice range out of bounds" | "Slice range overflow") => return BLOSC2_ERROR_FAILURE,
+        Err(err) => return schunk_error_code(err),
+    };
     if destsize < byte_len {
         return BLOSC2_ERROR_WRITE_BUFFER;
     }
-    match schunk.get_slice_items(start, stop) {
+    match chunks.read_slice(&slice) {
         Ok(data) => {
             dest[..destsize].fill(0);
             dest[..data.len()].copy_from_slice(&data);
             BLOSC2_ERROR_SUCCESS
-        }
-        Err("Invalid item slice range" | "Slice data size does not match item range") => {
-            BLOSC2_ERROR_INVALID_PARAM
         }
         Err("Slice range out of bounds" | "Slice range overflow") => BLOSC2_ERROR_FAILURE,
         Err(err) => schunk_error_code(err),
@@ -6550,14 +6535,8 @@ pub mod frame {
                 "too many sparse frame chunks",
             ));
         }
-        let persisted_sparse_offsets = schunk
-            .frame_offsets
-            .as_ref()
-            .and_then(|offsets| normalized_sparse_offsets(schunk, offsets));
-        let offsets_data = persisted_sparse_offsets.as_ref().map_or_else(
-            || build_sframe_offsets(schunk, special_typesize),
-            |offsets| offsets_bytes(offsets),
-        );
+        let offsets = sparse_offsets(schunk);
+        let offsets_data = offsets_bytes(&offsets);
         let offsets_chunk = if offsets_data.is_empty() {
             Vec::new()
         } else {
@@ -6568,34 +6547,15 @@ pub mod frame {
         let frame_size = header.len() + offsets_chunk.len() + trailer.len();
         header[16..24].copy_from_slice(&(frame_size as u64).to_be_bytes());
 
-        if let Some(offsets) = persisted_sparse_offsets {
-            for (idx, &chunk_id) in offsets.iter().enumerate() {
-                if special_type_from_offset(chunk_id).is_some() {
-                    continue;
-                }
+        for (chunk, &chunk_id) in schunk.chunks.iter().zip(&offsets) {
+            if let Some(stored) = stored_frame_chunk(chunk, special_typesize) {
                 let chunk_id = u32::try_from(chunk_id).map_err(|_| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "sparse chunk ID exceeds filename space",
                     )
                 })?;
-                if let Some(stored) = stored_frame_chunk(&schunk.chunks[idx], special_typesize) {
-                    std::fs::write(sframe_chunk_path(path, chunk_id), &stored)?;
-                }
-            }
-        } else {
-            let mut next_chunk_id = 0u64;
-            for chunk in &schunk.chunks {
-                if let Some(stored) = stored_frame_chunk(chunk, special_typesize) {
-                    let chunk_id = u32::try_from(next_chunk_id).map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "too many sparse frame chunks",
-                        )
-                    })?;
-                    std::fs::write(sframe_chunk_path(path, chunk_id), &stored)?;
-                    next_chunk_id += 1;
-                }
+                std::fs::write(sframe_chunk_path(path, chunk_id), &stored)?;
             }
         }
 
@@ -6846,22 +6806,24 @@ pub mod frame {
         (next_id <= u64::from(u32::MAX) + 1).then_some(normalized)
     }
 
-    /// Build the sparse-frame offsets array: little-endian `u64` chunk file
-    /// identifiers used to locate each chunk file inside the sparse frame
-    /// directory.
-    fn build_sframe_offsets(schunk: &Schunk, special_typesize: usize) -> Vec<u8> {
-        let nchunks = schunk.chunks.len();
-        let mut offsets = Vec::with_capacity(nchunks * 8);
-        let mut next_chunk_id = 0u64;
-        for chunk in &schunk.chunks {
-            let offset = special_offset_for_chunk(chunk, special_typesize).unwrap_or_else(|| {
-                let chunk_id = next_chunk_id;
-                next_chunk_id += 1;
-                chunk_id
-            });
-            offsets.extend_from_slice(&offset.to_le_bytes());
-        }
-        offsets
+    /// Chunk file IDs (or special offsets) that a sparse frame of `schunk` gets:
+    /// the present ones if they can be reused, otherwise counted from zero.
+    pub(super) fn sparse_offsets(schunk: &Schunk) -> Vec<u64> {
+        let kept = schunk
+            .frame_offsets
+            .as_ref()
+            .and_then(|offsets| normalized_sparse_offsets(schunk, offsets));
+        kept.unwrap_or_else(|| {
+            let special_typesize = special_offset_typesize(schunk, derive_frame_chunksize(schunk));
+            let mut ids = 0u64..;
+            schunk
+                .chunks
+                .iter()
+                .filter_map(|chunk| {
+                    special_offset_for_chunk(chunk, special_typesize).or_else(|| ids.next())
+                })
+                .collect()
+        })
     }
 
     pub(super) fn stored_frame_chunk_len(chunk: &[u8], special_typesize: usize) -> usize {
@@ -11532,6 +11494,40 @@ mod tests {
     }
 
     #[test]
+    fn test_frame_get_offsets_with_special_chunks() {
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        schunk.append_buffer(&[1; 64]).unwrap();
+        schunk.append_buffer(&[0; 64]).unwrap();
+        let special = frame::encoded_special_offset(BLOSC2_SPECIAL_ZERO) as i64;
+        assert!(special < 0);
+        assert_eq!(schunk.frame_get_offsets().unwrap(), [0, special]);
+        let opened = Schunk::from_owned_contiguous_frame(schunk.to_contiguous_frame()).unwrap();
+        let expected = (BLOSC2_ERROR_SUCCESS, Some(vec![0, special]));
+        assert_eq!(blosc2_frame_get_offsets(&opened), expected);
+        assert_eq!(blosc2_schunk_frame_get_offsets(&opened), expected);
+    }
+
+    #[test]
+    fn test_attached_sparse_frame_get_offsets_after_fill() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fill.b2frame");
+        let cparams = CParams {
+            typesize: 1,
+            ..Default::default()
+        };
+        Schunk::new(cparams, DParams::default())
+            .write_sparse_frame_dir(&path)
+            .unwrap();
+        let mut opened = Schunk::open_sparse_frame(&path).unwrap();
+        opened.fill_repeatval(256, &[7], 64).unwrap();
+        assert_eq!(opened.frame_get_offsets().unwrap(), [0, 1, 2, 3]);
+        opened.delete_chunk(1).unwrap();
+        assert_eq!(opened.frame_get_offsets().unwrap(), [0, 2, 3]);
+        let reopened = Schunk::open_sparse_frame(&path).unwrap();
+        assert_eq!(reopened.frame_get_offsets().unwrap(), [0, 2, 3]);
+    }
+
+    #[test]
     fn test_attached_contiguous_frame_get_offsets_after_mutation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("offsets-after-mutation.b2frame");
@@ -13436,6 +13432,19 @@ mod tests {
         assert_eq!(detached.nbytes, 2);
         sibling.update_chunk(0, &[6, 6]).unwrap();
         assert_eq!(detached.decompress_all().unwrap(), [4, 4]);
+
+        // Slices follow chunk sizes that a sibling changed.
+        for len in [5usize, 1] {
+            let data: Vec<u8> = (1..=len as u8).collect();
+            sibling.update_chunk(0, &data).unwrap();
+            assert_eq!(schunk.get_slice(len - 1, 1).unwrap(), [len as u8]);
+            assert!(schunk.get_slice(len - 1, 2).is_err());
+            assert_eq!(schunk.chunk_range_for_byte_slice(0, len), Ok(0..1));
+            let mut dest = vec![0; len];
+            let code = blosc2_schunk_get_slice_buffer(&schunk, 0, len, &mut dest);
+            assert_eq!(code, BLOSC2_ERROR_SUCCESS);
+            assert_eq!(dest, data);
+        }
     }
 
     #[test]
