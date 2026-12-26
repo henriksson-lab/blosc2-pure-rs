@@ -31,7 +31,7 @@ Blosc2 is a block-oriented compressor optimized for binary data such as numerica
 
 - **5 high-level codecs**: BloscLZ (ported from C), LZ4, LZ4HC, Zlib, Zstd — all pure Rust
 - **4 high-level filters**: Shuffle, Bitshuffle, Delta, Truncated Precision
-- **Plugin codec/filter IDs**: Lower-level constants and registration APIs support NDLZ, BYTEDELTA, INT_TRUNC, NDCELL, and NDMEAN paths.
+- **Plugin codec/filter IDs**: Lower-level constants and registration APIs support NDLZ, ZFP, BYTEDELTA, INT_TRUNC, NDCELL, and NDMEAN paths.
 - **Frame format**: Compatible with C-Blosc2 `.b2frame` files (read and write)
 - **Lazy frame reads**: File-backed `LazySchunk` loads compressed chunks on demand
 - **VL-block chunks**: Pure-Rust variable-length block chunks with split/block decompression
@@ -42,8 +42,9 @@ Blosc2 is a block-oriented compressor optimized for binary data such as numerica
 
 ## Current Limitations
 
-- B2ND metadata supports the C-Blosc2 16-D limit, but some B2ND C-parity gaps remain: file-backed storage choices, zero-copy/view semantics, append fast paths, string-shuffle coverage, and broader append/insert/delete/resize/selection parity tests.
-- Attached frame and sparse-frame mutation semantics are incomplete for opened file-backed `Schunk`s; some operations currently update in-memory state without C-equivalent persistence guarantees.
+- B2ND arrays have up to 16 dimensions, as in C-Blosc2. Array operations are tested against a simple dense model rather than by a port of every C-Blosc2 B2ND test.
+- Changes to a `Schunk` or `B2ndArray` opened from a file or a sparse directory are written back at once. `LazySchunk` is read-only.
+- NDMEAN cannot restore blocks that are smaller than its cell in the first dimension and larger in a later one. C-Blosc2 writes such arrays but cannot read them; here writing them is an error, unless no chunk needs the filter for reading.
 - Dynamic plugin loading is not a current goal. In-process Rust codec/filter registration is supported, and the built-in global plugin paths for NDLZ, ZFP, BYTEDELTA, INT_TRUNC, NDCELL, and NDMEAN are implemented via lower-level APIs/constants rather than the high-level `Codec`/`Filter` CLI enum. Other C global plugins are not implemented.
 
 Default Cargo features statically enable the ported C global plugin algorithms:
@@ -258,7 +259,7 @@ outside the rayon pool to get block-level threading.
 ### Chunk metadata and item slicing
 
 ```rust
-use blosc2_pure_rs::compress::{cbuffer_sizes, compress, getitem, CParams};
+use blosc2_pure_rs::compress::{chunk_sizes, compress, getitem, CParams};
 use blosc2_pure_rs::constants::*;
 
 let data: Vec<u8> = (0..100u32)
@@ -276,7 +277,7 @@ let chunk = compress(
 )
 .unwrap();
 
-let (nbytes, cbytes, blocksize) = cbuffer_sizes(&chunk).unwrap();
+let (nbytes, cbytes, blocksize) = chunk_sizes(&chunk).unwrap();
 assert_eq!(nbytes, data.len());
 assert_eq!(cbytes, chunk.len());
 assert!(blocksize > 0);
@@ -319,24 +320,31 @@ for chunk_start in (0..data.len()).step_by(100_000) {
     schunk.append_buffer(&data[chunk_start..chunk_end]).unwrap();
 }
 
-// Save to file
-schunk.to_file("data.b2frame").unwrap();
+// Save to file, here in a temporary directory (`tempfile` crate)
+let dir = tempfile::tempdir().unwrap();
+let path = dir.path().join("data.b2frame");
+let path = path.to_str().unwrap();
+schunk.to_file(path).unwrap();
 
 // Read back
-let schunk2 = Schunk::open("data.b2frame").unwrap();
+let schunk2 = Schunk::open(path).unwrap();
 let restored = schunk2.decompress_chunk(0).unwrap();
 
 let mut restored_into = vec![0u8; 100_000];
 let written = schunk2.decompress_chunk_into(0, &mut restored_into).unwrap();
 assert_eq!(written, 100_000);
+assert_eq!(restored_into, restored);
 
-let compressed = schunk2.compressed_chunk(0).unwrap();
+// Look at a compressed chunk without copying it
 let view = schunk2.compressed_chunk_view(0).unwrap();
-assert_eq!(compressed, view.as_slice());
+let (nbytes, cbytes, _blocksize) = view.sizes().unwrap();
+assert_eq!(nbytes, 100_000);
+assert_eq!(cbytes, view.as_slice().len());
 
 // Or keep chunks on disk and read only what is needed
-let lazy = Schunk::open_lazy("data.b2frame").unwrap();
-let tail = lazy.get_slice(1024, 256).unwrap();
+let lazy = Schunk::open_lazy_frame(path).unwrap();
+let part = lazy.get_slice(1024, 256).unwrap();
+assert_eq!(part, data[1024..1024 + 256]);
 ```
 
 ### In-memory frames and slices
@@ -357,12 +365,13 @@ let mut schunk = Schunk::new(
 );
 schunk.append_buffer(b"example payload").unwrap();
 
-let frame = schunk.to_frame();
-let mut from_memory = Schunk::from_frame(&frame).unwrap();
+let frame = schunk.to_contiguous_frame();
+let mut from_memory = Schunk::from_contiguous_frame(&frame).unwrap();
 
 let first_bytes = from_memory.get_slice(0, 7).unwrap();
 from_memory.set_slice(0, &first_bytes).unwrap();
 let all_data = from_memory.decompress_all().unwrap();
+assert_eq!(all_data, b"example payload");
 ```
 
 ### Blosc1-style wrappers
@@ -478,7 +487,7 @@ Current reading:
 ## Building
 
 The default `plugin-zfp` feature requires Rust 1.89 or newer.
-Cargo fetches the pinned `zstd-pure-rs` 0.4.0 revision from GitHub on the first build.
+Cargo fetches the pinned `lz4-pure-rs` and `zstd-pure-rs` revisions from GitHub on the first build.
 
 ```bash
 cargo build --release                              # Library only

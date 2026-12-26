@@ -646,3 +646,143 @@ fn filled_frame_keeps_its_chunksize() {
         check(&schunk, &path, 0, &[vec![0; 20]]);
     }
 }
+
+/// A replaced file can have the inode, time, length and metadata of the one that
+/// a handle wrote, but other chunks. Not all file systems use inodes again.
+#[cfg(unix)]
+#[test]
+fn rewritten_frame_is_not_taken_for_the_old_one() {
+    for sparse in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let file = match sparse {
+            true => path.join("chunks.b2frame"),
+            false => path.clone(),
+        };
+        let modified = || std::fs::metadata(&file).unwrap().modified().unwrap();
+        for step in 0..20 {
+            let (mut one, mut chunks) = create(&path, sparse);
+            chunks.push(noise(50, CHUNK));
+            one.append_buffer(chunks.last().unwrap()).unwrap();
+            let before = (inode(&file), modified());
+            let mut two = Schunk::open(path.to_str().unwrap()).unwrap();
+            for update in 0..10 {
+                let data = noise(1000 + step * 10 + update, CHUNK);
+                two.update_chunk(0, &data).unwrap();
+                if inode(&file) == before.0 {
+                    break;
+                }
+            }
+            // As if all of this took less than a tick of the clock.
+            let opened = std::fs::OpenOptions::new().write(true).open(&file);
+            opened.unwrap().set_modified(before.1).unwrap();
+            chunks.push(noise(60, CHUNK));
+            one.append_buffer(chunks.last().unwrap()).unwrap();
+            let saved = Schunk::open(path.to_str().unwrap()).unwrap();
+            assert!(chunks_of(&saved) == chunks, "sparse {sparse}, step {step}");
+        }
+    }
+}
+
+#[test]
+fn frames_added_while_others_are_written_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frames");
+    let mut schunk = Schunk::new(cparams(), DParams::default());
+    for seed in 0..8 {
+        schunk.append_buffer(&noise(seed, 1 << 17)).unwrap();
+    }
+    schunk.write_contiguous_frame_path(&path).unwrap();
+    let mut added = Schunk::new(cparams(), DParams::default());
+    added.append_buffer(&noise(9, CHUNK)).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    schunk.update_chunk(0, &noise(20, 1 << 17)).unwrap();
+                }
+            });
+        }
+        for _ in 0..60 {
+            added.append_contiguous_frame_file(&path).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let file = std::fs::read(&path).unwrap();
+    let frame = added.to_contiguous_frame();
+    let first = u64::from_be_bytes(file[16..24].try_into().unwrap()) as usize;
+    assert!(file[first..] == frame.repeat(60), "a frame was lost");
+}
+
+#[cfg(unix)]
+#[test]
+fn other_links_to_an_appended_frame_keep_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let (mut schunk, mut chunks) = create(&path, false);
+    for step in 0..4 {
+        let link = dir.path().join(format!("link{step}"));
+        std::fs::hard_link(&path, &link).unwrap();
+        let old = std::fs::read(&link).unwrap();
+        for seed in 0..3 {
+            chunks.push(noise(seed, CHUNK));
+            let mut append = || {
+                schunk.append_buffer(chunks.last().unwrap()).unwrap();
+            };
+            match seed {
+                0 => append(),
+                _ => assert_kept(&path, append),
+            }
+        }
+        assert!(std::fs::read(&link).unwrap() == old);
+        check(&schunk, &path, 0, &chunks);
+    }
+}
+
+#[test]
+fn frame_length_follows_changes_in_memory() {
+    let frame = {
+        let mut schunk = Schunk::new(cparams(), DParams::default());
+        for seed in 0..3 {
+            schunk.append_buffer(&noise(seed, CHUNK)).unwrap();
+        }
+        schunk.to_contiguous_frame()
+    };
+    let changes: [fn(&mut Schunk); 4] = [
+        |schunk| schunk.add_vlmetalayer("vl", &noise(1, 900)).unwrap(),
+        |schunk| assert!(schunk.delete_chunk(0).unwrap() > 0),
+        |schunk| assert!(schunk.append_buffer(&noise(7, CHUNK)).unwrap() > 0),
+        |schunk| assert!(schunk.update_chunk(0, &[0; CHUNK]).unwrap() > 0),
+    ];
+    for change in changes {
+        let mut schunk = Schunk::from_contiguous_frame(&frame).unwrap();
+        assert_eq!(schunk.frame_len().unwrap(), frame.len() as i64);
+        change(&mut schunk);
+        schunk.append_buffer(&noise(8, CHUNK)).unwrap();
+        // The estimate for super-chunks without a frame.
+        let estimate = schunk.cbytes + 8 * schunk.nchunks();
+        assert_eq!(schunk.frame_len().unwrap(), estimate);
+    }
+}
+
+#[test]
+fn damaged_chunks_are_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    for len in [0, 3, 20, 40, CHUNK] {
+        for sparse in [false, true] {
+            let path = dir.path().join(format!("frame{len}{sparse}"));
+            let (mut schunk, chunks) = create(&path, sparse);
+            let before = files(&path);
+            schunk.chunks[0].truncate(len);
+            assert!(schunk.save(dir.path().join("new")).is_err());
+            assert!(!dir.path().join("new").exists());
+            assert!(schunk.append_contiguous_frame_file(&path).is_err());
+            assert!(schunk.append_buffer(&chunks[1]).is_err());
+            assert!(schunk.add_vlmetalayer("vl", b"content").is_err());
+            assert_eq!(files(&path), before, "{len}");
+        }
+    }
+}

@@ -3566,3 +3566,265 @@ fn test_c_reads_frame_with_items_above_255_bytes() {
         }
     }
 }
+
+fn c_compress_with_room_for_raw(data: &[u8], cparams: &CParams) -> Vec<u8> {
+    let mut chunk = vec![0u8; data.len() + BLOSC2_MAX_OVERHEAD];
+    unsafe {
+        let mut c_cparams: ffi::blosc2_cparams = std::mem::zeroed();
+        c_cparams.compcode = cparams.compcode;
+        c_cparams.clevel = cparams.clevel;
+        c_cparams.typesize = cparams.typesize;
+        c_cparams.nthreads = 1;
+        c_cparams.splitmode = cparams.splitmode;
+        c_cparams.filters = cparams.filters;
+        let ctx = ffi::blosc2_create_cctx(c_cparams);
+        assert!(!ctx.is_null());
+        let len = ffi::blosc2_compress_ctx(
+            ctx,
+            data.as_ptr().cast(),
+            data.len() as i32,
+            chunk.as_mut_ptr().cast(),
+            chunk.len() as i32,
+        );
+        ffi::blosc2_free_ctx(ctx);
+        assert!(len > 0);
+        chunk.truncate(len as usize);
+    }
+    chunk
+}
+
+fn c_decompress(chunk: &[u8], nbytes: usize) -> Vec<u8> {
+    let mut data = vec![0xA5u8; nbytes];
+    unsafe {
+        let mut dparams: ffi::blosc2_dparams = std::mem::zeroed();
+        dparams.nthreads = 1;
+        let ctx = ffi::blosc2_create_dctx(dparams);
+        assert!(!ctx.is_null());
+        let len = ffi::blosc2_decompress_ctx(
+            ctx,
+            chunk.as_ptr().cast(),
+            chunk.len() as i32,
+            data.as_mut_ptr().cast(),
+            nbytes as i32,
+        );
+        ffi::blosc2_free_ctx(ctx);
+        assert_eq!(len, nbytes as i32);
+    }
+    data
+}
+
+#[test]
+fn test_c_undoes_registered_filter_that_gives_zeros() {
+    fn rust_forward(_: u8, _: usize, _: usize, src: &[u8], out: &mut [u8]) {
+        out.iter_mut()
+            .zip(src)
+            .for_each(|(o, i)| *o = i.wrapping_sub(100));
+    }
+    fn rust_backward(_: u8, _: usize, _: usize, src: &[u8], out: &mut [u8]) {
+        out.iter_mut()
+            .zip(src)
+            .for_each(|(o, i)| *o = i.wrapping_add(100));
+    }
+    unsafe extern "C" fn c_forward(
+        src: *const u8,
+        out: *mut u8,
+        len: i32,
+        _: u8,
+        _: *mut ffi::blosc2_cparams,
+        _: u8,
+    ) -> i32 {
+        for i in 0..len as usize {
+            unsafe { *out.add(i) = (*src.add(i)).wrapping_sub(100) };
+        }
+        0
+    }
+    unsafe extern "C" fn c_backward(
+        src: *const u8,
+        out: *mut u8,
+        len: i32,
+        _: u8,
+        _: *mut ffi::blosc2_dparams,
+        _: u8,
+    ) -> i32 {
+        for i in 0..len as usize {
+            unsafe { *out.add(i) = (*src.add(i)).wrapping_add(100) };
+        }
+        0
+    }
+
+    let _b = init_blosc2();
+    const ID: u8 = 230;
+    blosc2_pure_rs::filters::register_filter(ID, rust_forward, rust_backward).unwrap();
+    let mut filter = ffi::blosc2_filter {
+        id: ID,
+        name: c"minus100".as_ptr().cast_mut(),
+        version: 1,
+        forward: Some(c_forward),
+        backward: Some(c_backward),
+    };
+    assert_eq!(unsafe { ffi::blosc2_register_filter(&mut filter) }, 0);
+
+    let mut mixed = vec![100u8; 100_000];
+    mixed[50_000..60_000].fill(7);
+    for filters in [
+        [0, 0, 0, 0, 0, ID],
+        [0, 0, 0, 0, ID, BLOSC_SHUFFLE],
+        [0, 0, 0, 0, BLOSC_SHUFFLE, ID],
+    ] {
+        for compcode in [BLOSC_BLOSCLZ, BLOSC_LZ4, BLOSC_ZSTD] {
+            let cparams = CParams {
+                compcode,
+                typesize: 4,
+                filters,
+                ..Default::default()
+            };
+            for data in [&vec![100u8; 100_000], &mixed, &vec![0u8; 100_000]] {
+                let chunk = compress(data, &cparams).unwrap();
+                assert!(decompress(&chunk).unwrap() == *data);
+                assert!(c_decompress(&chunk, data.len()) == *data);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_less_than_an_item_gives_the_bytes_of_c() {
+    let _b = init_blosc2();
+    for (len, typesize) in [(299usize, 300), (3000, 5000), (100, 255), (40, 41), (5, 8)] {
+        for step in [0usize, 1, 37] {
+            let data: Vec<u8> = (0..len).map(|i| (i * i / 3 * step) as u8).collect();
+            for filters in [[0, 0, 0, 0, 0, BLOSC_SHUFFLE], [0; 6]] {
+                let cparams = CParams {
+                    compcode: BLOSC_LZ4,
+                    typesize,
+                    filters,
+                    ..Default::default()
+                };
+                let chunk = compress(&data, &cparams).unwrap();
+                assert_eq!(chunk, c_compress_with_room_for_raw(&data, &cparams));
+                let mut schunk = Schunk::new(cparams, DParams::default());
+                schunk.append_buffer(&data).unwrap();
+                assert_eq!(schunk.chunks[0].as_slice(), chunk);
+                assert_eq!(c_decompress(&chunk, len), data);
+            }
+        }
+    }
+}
+
+/// First chunk of a B2ND array that C makes from `data`, or C's error code.
+fn c_b2nd_chunk(meta: &B2ndMeta, data: &[u8], cparams: &CParams) -> Result<Vec<u8>, i32> {
+    let dtype = CString::new(meta.dtype.as_str()).unwrap();
+    unsafe {
+        let mut c_cparams: ffi::blosc2_cparams = std::mem::zeroed();
+        c_cparams.compcode = cparams.compcode;
+        c_cparams.compcode_meta = cparams.compcode_meta;
+        c_cparams.clevel = cparams.clevel;
+        c_cparams.typesize = cparams.typesize;
+        c_cparams.nthreads = 1;
+        c_cparams.splitmode = cparams.splitmode;
+        c_cparams.filters = cparams.filters;
+        c_cparams.filters_meta = cparams.filters_meta;
+        let mut c_dparams: ffi::blosc2_dparams = std::mem::zeroed();
+        c_dparams.nthreads = 1;
+        let mut storage: ffi::blosc2_storage = std::mem::zeroed();
+        storage.cparams = &mut c_cparams;
+        storage.dparams = &mut c_dparams;
+        let ctx = ffi::b2nd_create_ctx(
+            &storage,
+            meta.shape.len() as i8,
+            meta.shape.as_ptr(),
+            meta.chunkshape.as_ptr(),
+            meta.blockshape.as_ptr(),
+            dtype.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+        );
+        assert!(!ctx.is_null());
+        let mut array: *mut ffi::b2nd_array_t = std::ptr::null_mut();
+        let rc = ffi::b2nd_from_cbuffer(ctx, &mut array, data.as_ptr().cast(), data.len() as i64);
+        if rc != 0 {
+            return Err(rc);
+        }
+        let mut dense = vec![0u8; data.len()];
+        let rc = ffi::b2nd_to_cbuffer(array, dense.as_mut_ptr().cast(), dense.len() as i64);
+        assert_eq!(rc, 0);
+        assert_eq!(dense, data);
+
+        let mut chunk = std::ptr::null_mut();
+        let mut needs_free = false;
+        let cbytes = ffi::blosc2_schunk_get_chunk((*array).sc, 0, &mut chunk, &mut needs_free);
+        assert!(cbytes > 0);
+        let bytes = std::slice::from_raw_parts(chunk, cbytes as usize).to_vec();
+        if needs_free {
+            free(chunk.cast());
+        }
+        assert_eq!(ffi::b2nd_free(array), 0);
+        assert_eq!(ffi::b2nd_free_ctx(ctx), 0);
+        Ok(bytes)
+    }
+}
+
+#[cfg(all(feature = "plugin-ndlz", feature = "plugin-ndcell"))]
+#[test]
+fn test_tiny_blocks_that_a_plugin_refuses_give_the_bytes_of_c() {
+    let _b = init_blosc2();
+    let meta = |shape: [i32; 2], blockshape: [i32; 2], dtype: &str| {
+        let dims = shape.map(i64::from).to_vec();
+        B2ndMeta::new(dims, shape.to_vec(), blockshape.to_vec(), dtype, 0).unwrap()
+    };
+    let ndlz = CParams {
+        compcode: BLOSC_CODEC_NDLZ,
+        compcode_meta: 4,
+        typesize: 1,
+        filters: [0; 6],
+        ..Default::default()
+    };
+    let ndcell = CParams {
+        compcode: BLOSC_LZ4,
+        typesize: 2,
+        filters: [0, 0, 0, 0, 0, BLOSC_FILTER_NDCELL],
+        filters_meta: [0, 0, 0, 0, 0, 3],
+        ..Default::default()
+    };
+    for (meta, cparams, c_refuses) in [
+        (meta([3, 9], [1, 4], "|u1"), &ndlz, false),
+        (meta([8, 2], [1, 1], "<i2"), &ndcell, false),
+        // With a block table of the size of the data, C stops before the codec only.
+        (
+            meta([8, 2], [1, 1], "<i4"),
+            &CParams {
+                typesize: 4,
+                ..ndcell.clone()
+            },
+            true,
+        ),
+    ] {
+        let len = meta.shape.iter().product::<i64>() as usize * cparams.typesize as usize;
+        for data in [vec![7u8; len], (0..len as u8).collect()] {
+            for nthreads in [1, 4] {
+                let cparams = CParams {
+                    nthreads,
+                    ..cparams.clone()
+                };
+                let array = B2ndArray::from_dense_buffer(
+                    meta.clone(),
+                    &data,
+                    cparams.clone(),
+                    DParams::default(),
+                )
+                .unwrap();
+                assert_eq!(array.to_dense_buffer().unwrap(), data);
+                let chunk = array.schunk.chunks[0].as_slice();
+                let chunk_data = decompress(chunk).unwrap();
+                assert!(ChunkHeader::read(chunk).unwrap().memcpyed());
+                assert_eq!(c_decompress(chunk, chunk_data.len()), chunk_data);
+                let c_chunk = c_b2nd_chunk(&meta, &data, &cparams);
+                assert_eq!(c_chunk.is_err(), c_refuses);
+                if let Ok(c_chunk) = c_chunk {
+                    assert_eq!(chunk, c_chunk);
+                }
+            }
+        }
+    }
+}

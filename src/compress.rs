@@ -3395,6 +3395,43 @@ fn c_raw_stream_decode_needs_memcpy_fallback(cparams: &CParams) -> bool {
             .all(|&filter| filter == BLOSC_NOFILTER)
 }
 
+/// Whether all filters are Blosc2's own, so that none of them is a user callback.
+fn only_builtin_filters(cparams: &CParams) -> bool {
+    cparams.filters.iter().all(|&filter| {
+        filter <= BLOSC2_DEFINED_FILTERS_STOP || filters::is_static_global_filter_enabled(filter)
+    })
+}
+
+/// Whether a chunk whose compression failed with `err` is stored raw instead.
+///
+/// If the block table is as large as the data or larger, C stores the chunk raw without
+/// calling the codec, whatever the codec would have said. Errors of user callbacks are still
+/// returned. Deliberate difference from C: with a table of exactly the size of the data, C
+/// still runs the filters and returns their error.
+fn failure_is_stored_raw(err: &str, cparams: &CParams, nbytes: usize, nblocks: usize) -> bool {
+    let builtin_failed = match err {
+        "Codec compression failed" => {
+            core_builtin_codec(cparams.compcode)
+                || codecs::is_static_global_codec_enabled(cparams.compcode)
+        }
+        "Filter pipeline failed" => only_builtin_filters(cparams),
+        _ => false,
+    };
+    builtin_failed && nblocks.saturating_mul(4) >= nbytes
+}
+
+/// Whether the bytes that `src` was filtered to, all of them zero, may be stored as a
+/// special chunk of zeros, which is decoded without running the backward filters.
+///
+/// Deliberate difference from C, which always does so and then loses the data if a
+/// registered filter gives zeros for something else.
+fn filtered_zeros_decode_to_zeros(src: &[u8], cparams: &CParams) -> bool {
+    if cparams.prefilter.is_some() && cparams.prefilter_output_is_disposable {
+        return true;
+    }
+    only_builtin_filters(cparams) || (cparams.prefilter.is_none() && get_run(src) == Some(0))
+}
+
 /// Reference data that DELTA encodes the blocks after the first one against.
 #[derive(Clone, Copy)]
 struct DeltaReference<'a> {
@@ -3987,6 +4024,7 @@ fn compress_chunk_impl(
     let schunk_typesize = schunk_filter_typesize(cparams.schunk, cparams.typesize);
     let nbytes = src.len() as i32;
     let blocksize = checked_blocksize(cparams, nbytes)? as usize;
+    let less_than_an_item = nbytes < cparams.typesize;
     let normalized_cparams = normalized_cparams(cparams);
     let cparams = &normalized_cparams;
 
@@ -4014,8 +4052,10 @@ fn compress_chunk_impl(
 
     let typesize = cparams.typesize as usize;
     let nblocks = (nbytes as usize).div_ceil(blocksize);
+    // Less than one item gives blocks of one byte, whose block table alone is larger than the data.
     let output_limit = output_limit.or_else(|| {
-        has_many_tiny_blocks(blocksize, nblocks).then(|| BLOSC_EXTENDED_HEADER_LENGTH + src.len())
+        (less_than_an_item || has_many_tiny_blocks(blocksize, nblocks))
+            .then(|| BLOSC_EXTENDED_HEADER_LENGTH + src.len())
     });
 
     let filter_flags = compute_filter_flags(&cparams.filters);
@@ -4049,17 +4089,18 @@ fn compress_chunk_impl(
     let table_end = header_len
         .checked_add(bstarts_len)
         .ok_or("Invalid block table size")?;
+    // C notices a too large table before it sets the codec flags, except after preparing a
+    // dictionary.
+    let header_fallback_flags = if cparams.use_dict
+        && codecs::codec_supports_dict(cparams.compcode)
+        && cparams.clevel > 0
+        && src.len() >= BLOSC_MIN_BUFFERSIZE
+    {
+        flags
+    } else {
+        BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE
+    };
     if let Err(err) = check_output_budget(table_end, output_limit) {
-        // C notices this before it sets the codec flags, except after preparing a dictionary.
-        let header_fallback_flags = if cparams.use_dict
-            && codecs::codec_supports_dict(cparams.compcode)
-            && cparams.clevel > 0
-            && src.len() >= BLOSC_MIN_BUFFERSIZE
-        {
-            flags
-        } else {
-            BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE
-        };
         if let Some(memcpyed) = maybe_memcpy_fallback_for_budget(
             src,
             cparams,
@@ -4086,11 +4127,24 @@ fn compress_chunk_impl(
         return prefiltered_memcpy_chunk(src, cparams, blocksize);
     }
 
+    let raw_or_error = |err: &'static str| {
+        if !failure_is_stored_raw(err, cparams, src.len(), nblocks) {
+            return Err(err);
+        }
+        let raw_flags = if bstarts_len > src.len() {
+            header_fallback_flags
+        } else {
+            flags
+        };
+        maybe_memcpy_fallback_for_budget(src, cparams, raw_flags, blocksize, output_limit)?
+            .ok_or("Destination too small")
+    };
+
     let mut delta_ref_scratch = Vec::new();
     let delta_ref = delta_reference_block(src, cparams, blocksize, &mut delta_ref_scratch)?;
 
     if cparams.use_dict && codecs::codec_supports_dict(cparams.compcode) && cparams.clevel > 0 {
-        let filtered_blocks = filtered_blocks_for_dict(
+        let filtered_blocks = match filtered_blocks_for_dict(
             src,
             cparams,
             blocksize,
@@ -4099,7 +4153,10 @@ fn compress_chunk_impl(
             schunk_typesize,
             filters_are_noop,
             delta_ref,
-        )?;
+        ) {
+            Ok(blocks) => blocks,
+            Err(err) => return raw_or_error(err),
+        };
         let sample_nblocks = if dont_split {
             nblocks
         } else {
@@ -4171,7 +4228,7 @@ fn compress_chunk_impl(
                     ) {
                         Ok(block) => block,
                         Err("Destination too small") => return memcpy_fallback(),
-                        Err(err) => return Err(err),
+                        Err(err) => return raw_or_error(err),
                     };
                 if ensure_len_with_budget(&mut output, output_pos + block_len, output_limit)
                     .is_err()
@@ -4315,9 +4372,13 @@ fn compress_chunk_impl(
         let mut total_len = table_end;
         let mut metas = Vec::with_capacity(nblocks);
         for slot in block_metas {
-            let meta = slot
+            let meta = match slot
                 .into_inner()
-                .expect("parallel block slot was not written")?;
+                .expect("parallel block slot was not written")
+            {
+                Ok(meta) => meta,
+                Err(err) => return raw_or_error(err),
+            };
             total_len += meta.len;
             if let Err(err) = check_output_budget(total_len, output_limit) {
                 return maybe_memcpy_fallback_for_budget(
@@ -4421,7 +4482,7 @@ fn compress_chunk_impl(
                     }
                     return Err("Destination too small");
                 }
-                Err(err) => return Err(err),
+                Err(err) => return raw_or_error(err),
             };
             if let Err(err) =
                 ensure_len_with_budget(&mut output, output_pos + block_len, output_limit)
@@ -4443,6 +4504,8 @@ fn compress_chunk_impl(
             }
         }
     }
+
+    all_zero_runs = all_zero_runs && filtered_zeros_decode_to_zeros(src, cparams);
 
     let memcpyed_len = BLOSC_EXTENDED_HEADER_LENGTH + src.len();
     if any_literal_stream
@@ -4486,6 +4549,12 @@ fn compress_chunk_impl(
     if all_zero_runs {
         blosc2_flags |= BLOSC2_SPECIAL_ZERO << 4;
         output_pos = header_len;
+    } else {
+        filters::check_filters_can_be_undone(
+            &cparams.filters,
+            &cparams.filters_meta,
+            cparams.b2nd_metalayer.as_deref(),
+        )?;
     }
 
     let header = ChunkHeader {
@@ -6381,6 +6450,7 @@ pub fn replace_aligned_blocks(
     {
         return Ok(None);
     }
+    validate_cparams(cparams, nbytes)?;
 
     let has_delta = header.filters.contains(&BLOSC_DELTA);
     if has_delta && first_block == 0 {
@@ -6529,10 +6599,17 @@ pub fn replace_aligned_blocks(
             match filtered_buf {
                 1 => &buf1[..bsize],
                 2 => &buf2[..bsize],
-                _ => return Err("Filter pipeline failed"),
+                _ => {
+                    let err = "Filter pipeline failed";
+                    // A full rewrite stores the chunk raw.
+                    if failure_is_stored_raw(err, cparams, nbytes, nblocks) {
+                        return Ok(None);
+                    }
+                    return Err(err);
+                }
             }
         };
-        let (block_len, _, _) = compress_pre_filtered_block_with_scratch(
+        let compressed = compress_pre_filtered_block_with_scratch(
             filtered,
             block_data.as_ptr(),
             cparams,
@@ -6545,7 +6622,12 @@ pub fn replace_aligned_blocks(
             block_idx as i32,
             &mut compress_scratch,
             None,
-        )?;
+        );
+        let block_len = match compressed {
+            Ok((block_len, _, _)) => block_len,
+            Err(err) if failure_is_stored_raw(err, cparams, nbytes, nblocks) => return Ok(None),
+            Err(err) => return Err(err),
+        };
         output.extend_from_slice(&compress_scratch[..block_len]);
     }
 
@@ -6748,6 +6830,7 @@ pub fn blosc2_error_code(err: &str) -> i32 {
         | "Invalid dictionary size"
         | "Invalid dictionary offset" => BLOSC2_ERROR_CODEC_DICT,
         "Filter pipeline failed"
+        | filters::NDMEAN_BLOCKSHAPE_ERROR
         | "Execution of prefilter function failed"
         | "Unsupported filter"
         | "Global plugin filter is not supported"
@@ -11851,6 +11934,301 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_registered_filter_that_gives_zeros_is_undone() {
+        fn forward(_: u8, _: usize, _: usize, src: &[u8], out: &mut [u8]) {
+            out.iter_mut()
+                .zip(src)
+                .for_each(|(o, i)| *o = i.wrapping_sub(100));
+        }
+        fn backward(_: u8, _: usize, _: usize, src: &[u8], out: &mut [u8]) {
+            out.iter_mut()
+                .zip(src)
+                .for_each(|(o, i)| *o = i.wrapping_add(100));
+        }
+        fn context_forward(
+            _: &mut filters::FilterCallbackContext<'_>,
+            src: &[u8],
+            out: &mut [u8],
+        ) -> i32 {
+            forward(0, 1, 0, src, out);
+            0
+        }
+        fn context_backward(
+            _: &mut filters::FilterCallbackContext<'_>,
+            src: &[u8],
+            out: &mut [u8],
+        ) -> i32 {
+            backward(0, 1, 0, src, out);
+            0
+        }
+        unsafe extern "C" fn c_forward(
+            src: *const u8,
+            out: *mut u8,
+            len: i32,
+            _: u8,
+            _: *mut filters::Blosc2CParams,
+            _: u8,
+        ) -> i32 {
+            // SAFETY: the pipeline passes two separate buffers of `len` bytes.
+            unsafe {
+                let src = std::slice::from_raw_parts(src, len as usize);
+                let out = std::slice::from_raw_parts_mut(out, len as usize);
+                forward(0, 1, 0, src, out);
+            }
+            0
+        }
+        unsafe extern "C" fn c_backward(
+            src: *const u8,
+            out: *mut u8,
+            len: i32,
+            _: u8,
+            _: *mut filters::Blosc2DParams,
+            _: u8,
+        ) -> i32 {
+            // SAFETY: the pipeline passes two separate buffers of `len` bytes.
+            unsafe {
+                let src = std::slice::from_raw_parts(src, len as usize);
+                let out = std::slice::from_raw_parts_mut(out, len as usize);
+                backward(0, 1, 0, src, out);
+            }
+            0
+        }
+        fn copy_prefilter(params: &mut PrefilterParams<'_>) -> i32 {
+            params.output.copy_from_slice(params.input);
+            0
+        }
+        fn codec_compress(clevel: u8, _: u8, src: &[u8], out: &mut [u8]) -> i32 {
+            codecs::compress_block(BLOSC_LZ4, clevel, src, out)
+        }
+        fn codec_decompress(_: u8, src: &[u8], out: &mut [u8]) -> i32 {
+            codecs::decompress_block(BLOSC_LZ4, src, out)
+        }
+
+        codecs::register_codec(230, codec_compress, codec_decompress).unwrap();
+        filters::register_filter(226, forward, backward).unwrap();
+        filters::register_context_filter(227, context_forward, context_backward).unwrap();
+        let descriptor = filters::Blosc2FilterAbi {
+            id: 228,
+            name: c"minus100".as_ptr().cast_mut(),
+            version: 1,
+            forward: Some(c_forward),
+            backward: Some(c_backward),
+        };
+        // SAFETY: the descriptor and its callbacks are valid for the whole program.
+        assert_eq!(unsafe { filters::blosc2_register_filter(&descriptor) }, 0);
+
+        let constant = vec![100u8; 100_000];
+        let mut mixed = constant.clone();
+        mixed[50_000..60_000].fill(7);
+        mixed[70_001] = 0;
+        let zeros = vec![0u8; 100_000];
+        for filter in [226, 227, 228] {
+            for (filters, prefilter, compcode, nthreads) in [
+                ([0, 0, 0, 0, 0, filter], None, BLOSC_LZ4, 1),
+                ([0, 0, 0, 0, filter, BLOSC_SHUFFLE], None, BLOSC_ZSTD, 4),
+                ([BLOSC_DELTA, 0, 0, 0, filter, 0], None, BLOSC_LZ4, 1),
+                ([0, 0, 0, 0, 0, filter], Some(copy_prefilter), 230, 4),
+                ([0, 0, 0, 0, 0, BLOSC_SHUFFLE], None, 230, 1),
+            ] {
+                let mut cparams = CParams {
+                    compcode,
+                    typesize: 4,
+                    blocksize: 4096,
+                    filters,
+                    prefilter: prefilter.map(|prefilter| prefilter as PrefilterFn),
+                    nthreads,
+                    ..Default::default()
+                };
+                for data in [&constant, &mixed, &zeros] {
+                    let chunk = compress(data, &cparams).unwrap();
+                    assert!(chunk.len() < 2000);
+                    assert!(decompress(&chunk).unwrap() == *data);
+                    assert_eq!(get_items(&chunk, 5000, 10).unwrap(), data[20_000..20_040]);
+                    let mut schunk =
+                        crate::schunk::Schunk::new(cparams.clone(), DParams::default());
+                    schunk.append_buffer(data).unwrap();
+                    assert!(schunk.decompress_chunk(0).unwrap() == *data);
+                }
+
+                // Nothing to store for a disposable prefilter: still a chunk of zeros.
+                cparams.prefilter = Some(copy_prefilter);
+                cparams.prefilter_output_is_disposable = true;
+                let chunk = compress(&constant, &cparams).unwrap();
+                assert_eq!(chunk.len(), BLOSC_EXTENDED_HEADER_LENGTH);
+            }
+        }
+    }
+
+    #[test]
+    fn test_less_than_an_item_is_stored_raw() {
+        for (len, typesize) in [(299, 300), (3000, 5000), (100, 255), (40, 41)] {
+            for data in [vec![0; len], vec![7; len], noisy_bytes(len)] {
+                let cparams = CParams {
+                    typesize,
+                    ..Default::default()
+                };
+                let mut limited = vec![0; len + BLOSC2_MAX_OVERHEAD];
+                let written = CContext {
+                    cparams: cparams.clone(),
+                }
+                .compress_into(&data, &mut limited)
+                .unwrap();
+                let chunk = compress(&data, &cparams).unwrap();
+                assert_eq!(chunk, limited[..written]);
+                assert_eq!(chunk.len(), len + BLOSC2_MAX_OVERHEAD);
+                assert_eq!(decompress(&chunk).unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
+    fn test_replace_aligned_blocks_checks_cparams() {
+        let cparams = CParams {
+            compcode: BLOSC_LZ4,
+            ..Default::default()
+        };
+        let chunk = compress(&[1; 1000], &cparams).unwrap();
+        assert!(replace_aligned_blocks(&chunk, 8, &[2; 8], &cparams)
+            .unwrap()
+            .is_some());
+        let invalid = CParams {
+            clevel: 10,
+            ..cparams
+        };
+        assert!(replace_aligned_blocks(&chunk, 8, &[2; 8], &invalid).is_err());
+    }
+
+    #[cfg(all(feature = "plugin-ndlz", feature = "plugin-ndcell"))]
+    #[test]
+    fn test_failure_with_tiny_blocks_is_stored_raw() {
+        fn codec_fails(_: u8, _: u8, _: &[u8], _: &mut [u8]) -> i32 {
+            -1
+        }
+        fn codec_decompress(_: u8, _: &[u8], _: &mut [u8]) -> i32 {
+            -1
+        }
+        fn filter_fails(_: &mut filters::FilterCallbackContext<'_>, _: &[u8], _: &mut [u8]) -> i32 {
+            -1
+        }
+        fn copy_prefilter(params: &mut PrefilterParams<'_>) -> i32 {
+            params.output.copy_from_slice(params.input);
+            0
+        }
+        fn prefilter_fails(_: &mut PrefilterParams<'_>) -> i32 {
+            -1
+        }
+        codecs::register_codec(231, codec_fails, codec_decompress).unwrap();
+        filters::register_context_filter(225, filter_fails, filter_fails).unwrap();
+
+        let b2nd_metalayer = |shape: [i32; 2], blockshape: [i32; 2], dtype: &str| {
+            let dims = shape.map(i64::from).to_vec();
+            crate::b2nd::B2ndMeta::new(dims, shape.to_vec(), blockshape.to_vec(), dtype, 0)
+                .unwrap()
+                .serialize()
+                .unwrap()
+        };
+        let ndlz = CParams {
+            compcode: BLOSC_CODEC_NDLZ,
+            compcode_meta: 4,
+            typesize: 1,
+            blocksize: 4,
+            filters: [0; 6],
+            b2nd_metalayer: Some(b2nd_metalayer([3, 9], [1, 4], "|u1")),
+            ..Default::default()
+        };
+        let ndcell = CParams {
+            compcode: BLOSC_LZ4,
+            typesize: 2,
+            blocksize: 2,
+            filters: [0, 0, 0, 0, 0, BLOSC_FILTER_NDCELL],
+            filters_meta: [0, 0, 0, 0, 0, 3],
+            b2nd_metalayer: Some(b2nd_metalayer([8, 2], [1, 1], "<i2")),
+            ..Default::default()
+        };
+        // Padded to whole blocks, 3x9 has 3 * 3 of them.
+        let data: Vec<u8> = (0..36).collect();
+        for cparams in [&ndlz, &ndcell] {
+            for (nthreads, use_dict) in [(1, false), (4, false), (1, true)] {
+                for prefilter in [None, Some(copy_prefilter as PrefilterFn)] {
+                    let cparams = CParams {
+                        nthreads,
+                        use_dict: use_dict && cparams.compcode == BLOSC_LZ4,
+                        prefilter,
+                        ..cparams.clone()
+                    };
+                    let chunk = compress(&data, &cparams).unwrap();
+                    assert_eq!(chunk.len(), BLOSC_EXTENDED_HEADER_LENGTH + data.len());
+                    assert_eq!(decompress(&chunk).unwrap(), data);
+                    let limited = |limit| compress_chunk_with_output_limit(&data, &cparams, limit);
+                    assert_eq!(limited(Some(chunk.len())).unwrap(), chunk);
+                    assert_eq!(limited(Some(1000)).unwrap(), chunk);
+                    assert_eq!(limited(Some(chunk.len() - 1)), Err("Destination too small"));
+                }
+            }
+        }
+
+        // An update of a chunk that was compressed before asks for a full rewrite.
+        let runs = compress(&[7; 36], &ndlz).unwrap();
+        assert!(!ChunkHeader::read(&runs).unwrap().memcpyed());
+        let updated = replace_aligned_blocks(&runs, 4, &data[..8], &ndlz);
+        assert_eq!(updated, Ok(None));
+
+        // User callbacks and invalid parameters.
+        for nthreads in [1, 4] {
+            let cparams = CParams {
+                typesize: 1,
+                blocksize: 4,
+                nthreads,
+                ..Default::default()
+            };
+            let user_codec = CParams {
+                compcode: 231,
+                ..cparams.clone()
+            };
+            let user_filter = CParams {
+                filters: [0, 0, 0, 0, 0, 225],
+                ..cparams
+            };
+            let mixed_filters = CParams {
+                filters: [0, 0, 0, 0, 225, BLOSC_FILTER_NDCELL],
+                nthreads,
+                ..ndcell.clone()
+            };
+            let user_prefilter = CParams {
+                prefilter: Some(prefilter_fails),
+                nthreads,
+                ..ndlz.clone()
+            };
+            let no_b2nd = CParams {
+                b2nd_metalayer: None,
+                nthreads,
+                ..ndcell.clone()
+            };
+            for (cparams, err) in [
+                (user_codec, "Codec compression failed"),
+                (user_filter, "Filter pipeline failed"),
+                (mixed_filters, "Filter pipeline failed"),
+                (user_prefilter, "Execution of prefilter function failed"),
+                (no_b2nd, "Filter pipeline failed"),
+            ] {
+                assert_eq!(compress(&data, &cparams), Err(err));
+            }
+        }
+
+        // With larger blocks a failure stays an error.
+        let data = vec![1u8; 8 * 32];
+        let large_blocks = CParams {
+            blocksize: 16,
+            b2nd_metalayer: Some(b2nd_metalayer([32, 4], [2, 4], "<i2")),
+            ..ndcell
+        };
+        assert_eq!(
+            compress(&data, &large_blocks),
+            Err("Filter pipeline failed")
+        );
+    }
+
+    #[test]
     fn test_blocks_smaller_than_an_item_are_marked_unsplit() {
         let data = noisy_bytes(255 * 100);
         let cparams = CParams {
@@ -14242,8 +14620,10 @@ pub(crate) mod tests {
         output_len
     }
 
+    // Codec IDs 161-169 and 220-229 are for tests that search for a free one. All
+    // tests share the registry, so tests with fixed IDs must use others.
     fn register_c_abi_sequence_codec(name_prefix: &str) -> u8 {
-        (220..=251)
+        (220..=229)
             .find(|&candidate| {
                 let name = format!("{name_prefix}-{candidate}\0");
                 let name: &'static [u8] = Box::leak(name.into_bytes().into_boxed_slice());
@@ -14266,7 +14646,7 @@ pub(crate) mod tests {
         complib: u8,
         version: u8,
     ) -> (u8, &'static str) {
-        (161..=251)
+        (161..=169)
             .find_map(|candidate| {
                 let name: &'static str =
                     Box::leak(format!("{name_prefix}{candidate}").into_boxed_str());
@@ -14285,7 +14665,7 @@ pub(crate) mod tests {
     }
 
     fn register_legacy_sequence_codec() -> u8 {
-        (161..=251)
+        (161..=169)
             .find(|&candidate| {
                 codecs::register_codec(
                     candidate,
@@ -14298,7 +14678,7 @@ pub(crate) mod tests {
     }
 
     fn register_named_sequence_codec(name_prefix: &str) -> (u8, &'static str) {
-        (161..=251)
+        (161..=169)
             .find_map(|candidate| {
                 let name: &'static str =
                     Box::leak(format!("{name_prefix}{candidate}").into_boxed_str());
@@ -14522,7 +14902,7 @@ pub(crate) mod tests {
     #[test]
     fn test_cparams_codec_params_reach_c_abi_codec_callbacks() {
         let _guard = CALLBACK_ABI_LOCK.lock().unwrap();
-        let codec_id = (220..=251)
+        let codec_id = (220..=229)
             .find(|&candidate| {
                 let name = format!("compress-c-abi-codec-params-{candidate}\0");
                 let name: &'static [u8] = Box::leak(name.into_bytes().into_boxed_slice());
@@ -14738,7 +15118,7 @@ pub(crate) mod tests {
         let complib_info = blosc2_get_complib_info(c_codec_name).unwrap();
         assert_eq!(complib_info.0, BLOSC_UDCODEC_FORMAT);
         assert_eq!(complib_info.2, "unknown");
-        let empty_name_codec_id = (161..=251)
+        let empty_name_codec_id = (161..=169)
             .find(|&candidate| {
                 let empty_name_codec = codecs::Blosc2Codec {
                     compcode: candidate,
@@ -14818,7 +15198,7 @@ pub(crate) mod tests {
             codecs::blosc2_register_codec(&invalid_c_codec),
             BLOSC2_ERROR_CODEC_PARAM
         );
-        let duplicate_c_name_id = (161..=251)
+        let duplicate_c_name_id = (161..=169)
             .find(|&candidate| {
                 candidate != c_codec_id
                     && codecs::blosc2_register_codec(&codecs::Blosc2Codec {
@@ -14863,7 +15243,7 @@ pub(crate) mod tests {
             blosc2_compname_to_compcode(named_codec_name),
             Some(named_codec_id)
         );
-        let duplicate_named_codec_id = (161..=251)
+        let duplicate_named_codec_id = (161..=169)
             .find(|&candidate| {
                 candidate != named_codec_id
                     && codecs::register_named_codec(

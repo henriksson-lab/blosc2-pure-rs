@@ -17,6 +17,11 @@ pub mod header;
 pub mod schunk;
 pub mod utils;
 
+/// Compiles and runs the examples in the README with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
+
 pub use b2nd::{
     b2nd_append, b2nd_append_axis_c, b2nd_append_c, b2nd_concatenate, b2nd_concatenate_axis_c,
     b2nd_concatenate_c, b2nd_concatenate_ctx_axis_c, b2nd_concatenate_ctx_c, b2nd_copy,

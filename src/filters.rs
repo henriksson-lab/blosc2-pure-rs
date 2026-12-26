@@ -791,6 +791,49 @@ fn undo_ndcell_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mu
         .unwrap_or(BLOSC2_ERROR_FAILURE)
 }
 
+/// Error for a block shape that NDMEAN cannot restore.
+pub(crate) const NDMEAN_BLOCKSHAPE_ERROR: &str = "NDMEAN filter cannot restore this B2ND block shape: the first dimension is smaller than the cell size and a later one is larger";
+
+/// Whether NDMEAN writes a block of this shape that its backward filter cannot restore.
+///
+/// Cells are limited to the block in each dimension, but C places them in steps of the first
+/// cell dimension only. If the block is smaller than the cell in the first dimension and larger
+/// in a later one, that step is wrong: the backward filter fails, in C too.
+/// Deliberate difference from C, which writes such blocks.
+#[cfg(any(test, feature = "plugin-ndmean"))]
+fn ndmean_blockshape_is_unreadable(meta: u8, blockshape: &[usize]) -> bool {
+    let cell = usize::from(meta);
+    match blockshape {
+        [first, later @ ..] => *first < cell && later.iter().any(|&dim| dim > cell),
+        [] => false,
+    }
+}
+
+/// Check that the backward filters will accept what the forward filters gave.
+///
+/// Only matters for chunks that are decoded through the filters: raw chunks and chunks of a
+/// special value can be read whatever the block shape.
+pub(crate) fn check_filters_can_be_undone(
+    filters: &[u8],
+    filters_meta: &[u8],
+    b2nd_metalayer: Option<&[u8]>,
+) -> Result<(), &'static str> {
+    #[cfg(any(test, feature = "plugin-ndmean"))]
+    for (_, &meta) in filters
+        .iter()
+        .zip(filters_meta)
+        .filter(|(&filter, _)| filter == BLOSC_FILTER_NDMEAN)
+    {
+        let b2nd = b2nd_metalayer.and_then(parse_b2nd_filter_meta);
+        if b2nd.is_some_and(|b2nd| ndmean_blockshape_is_unreadable(meta, &b2nd.blockshape)) {
+            return Err(NDMEAN_BLOCKSHAPE_ERROR);
+        }
+    }
+    #[cfg(not(any(test, feature = "plugin-ndmean")))]
+    let _ = (filters, filters_meta, b2nd_metalayer);
+    Ok(())
+}
+
 #[cfg(any(test, feature = "plugin-ndmean"))]
 fn apply_ndmean_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mut [u8]) -> i32 {
     if !matches!(ctx.typesize, 4 | 8) {
@@ -4048,6 +4091,8 @@ mod tests {
     use std::ffi::CString;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 
+    /// For tests that use `c_abi_forward_filter` or `c_abi_backward_filter`.
+    static C_ABI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static C_ABI_FORWARD_ID: AtomicU8 = AtomicU8::new(0);
     static C_ABI_BACKWARD_ID: AtomicU8 = AtomicU8::new(0);
     static C_ABI_FORWARD_META: AtomicU8 = AtomicU8::new(0);
@@ -4455,6 +4500,7 @@ mod tests {
 
     #[test]
     fn test_blosc2_register_filter_abi_uses_raw_c_callback_shape() {
+        let _lock = C_ABI_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         const FILTER_ID: u8 = BLOSC2_USER_DEFINED_FILTERS_START + 71;
         let name = CString::new("c-abi-copy").unwrap();
         let c_filter = Blosc2FilterAbi {
@@ -4725,6 +4771,7 @@ mod tests {
 
     #[test]
     fn test_blosc2_register_filter_allows_null_callbacks_and_raw_names() {
+        let _lock = C_ABI_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         const NULL_CALLBACK_ID: u8 = BLOSC2_USER_DEFINED_FILTERS_START + 72;
         const NULL_NAME_ID: u8 = BLOSC2_USER_DEFINED_FILTERS_START + 73;
         const EMPTY_NAME_ID: u8 = BLOSC2_USER_DEFINED_FILTERS_START + 74;
@@ -5060,6 +5107,103 @@ mod tests {
                 undo_ndmean_filter(&mut ctx, &src_f32, &mut dest_f32),
                 BLOSC2_ERROR_FAILURE
             );
+        }
+    }
+
+    #[test]
+    fn test_nd_filter_blocks_that_cannot_be_restored_are_known() {
+        let mut shapes: Vec<Vec<i32>> = (1..=9).map(|a| vec![a]).collect();
+        for a in 1..=9 {
+            for b in 1..=9 {
+                shapes.push(vec![a, b]);
+                shapes.extend((1..=9).map(|c| vec![a, b, c]));
+            }
+        }
+        for shape in &shapes {
+            let dims: Vec<i64> = shape.iter().map(|&dim| i64::from(dim)).collect();
+            let b2nd_meta =
+                crate::b2nd::B2ndMeta::new(dims, shape.clone(), shape.clone(), "<f4", 0)
+                    .unwrap()
+                    .serialize()
+                    .unwrap();
+            let items = shape.iter().product::<i32>() as usize;
+            let src: Vec<u8> = (0..items).flat_map(|i| (i as f32).to_ne_bytes()).collect();
+            for meta in 1..=5u8 {
+                let mut ctx = FilterCallbackContext {
+                    filter_id: BLOSC_FILTER_NDMEAN,
+                    filter_slot: BLOSC2_MAX_FILTERS - 1,
+                    meta,
+                    typesize: 4,
+                    cparams: None,
+                    dparams: None,
+                    chunk: FilterChunkContext {
+                        schunk: 0,
+                        nchunk: 0,
+                        nblock: 0,
+                        block_offset: 0,
+                        blocksize: src.len(),
+                        bsize: src.len(),
+                    },
+                    b2nd_metalayer: Some(&b2nd_meta),
+                    user_data: 0,
+                };
+                let mut encoded = vec![0u8; src.len()];
+                let mut decoded = vec![0u8; src.len()];
+
+                assert_eq!(apply_ndmean_filter(&mut ctx, &src, &mut encoded), 0);
+                let restorable = undo_ndmean_filter(&mut ctx, &encoded, &mut decoded) == 0;
+                let check =
+                    check_filters_can_be_undone(&[BLOSC_FILTER_NDMEAN], &[meta], Some(&b2nd_meta));
+                assert_eq!(check.is_ok(), restorable, "NDMEAN {shape:?} meta {meta}");
+
+                ctx.filter_id = BLOSC_FILTER_NDCELL;
+                if apply_ndcell_filter(&mut ctx, &src, &mut encoded) == 0 {
+                    assert_eq!(undo_ndcell_filter(&mut ctx, &encoded, &mut decoded), 0);
+                    assert_eq!(decoded, src, "NDCELL {shape:?} meta {meta}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "plugin-ndmean")]
+    #[test]
+    fn test_ndmean_array_that_cannot_be_read_is_not_written() {
+        use crate::b2nd::{B2ndArray, B2ndMeta};
+        use crate::compress::{blosc2_error_code, CParams, DParams};
+
+        let data: Vec<u8> = (0..32 * 32)
+            .flat_map(|i| (i as f32).to_ne_bytes())
+            .collect();
+        let write_with = |data: &[u8], blockshape: [i32; 2], clevel: u8| {
+            let meta = B2ndMeta::new(vec![32, 32], vec![16, 16], blockshape.to_vec(), "<f4", 0);
+            let cparams = CParams {
+                compcode: BLOSC_LZ4,
+                clevel,
+                typesize: 4,
+                filters: [0, 0, 0, 0, 0, BLOSC_FILTER_NDMEAN],
+                filters_meta: [0, 0, 0, 0, 0, 4],
+                ..Default::default()
+            };
+            B2ndArray::from_dense_buffer(meta.unwrap(), data, cparams, DParams::default())
+        };
+        let write = |blockshape| write_with(&data, blockshape, 5);
+        let zeros = vec![0; data.len()];
+        for blockshape in [[1, 16], [2, 16], [3, 5]] {
+            let err = write(blockshape).err();
+            assert_eq!(err, Some(NDMEAN_BLOCKSHAPE_ERROR), "{blockshape:?}");
+            // Chunks that are read without the filter.
+            for (data, clevel) in [(&zeros, 5), (&data, 0)] {
+                let array = write_with(data, blockshape, clevel).unwrap();
+                assert_eq!(&array.to_dense_buffer().unwrap(), data);
+            }
+        }
+        assert_eq!(
+            blosc2_error_code(NDMEAN_BLOCKSHAPE_ERROR),
+            BLOSC2_ERROR_FILTER_PIPELINE
+        );
+        for blockshape in [[4, 16], [16, 2], [2, 3], [1, 4], [16, 16]] {
+            let array = write(blockshape).unwrap();
+            assert_eq!(array.to_dense_buffer().unwrap().len(), data.len());
         }
     }
 

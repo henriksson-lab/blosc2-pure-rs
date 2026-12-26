@@ -32,7 +32,8 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Memory that opening a frame may spend on data that is not backed by bytes of
 /// its own in the file: special chunks, chunks sharing one offset and expanded
@@ -104,6 +105,11 @@ pub struct Schunk {
     /// Decompression parameters used when reading chunks.
     pub dparams: DParams,
     /// Compressed chunks stored in memory.
+    ///
+    /// Methods notice chunks that were edited here directly, and frames are always
+    /// written with the right sizes. The totals `nbytes` and `cbytes` may however
+    /// stay as they were before an edit that replaced a chunk by one of another
+    /// size: small changes update them without looking at all chunks.
     ///
     /// While B2ND metadata views exist, this public vector is a compatibility
     /// snapshot: use [`Schunk`] chunk mutator methods instead of mutating it
@@ -298,7 +304,7 @@ const BEING_CHANGED: &str =
     "B2ND array is being changed: a callback cannot write to the array or its views";
 
 const VIEW_OUTDATED: &str =
-    "B2ND view is outdated: chunks of the viewed array were added, removed or reordered";
+    "B2ND view is outdated: the viewed array changed its shape, or added, removed or reordered chunks";
 
 /// Chunks of a schunk at one point in time.
 pub(crate) struct ChunkSnapshot<'a> {
@@ -467,22 +473,49 @@ pub(crate) struct FileIdentity {
     file: (u64, u64),
     len: u64,
     modified: std::time::SystemTime,
+    /// Writing in place would change what the other links show, too.
+    has_other_links: bool,
+    /// Value in [`FRAME_FILE_WRITES`]. A new file can get the inode of a replaced
+    /// one, and the time of files written shortly after each other is the same.
+    writes: usize,
 }
+
+/// Counts what this process writes to frame files, by inode. Files that share a
+/// counter only cause frames to be written as a whole more often.
+static FRAME_FILE_WRITES: [AtomicUsize; 4096] = [const { AtomicUsize::new(0) }; 4096];
 
 impl FileIdentity {
     fn of(metadata: &std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
-        let file = {
+        let (file, has_other_links) = {
             use std::os::unix::fs::MetadataExt;
-            (metadata.dev(), metadata.ino())
+            ((metadata.dev(), metadata.ino()), metadata.nlink() > 1)
         };
         #[cfg(not(unix))]
-        let file = (0, 0);
+        let (file, has_other_links) = ((0, 0), false);
         Some(Self {
             file,
             len: metadata.len(),
             modified: metadata.modified().ok()?,
+            has_other_links,
+            writes: Self::writes_to(file.1).load(Ordering::SeqCst),
         })
+    }
+
+    /// Identity of a file that was just written, which outdates all earlier ones.
+    fn of_written(metadata: &std::fs::Metadata) -> Option<Self> {
+        let identity = Self::of(metadata)?;
+        let writes = Self::writes_to(identity.file.1).fetch_add(1, Ordering::SeqCst) + 1;
+        Some(Self {
+            // A link that was made meanwhile has to be noticed later.
+            has_other_links: false,
+            writes,
+            ..identity
+        })
+    }
+
+    fn writes_to(inode: u64) -> &'static AtomicUsize {
+        &FRAME_FILE_WRITES[(inode % FRAME_FILE_WRITES.len() as u64) as usize]
     }
 }
 
@@ -536,18 +569,51 @@ fn chunk_fingerprint(chunk: &[u8]) -> u64 {
 
 /// Locks for contiguous frame files, chosen by inode. Whoever changes a file in
 /// place writes; whoever reads its metadata, or a whole frame, reads. Replacing
-/// a file needs no lock of its own, since the old one stays as it is.
+/// a file needs none of these, since the old one stays as it is.
 static FRAME_FILE_LOCKS: [RwLock<()>; 64] = [const { RwLock::new(()) }; 64];
 
-fn frame_file_lock(file: &std::fs::File) -> &'static RwLock<()> {
+/// Locks for changing a contiguous frame file while keeping what else is in it,
+/// in place or by replacing it. They are taken before [`FRAME_FILE_LOCKS`].
+static FRAME_FILE_WRITERS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+
+/// Index of the locks of a file.
+fn frame_file_slot(file: &std::fs::File) -> usize {
     let identity = file.metadata().ok().and_then(|m| FileIdentity::of(&m));
     let inode = identity.map_or(0, |identity| identity.file.1);
-    &FRAME_FILE_LOCKS[(inode % FRAME_FILE_LOCKS.len() as u64) as usize]
+    (inode % FRAME_FILE_LOCKS.len() as u64) as usize
+}
+
+/// Open the frame file at `path` for a change that keeps what else is in it, and
+/// keep other threads from making one until the guard is dropped.
+///
+/// The file may be replaced while this waits for the lock. A change to the old
+/// one would be lost, so then the new one is opened.
+fn open_frame_file_for_change(
+    path: &Path,
+    options: &std::fs::OpenOptions,
+) -> std::io::Result<(std::fs::File, MutexGuard<'static, ()>)> {
+    for _ in 0..1000 {
+        let file = options.open(path)?;
+        let guard = lock_recovering(&FRAME_FILE_WRITERS[frame_file_slot(&file)]);
+        let id = |m: std::fs::Metadata| FileIdentity::of(&m).map(|identity| identity.file);
+        let opened = id(file.metadata()?);
+        if std::fs::metadata(path).is_ok_and(|metadata| id(metadata) == opened) {
+            return Ok((file, guard));
+        }
+    }
+    Err(std::io::Error::other("frame file keeps being replaced"))
+}
+
+/// Keep others from reading `file` while it is changed in place.
+fn lock_frame_for_writing(file: &std::fs::File) -> RwLockWriteGuard<'static, ()> {
+    FRAME_FILE_LOCKS[frame_file_slot(file)]
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Keep `file` from being changed in place by another thread.
 fn lock_frame_for_reading(file: &std::fs::File) -> RwLockReadGuard<'static, ()> {
-    frame_file_lock(file)
+    FRAME_FILE_LOCKS[frame_file_slot(file)]
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -564,20 +630,13 @@ fn append_to_contiguous_frame(
     tail: &[u8],
 ) -> std::io::Result<Option<FileIdentity>> {
     let path = &state.frame.path;
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-    else {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    let Ok((mut file, _change)) = open_frame_file_for_change(path, &options) else {
         return Ok(None);
     };
-    let _lock = frame_file_lock(&file)
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // The file at `path` may have been replaced before the lock was ours.
-    let unchanged = [file.metadata(), std::fs::metadata(path)]
-        .into_iter()
-        .all(|metadata| metadata.is_ok_and(|m| FileIdentity::of(&m) == Some(state.file)));
+    let _lock = lock_frame_for_writing(&file);
+    let unchanged = FileIdentity::of(&file.metadata()?) == Some(state.file);
     let header_start = state.frame.offset;
     let data_end = header_start + state.header.len() as u64 + state.data_cbytes;
     if !unchanged || data_end + state.tail.len() as u64 != state.file.len {
@@ -614,7 +673,9 @@ fn append_to_contiguous_frame(
             file.seek(SeekFrom::Start(header_start))?;
             file.write_all(&state.header)
         };
-        return Err(match undo() {
+        let undone = undo();
+        let _ = file.metadata().map(|m| FileIdentity::of_written(&m));
+        return Err(match undone {
             Ok(()) => err,
             Err(undo_err) => std::io::Error::new(
                 err.kind(),
@@ -623,7 +684,10 @@ fn append_to_contiguous_frame(
         });
     }
     // Without an identity the next append just rewrites the file.
-    let identity = file.metadata().ok().and_then(|m| FileIdentity::of(&m));
+    let identity = file
+        .metadata()
+        .ok()
+        .and_then(|m| FileIdentity::of_written(&m));
     Ok(Some(identity.unwrap_or(state.file)))
 }
 
@@ -694,10 +758,12 @@ impl ContiguousFrameStagingFile {
         ))
     }
 
-    fn publish(mut self, target: &Path) -> std::io::Result<()> {
+    /// Put the file in place. Returns its identity, which renaming does not change.
+    fn publish(mut self, target: &Path) -> std::io::Result<Option<FileIdentity>> {
+        let identity = FileIdentity::of_written(&std::fs::metadata(&self.path)?);
         std::fs::rename(&self.path, target)?;
         self.cleanup = false;
-        Ok(())
+        Ok(identity)
     }
 }
 
@@ -727,6 +793,10 @@ const UNKNOWN_CHUNK_SIZE: &str =
     "Invalid frame: C did not store the size of this special chunk, so it cannot be read";
 
 /// A file-backed super-chunk that loads compressed chunks on demand.
+///
+/// After an operation that failed, C can leave a frame whose header describes
+/// fewer chunks than the file holds. Like C, readers then show what the header
+/// says, without an error: chunks can be missing, or be others than expected.
 #[derive(Clone, Debug)]
 pub struct LazySchunk {
     /// Compression parameters recorded in the frame header.
@@ -1304,8 +1374,7 @@ fn read_declared_frame(file: &mut std::fs::File, offset: u64) -> Result<Vec<u8>,
     read_declared_frame_locked(file, offset)
 }
 
-/// [`read_declared_frame`] for callers that hold the lock of the file. Taking it
-/// twice could wait for a writer that waits for us.
+/// [`read_declared_frame`] for callers that hold a lock of the file already.
 fn read_declared_frame_locked(file: &mut std::fs::File, offset: u64) -> Result<Vec<u8>, String> {
     let file_len = file
         .metadata()
@@ -2044,6 +2113,7 @@ impl Schunk {
         self.nbytes = nbytes;
         self.cbytes = cbytes;
         self.layout_changes += 1;
+        self.attached_frame_len = None;
         self.chunks.push(chunk);
         self.counted_chunks = self.chunks.len();
 
@@ -2618,9 +2688,7 @@ impl Schunk {
             // The other chunks are moved, not copied.
             let mut chunks = std::mem::take(&mut self.chunks);
             let removed = chunks.remove(idx);
-            let frame_len = self.attached_frame_len;
             let keep_chunksize = |staged: &mut Self| {
-                staged.attached_frame_len = frame_len;
                 staged.chunksize = old_chunksize;
                 staged.variable_chunks = !staged.chunks.is_empty() && old_variable_chunks;
             };
@@ -2759,6 +2827,7 @@ impl Schunk {
             }
             self.nbytes = nbytes;
             self.cbytes = cbytes;
+            self.attached_frame_len = None;
             return Ok(());
         }
         let mut offsets = match self.storage {
@@ -2832,6 +2901,7 @@ impl Schunk {
             }
             self.nbytes = nbytes;
             self.cbytes = cbytes;
+            self.attached_frame_len = None;
             self.counted_chunks = self.chunks.len();
             self.metalayers = metalayers;
             self.layout_changes = layout_changes;
@@ -3744,6 +3814,8 @@ impl Schunk {
     pub fn decompress_all(&self) -> Result<Vec<u8>, &'static str> {
         let capacity = usize::try_from(self.nbytes).map_err(|_| "Invalid schunk nbytes")?;
         let chunks = self.chunk_snapshot(None)?;
+        // A small damaged frame can claim an enormous size, so reserve it first.
+        let mut out = output_with_capacity(capacity)?;
         if let Some((pool, _)) = compress::thread_pool_for_jobs(self.dparams.nthreads, chunks.len())
         {
             let mut dparams = self.dparams.clone();
@@ -3751,26 +3823,26 @@ impl Schunk {
             dparams.schunk = self as *const Self as usize;
             dparams.typesize = self.cparams.typesize;
             dparams.b2nd_metalayer = schunk_b2nd_metalayer(self);
-            let chunks: Vec<Vec<u8>> = pool.install(|| {
-                (0..chunks.len())
-                    .into_par_iter()
-                    .map(|idx| {
-                        let mut chunk_dparams = dparams.clone();
-                        chunk_dparams.nchunk = idx as i64;
-                        chunk_dparams.schunk = self as *const Self as usize;
-                        chunk_dparams.typesize = self.cparams.typesize;
-                        chunk_dparams.b2nd_metalayer = schunk_b2nd_metalayer(self);
-                        compress::decompress_chunk_with_dparams(chunks.chunk(idx)?, &chunk_dparams)
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })?;
-            let mut out = output_with_capacity(capacity)?;
-            for chunk in chunks {
-                out.extend(chunk);
+            // Hold only some of the chunks at a time beside the output.
+            let batch = (4 * pool.current_num_threads()).max(chunks.len() / 16);
+            for start in (0..chunks.len()).step_by(batch) {
+                let end = chunks.len().min(start + batch);
+                let decompressed: Vec<Vec<u8>> = pool.install(|| {
+                    (start..end)
+                        .into_par_iter()
+                        .map(|idx| {
+                            let mut dparams = dparams.clone();
+                            dparams.nchunk = idx as i64;
+                            compress::decompress_chunk_with_dparams(chunks.chunk(idx)?, &dparams)
+                        })
+                        .collect::<Result<_, _>>()
+                })?;
+                for chunk in decompressed {
+                    out.extend(chunk);
+                }
             }
             return Ok(out);
         }
-        let mut out = output_with_capacity(capacity)?;
         for idx in 0..chunks.len() {
             out.extend(chunks.decompress(idx)?);
         }
@@ -4440,7 +4512,6 @@ impl Schunk {
         staged.storage = self.storage;
         staged.attached_frame = self.attached_frame.clone();
         staged.recompute_metadata_from_current_chunks()?;
-        staged.attached_frame_len = self.attached_frame_len;
         staged.chunksize = chunksize;
         staged.variable_chunks = !staged.chunks.is_empty() && variable_chunks;
         staged.frame_offsets = persistent_offsets
@@ -4644,8 +4715,9 @@ impl Schunk {
     /// Methods of this type only accept metalayers and chunks that fit in a frame.
     /// If the public `metalayers`, `vlmetalayers` or `chunks` were edited directly,
     /// use [`frame::write_frame_to_writer`], which can also write to a `Vec`: it
-    /// returns an error for names that are too long and for regular chunks mixed
-    /// with VL-block ones, where this may panic or return an unreadable frame.
+    /// returns an error for names that are too long, for damaged chunks and for
+    /// regular chunks mixed with VL-block ones, where this may panic or return an
+    /// unreadable frame.
     pub fn to_contiguous_frame(&self) -> Vec<u8> {
         if self.needs_active_metadata_snapshot() {
             frame::write_frame(&self.active_metadata_snapshot())
@@ -4745,15 +4817,11 @@ impl Schunk {
     pub fn append_contiguous_frame_file(&self, path: impl AsRef<Path>) -> std::io::Result<u64> {
         validate_for_frame(self)?;
         let path = normalized_path(path.as_ref());
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(path.as_ref())?;
-        // Not while another thread appends to a frame in the file.
-        let _lock = frame_file_lock(&file)
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true).read(true);
+        // Not while another thread changes a frame in the file.
+        let (file, _change) = open_frame_file_for_change(path.as_ref(), &options)?;
+        let _lock = lock_frame_for_writing(&file);
         let offset = file.metadata()?.len();
         let write = || {
             let mut writer = BufWriter::new(&file);
@@ -4765,9 +4833,11 @@ impl Schunk {
             writer.flush()
         };
         // Do not leave a part of the frame behind.
-        write().inspect_err(|_| {
+        let written = write().inspect_err(|_| {
             let _ = file.set_len(offset);
-        })?;
+        });
+        let _ = file.metadata().map(|m| FileIdentity::of_written(&m));
+        written?;
         Ok(offset)
     }
 
@@ -4799,12 +4869,18 @@ impl Schunk {
     ///
     /// Changes replace the file at once, so it is always a complete frame. Only when
     /// chunks are appended repeatedly, and nothing follows the frame in the file,
-    /// are they written in place, as C does. A failed write is undone then too, but
+    /// are they written in place, as C does, and so are changes of metalayers
+    /// between such appends. A failed write is undone then too, but
     /// a crash or power loss in the middle of it can leave a file that cannot be
     /// read, and so can another process that reads or writes the file meanwhile.
     ///
     /// Replacing the file works even if it is read-only, as long as its directory
-    /// can be written to. Other hard links to it keep the old frame.
+    /// can be written to. Other hard links to it keep the old frame; a file that has
+    /// any is not written in place.
+    ///
+    /// After an operation that failed, C can leave a frame whose header describes
+    /// fewer chunks than the file holds. Like C, this then shows what the header says,
+    /// without an error, and the next change that rewrites the frame drops the rest.
     pub fn open(path: &str) -> Result<Self, String> {
         let path = normalize_urlpath(path);
         if Path::new(path).is_dir() {
@@ -4997,8 +5073,8 @@ impl Schunk {
         if offset == 0 && !path.try_exists()? {
             return self.write_contiguous_frame_replacing(path, None);
         }
-        let mut source = std::fs::File::open(path)?;
-        let _lock = lock_frame_for_reading(&source);
+        let (mut source, _change) =
+            open_frame_file_for_change(path, std::fs::OpenOptions::new().read(true))?;
         let old_frame_len = declared_frame_len(&mut source, offset)?;
         self.write_contiguous_frame_replacing(path, Some((source, offset, old_frame_len)))
     }
@@ -5037,10 +5113,8 @@ impl Schunk {
         }
         writer.flush()?;
         let file = writer.into_inner().map_err(|err| err.into_error())?;
-        // Renaming the file does not change these.
-        let identity = file.metadata().ok().and_then(|m| FileIdentity::of(&m));
         drop(file);
-        staging.publish(path)?;
+        let identity = staging.publish(path)?;
         i64::try_from(written_frame_len)
             .map(|frame_len| (frame_len, identity))
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Frame too large"))
@@ -5081,8 +5155,8 @@ impl Schunk {
     ) -> std::io::Result<bool> {
         validate_for_frame(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        let mut source = std::fs::File::open(path)?;
-        let _lock = lock_frame_for_reading(&source);
+        let (mut source, _change) =
+            open_frame_file_for_change(path, std::fs::OpenOptions::new().read(true))?;
         let old_frame = read_declared_frame_locked(&mut source, offset)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         if old_frame.len() < frame::FRAME_HEADER_MIN_LEN {
@@ -5190,11 +5264,11 @@ impl Schunk {
         }
         let Some(attached_frame) = self.attached_frame.clone() else {
             if self.borrowed_frame.is_some() {
-                // The frame does not hold the new metalayers.
                 self.borrowed_frame = None;
                 self.frame_offsets = None;
-                self.attached_frame_len = None;
             }
+            // The frame does not hold the new metalayers.
+            self.attached_frame_len = None;
             self.metalayers = metalayers;
             self.vlmetalayers = vlmetalayers;
             self.vlmetalayer_encoded = vlmetalayer_encoded;
@@ -6833,8 +6907,19 @@ pub mod frame {
             .is_some_and(|header| header.vl_blocks())
     }
 
-    /// Frames cannot hold regular chunks and chunks with VL-blocks together.
+    /// Frames cannot hold regular chunks and chunks with VL-blocks together, nor
+    /// chunks that are damaged or cut off.
     pub(super) fn validate_chunk_kinds(schunk: &Schunk) -> std::io::Result<()> {
+        let is_damaged = |chunk: &Vec<u8>| {
+            ChunkHeader::read(chunk).is_err()
+                || !compress::chunk_sizes(chunk).is_ok_and(|(_, cbytes, _)| cbytes <= chunk.len())
+        };
+        if schunk.chunks.iter().any(is_damaged) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Cannot write a damaged chunk to a frame",
+            ));
+        }
         let vlblocks = has_vlblocks(schunk);
         let is_other_kind = |chunk: &Vec<u8>| {
             ChunkHeader::read(chunk).is_ok_and(|header| header.vl_blocks() != vlblocks)
@@ -7162,7 +7247,7 @@ pub mod frame {
         let path = &resolve_symlink(path);
         let staging = SframeStagingDir::new(path)?;
         write_sframe_dir_contents(schunk, staging.path())?;
-        staging.publish(path)
+        staging.publish(path).map(|_| ())
     }
 
     pub(crate) fn write_sframe_dir_at(
@@ -7203,10 +7288,7 @@ pub mod frame {
                 std::fs::write(&staged_index, index)?;
             }
         }
-        let identity = std::fs::metadata(&staged_index)
-            .ok()
-            .and_then(|m| FileIdentity::of(&m));
-        staging.publish(path)?;
+        let identity = staging.publish(path)?;
         let index_len = i64::try_from(index_len).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -7255,9 +7337,8 @@ pub mod frame {
             let (staging, mut file) = ContiguousFrameStagingFile::create(&index_path)?;
             file.write_all(header)?;
             file.write_all(tail)?;
-            let identity = file.metadata().ok().and_then(|m| FileIdentity::of(&m));
             drop(file);
-            staging.publish(&index_path)?;
+            let identity = staging.publish(&index_path)?;
             Ok(Some(identity.unwrap_or(state.file)))
         };
         let result: std::io::Result<_> = write();
@@ -7446,12 +7527,15 @@ pub mod frame {
             &self.path
         }
 
-        fn publish(mut self, target: &Path) -> std::io::Result<()> {
+        /// Put the directory in place. Returns the identity of its index file.
+        fn publish(mut self, target: &Path) -> std::io::Result<Option<FileIdentity>> {
             let _swap = lock_recovering(&SFRAME_SWAP);
+            let index = std::fs::metadata(self.path.join("chunks.b2frame"))?;
+            let identity = FileIdentity::of_written(&index);
             if !target.exists() {
                 std::fs::rename(&self.path, target)?;
                 self.cleanup = false;
-                return Ok(());
+                return Ok(identity);
             }
 
             ensure_replaceable_sframe_dir(target)?;
@@ -7471,7 +7555,7 @@ pub mod frame {
                     // old one are harmless, so a failed cleanup is not an error.
                     self.cleanup = false;
                     remove_sframe_dir(&backup);
-                    Ok(())
+                    Ok(identity)
                 }
                 Err(err) => {
                     let rollback = std::fs::rename(&backup, target);
@@ -8291,7 +8375,8 @@ pub mod frame {
             header.blosc2_flags = blosc2_flags;
             let value_size = header.cbytes as usize - header.header_len();
             let is_valid = (1..=BLOSC2_MAXTYPESIZE).contains(&value_size);
-            (is_valid && is_empty_repeat_chunk(&header))
+            // C neither writes nor reads special chunks with VL-blocks.
+            (is_valid && is_empty_repeat_chunk(&header) && !header.vl_blocks())
                 .then_some(header)
                 .ok_or(err)
         })
@@ -8818,6 +8903,13 @@ pub mod frame {
             .map_err(|e| format!("{context}: read failed: {e}"))
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// Calls of [`read_chunk_header_at`] by this thread.
+        pub(super) static HEADER_READS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
     /// Read either a 16-byte or 32-byte chunk header from a frame file
     /// starting at `pos`, depending on whether the chunk uses the extended
     /// header format.
@@ -8826,6 +8918,8 @@ pub mod frame {
         pos: u64,
         data_end: u64,
     ) -> Result<ChunkHeader, String> {
+        #[cfg(test)]
+        HEADER_READS.set(HEADER_READS.get() + 1);
         if pos
             .checked_add(BLOSC_MIN_HEADER_LENGTH as u64)
             .is_none_or(|end| end > data_end)
@@ -9355,6 +9449,7 @@ pub mod frame {
         let mut total_cbytes = 0i64;
         let mut unique_total_cbytes = 0i64;
         let mut first_uses = std::collections::HashMap::<u64, usize>::new();
+        let mut checked_empties = std::collections::HashSet::<u64>::new();
         let mut actual_vlblocks = false;
         let mut actual_regular_chunks = false;
         let terminal_empty_idx =
@@ -9404,10 +9499,12 @@ pub mod frame {
                 chunks.push(shared);
                 continue;
             }
-            let first_use = match terminal_empty {
-                true => !first_uses.contains_key(&chunk_id),
-                false => first_uses.insert(chunk_id, chunks.len()).is_none(),
-            };
+            if !terminal_empty {
+                first_uses.insert(chunk_id, chunks.len());
+            } else if !checked_empties.insert(chunk_id) {
+                // A small index can repeat it millions of times.
+                continue;
+            }
             let chunk_path = sframe_chunk_path_for_id(path, chunk_id)?;
             let file_len = std::fs::metadata(&chunk_path)
                 .map_err(|e| format!("Failed to stat sparse frame chunk: {e}"))?
@@ -9435,11 +9532,9 @@ pub mod frame {
             total_cbytes = total_cbytes
                 .checked_add(header.cbytes as i64)
                 .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
-            if first_use {
-                unique_total_cbytes = unique_total_cbytes
-                    .checked_add(header.cbytes as i64)
-                    .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
-            }
+            unique_total_cbytes = unique_total_cbytes
+                .checked_add(header.cbytes as i64)
+                .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
             if terminal_empty && terminal_empty_idx != Some(offsets.len() - 1) {
                 continue;
             }
@@ -9514,7 +9609,7 @@ pub mod frame {
     pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, String> {
         let mut file =
             std::fs::File::open(path).map_err(|e| format!("Failed to open frame file: {e}"))?;
-        let _lock = lock_frame_for_reading(&file);
+        let lock = lock_frame_for_reading(&file);
         let file_len = file
             .metadata()
             .map_err(|e| format!("Failed to stat frame file: {e}"))?
@@ -9742,6 +9837,7 @@ pub mod frame {
                 .map_err(|_| "Failed to allocate frame chunks".to_string())?;
             let mut intervals = Vec::new();
             let mut first_uses = std::collections::HashMap::<u64, usize>::new();
+            let mut checked_empties = std::collections::HashSet::<u64>::new();
             for (logical_idx, &offset) in offsets.iter().enumerate() {
                 let terminal_empty = terminal_empty_idx.is_some_and(|first| logical_idx >= first);
                 if let Some(special) = special_type_from_offset(offset) {
@@ -9789,6 +9885,9 @@ pub mod frame {
                 }
                 if !terminal_empty {
                     first_uses.insert(offset, chunks.len());
+                } else if !checked_empties.insert(offset) {
+                    // A small file can repeat it millions of times.
+                    continue;
                 }
                 let pos = data_start
                     .checked_add(offset as usize)
@@ -9876,6 +9975,8 @@ pub mod frame {
                 "Failed to read frame trailer",
             )?;
         }
+        // User codecs may run from here on, and they may open the file too.
+        drop(lock);
         let parsed_vlmetalayers = parse_vlmetalayers(&trailer, has_vlmeta)?;
 
         Ok(LazySchunk {
@@ -10185,6 +10286,9 @@ pub mod frame {
                     if ch.nbytes != 0 {
                         return Err("Invalid frame: terminal empty chunk has nonzero size".into());
                     }
+                    if !seen_offsets.insert(offset) {
+                        continue;
+                    }
                     let chunk_cbytes = ch.cbytes as usize;
                     let chunk_end = pos
                         .checked_add(chunk_cbytes)
@@ -10346,6 +10450,8 @@ mod tests {
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering as AtomicOrdering};
 
     static CONTEXT_FILTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// For tests that use `LAST_PREFILTER_NCHUNK` or `LAST_POSTFILTER_NCHUNK`.
+    static LAST_NCHUNK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static LAST_PREFILTER_NCHUNK: AtomicI64 = AtomicI64::new(-99);
     static LAST_POSTFILTER_NCHUNK: AtomicI64 = AtomicI64::new(-99);
     static PARALLEL_POSTFILTER_NCHUNK_MASK: AtomicU64 = AtomicU64::new(0);
@@ -10629,6 +10735,7 @@ mod tests {
 
     #[test]
     fn test_filter_callbacks_receive_schunk_chunk_index() {
+        let _lock = lock_recovering(&LAST_NCHUNK_LOCK);
         LAST_PREFILTER_NCHUNK.store(-99, AtomicOrdering::SeqCst);
         LAST_POSTFILTER_NCHUNK.store(-99, AtomicOrdering::SeqCst);
 
@@ -10790,6 +10897,7 @@ mod tests {
 
     #[test]
     fn test_schunk_set_slice_runs_prefilter_with_chunk_index() {
+        let _lock = lock_recovering(&LAST_NCHUNK_LOCK);
         LAST_PREFILTER_NCHUNK.store(-99, AtomicOrdering::SeqCst);
 
         let mut schunk = Schunk::new(
@@ -10860,6 +10968,39 @@ mod tests {
             PARALLEL_POSTFILTER_NCHUNK_MASK.load(AtomicOrdering::SeqCst),
             0b111
         );
+    }
+
+    #[test]
+    fn test_parallel_decompress_all_reserves_output_before_decompressing() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        fn count_calls(params: &mut compress::PostfilterParams<'_>) -> i32 {
+            CALLS.fetch_add(1, AtomicOrdering::SeqCst);
+            params.output.copy_from_slice(params.input);
+            0
+        }
+
+        let mut schunk = Schunk::new(
+            CParams {
+                typesize: 1,
+                ..Default::default()
+            },
+            DParams {
+                postfilter: Some(count_calls),
+                nthreads: 2,
+                ..Default::default()
+            },
+        );
+        let expected: Vec<u8> = (0..150 * 64).map(|i| (i / 64) as u8).collect();
+        for chunk in expected.chunks(64) {
+            schunk.append_buffer(chunk).unwrap();
+        }
+        assert_eq!(schunk.decompress_all().unwrap(), expected);
+        assert_eq!(CALLS.swap(0, AtomicOrdering::SeqCst), 150);
+
+        // The total is a claim of the frame; the chunks here are harmless.
+        schunk.nbytes = i64::MAX;
+        assert_eq!(schunk.decompress_all(), Err("Output allocation failed"));
+        assert_eq!(CALLS.load(AtomicOrdering::SeqCst), 0);
     }
 
     #[test]
@@ -11457,6 +11598,7 @@ mod tests {
 
     #[test]
     fn test_schunk_copy_raw_copy_ignores_destination_prefilter() {
+        let _lock = lock_recovering(&LAST_NCHUNK_LOCK);
         let src_cparams = CParams {
             compcode: BLOSC_LZ4,
             clevel: 5,
@@ -12851,6 +12993,8 @@ mod tests {
 
     #[test]
     fn test_small_frames_cannot_expand_without_bound() {
+        // Opened frames get the global number of threads, which other tests change.
+        let _lock = lock_recovering(&compress::tests::BLOSC_ENV_LOCK);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("expanding.b2frame");
         let too_much = Some("Frame expands to too much memory".to_string());
@@ -15499,6 +15643,7 @@ mod tests {
 
     #[test]
     fn test_vlblocks_schunk_frame_roundtrip() {
+        let _lock = lock_recovering(&LAST_NCHUNK_LOCK);
         let cparams = CParams {
             compcode: BLOSC_LZ4,
             clevel: 5,
@@ -18230,5 +18375,81 @@ mod tests {
         let lazy = Schunk::open_lazy_sparse_frame(&path).unwrap();
         assert_eq!(lazy.cbytes, eager.cbytes);
         assert_eq!(lazy.decompress_all().unwrap(), data.repeat(2));
+    }
+
+    #[test]
+    fn test_repeated_empty_chunks_are_read_once() {
+        let data = mixed_data(64);
+        let mut schunk = schunk_with_typesize(1);
+        schunk.append_buffer(&data).unwrap();
+        schunk.append_buffer(&[]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (name, empty) in [("contiguous", schunk.chunks[0].len() as u64), ("sparse", 1)] {
+            let path = dir.path().join(name);
+            let mut offsets = vec![empty; 300_000];
+            offsets[0] = 0;
+            if name == "contiguous" {
+                std::fs::write(&path, frame_with_offsets(&schunk, &[], &offsets)).unwrap();
+            } else {
+                schunk.write_sparse_frame_dir(&path).unwrap();
+                let index_path = path.join("chunks.b2frame");
+                let index = std::fs::read(&index_path).unwrap();
+                let header_size = i32::from_be_bytes(index[11..15].try_into().unwrap()) as usize;
+                let offsets_len =
+                    frame::offsets_chunk_len(&index, header_size, index.len()).unwrap();
+                let mut repeated = index[..header_size].to_vec();
+                repeated.extend(frame::build_offsets_chunk(&frame::offsets_bytes(&offsets)));
+                repeated.extend_from_slice(&index[header_size + offsets_len..]);
+                let len = repeated.len() as u64;
+                repeated[16..24].copy_from_slice(&len.to_be_bytes());
+                std::fs::write(&index_path, repeated).unwrap();
+            }
+
+            // Two chunks, and the offsets chunk of the contiguous frame.
+            frame::HEADER_READS.set(0);
+            let lazy = Schunk::open_lazy_frame(&path).unwrap();
+            let reads = frame::HEADER_READS.get();
+            assert!((2..=3).contains(&reads), "{name}: {reads} header reads");
+            assert_eq!(lazy.nchunks(), 1);
+            assert_eq!(lazy.decompress_all().unwrap(), data);
+
+            let mut eager = Schunk::open(path.to_str().unwrap()).unwrap();
+            assert_eq!((eager.nchunks(), eager.cbytes), (1, lazy.cbytes));
+            eager.append_buffer(&data).unwrap();
+            let reopened = Schunk::open(path.to_str().unwrap()).unwrap();
+            assert_eq!(reopened.decompress_all().unwrap(), data.repeat(2));
+        }
+    }
+
+    #[test]
+    fn test_empty_repeated_values_with_vlblocks_are_rejected() {
+        let mut schunk = schunk_with_typesize(1);
+        schunk.append_buffer(&mixed_data(64)).unwrap();
+        let mut repeat = vec![0u8; 33];
+        ChunkHeader {
+            version: BLOSC2_VERSION_FORMAT_VL_BLOCKS,
+            versionlz: 1,
+            flags: BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE,
+            typesize: 1,
+            nbytes: 0,
+            blocksize: 1,
+            cbytes: 33,
+            blosc2_flags: BLOSC2_SPECIAL_VALUE << 4,
+            ..Default::default()
+        }
+        .try_write(&mut repeat)
+        .unwrap();
+        let offsets = [0, schunk.cbytes as u64];
+        let frame = frame_with_offsets(&schunk, &repeat, &offsets);
+        assert!(Schunk::from_contiguous_frame(&frame).is_ok());
+        assert!(open_lazy_bytes(&frame).is_ok());
+        repeat[BLOSC2_CHUNK_BLOSC2_FLAGS2] = BLOSC2_VL_BLOCKS;
+        let frame = frame_with_offsets(&schunk, &repeat, &offsets);
+        for err in [
+            Schunk::from_contiguous_frame(&frame).err(),
+            open_lazy_bytes(&frame).err(),
+        ] {
+            assert_eq!(err.unwrap(), "Invalid frame: invalid chunk header");
+        }
     }
 }

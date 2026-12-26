@@ -3504,7 +3504,10 @@ impl B2ndArray {
         typesize: usize,
     ) -> Result<(), &'static str> {
         let chunk_grid = chunk_grid(&self.meta)?;
-        self.preflight_chunk_count()?;
+        if self.preflight_chunk_count()? == 0 {
+            // The sizes inside a chunk are not limited then.
+            return Ok(());
+        }
         let layout = B2ndLayout::new(&self.meta, typesize)?;
         let chunk_nbytes = self.checked_chunk_nbytes()?;
         let nblocks = product_usize(&layout.blocks_in_chunk)?;
@@ -8495,6 +8498,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_b2nd_orthogonal_read_of_empty_array_ignores_huge_chunkshape() {
+        // The C adapters accept coord == shape, so the selection is not empty.
+        let dims = vec![0, i32::MAX, i32::MAX, i32::MAX];
+        let meta = B2ndMeta::new(vec![0, 1, 1, 1], dims.clone(), dims, "|u1", 0).unwrap();
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        schunk
+            .add_metalayer(B2ND_METALAYER_NAME, &meta.serialize().unwrap())
+            .unwrap();
+        let mut array = B2ndArray::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        let typesize = array.schunk.cparams.typesize as usize;
+        let selection = vec![vec![0]; 4];
+        let mut dest = vec![7u8; typesize];
+        assert_eq!(
+            b2nd_get_orthogonal_selection_cbuffer_c(
+                &array,
+                &selection,
+                &mut dest,
+                &[1; 4],
+                typesize as i64
+            ),
+            BLOSC2_ERROR_SUCCESS
+        );
+        assert_eq!(dest, vec![7u8; typesize]);
+        assert_eq!(
+            b2nd_set_orthogonal_selection_cbuffer_c(
+                &mut array,
+                &selection,
+                &[1; 4],
+                &dest,
+                typesize as i64
+            ),
+            BLOSC2_ERROR_SUCCESS
+        );
+        // The other functions that work with the chunk layout.
+        assert_eq!(array.to_dense_buffer(), Ok(Vec::new()));
+        assert_eq!(array.get_slice(&[0; 4], &[0, 1, 1, 1]), Ok(Vec::new()));
+        assert_eq!(array.get_slice_nchunks(&[0; 4], &[0, 1, 1, 1]), Ok(vec![]));
+        assert!(array.set_slice(&[0; 4], &[0, 1, 1, 1], &[]).is_ok());
+        let axes = [true, false, false, false, false];
+        assert!(array.expand_dims_view(&axes).is_ok());
+        assert!(array.copy_array().is_ok());
+        assert!(array.resize(vec![1, 1, 1, 1]).is_err());
+        assert!(array.append(0, &[1; 4], &dest).is_err());
+        assert!(array.resize(vec![0, 2, 1, 1]).is_ok());
+        assert!(array.resize(vec![0; 4]).is_ok());
     }
 
     #[test]
