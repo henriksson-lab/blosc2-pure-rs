@@ -27,9 +27,10 @@ use crate::constants::{
     BLOSC2_ERROR_METALAYER_NOT_FOUND, BLOSC2_ERROR_NULL_POINTER, BLOSC2_ERROR_SUCCESS,
     BLOSC2_ERROR_WRITE_BUFFER, BLOSC2_MAXBLOCKSIZE, BLOSC2_MAX_BUFFERSIZE, BLOSC2_MAX_METALAYERS,
     BLOSC2_SPECIAL_NAN, BLOSC2_SPECIAL_UNINIT, BLOSC2_SPECIAL_ZERO, BLOSC_BITSHUFFLE,
-    BLOSC_CODEC_ZFP_FIXED_ACCURACY, BLOSC_CODEC_ZFP_FIXED_PRECISION, BLOSC_CODEC_ZFP_FIXED_RATE,
-    BLOSC_SHUFFLE,
+    BLOSC_CODEC_NDLZ, BLOSC_CODEC_ZFP_FIXED_ACCURACY, BLOSC_CODEC_ZFP_FIXED_PRECISION,
+    BLOSC_CODEC_ZFP_FIXED_RATE, BLOSC_SHUFFLE, BLOSC_ZSTD,
 };
+use crate::filters::filter_can_be_lossy;
 use crate::header::ChunkHeader;
 use crate::schunk::{blosc2_schunk_to_buffer, FrameStorage, Schunk};
 use crate::utils::normalized_path;
@@ -3112,7 +3113,8 @@ impl B2ndArray {
     ///
     /// The chunks of `other` are added as they are if they have the same shapes, dtype
     /// and compression parameters, and this array ends at a chunk border.
-    /// Damaged data in them is then only found when they are read, as in C.
+    /// Damaged data in them is then only found when they are read, as in C. The same goes
+    /// for chunks that a view cannot decode, see [`Self::expand_dims_view`].
     pub fn concatenate_in_place(&mut self, other: &Self, axis: usize) -> Result<(), &'static str> {
         let mut new_meta = self.meta.clone();
         new_meta.shape = self.concatenated_shape(other, axis)?;
@@ -3244,7 +3246,9 @@ impl B2ndArray {
     /// anything differs that decides how items are stored, or if user functions take
     /// part.
     ///
-    /// Items beyond the shape, left by an earlier resize, are replaced by zeros.
+    /// Items beyond the shape, left by an earlier resize, are replaced by zeros. Lossy
+    /// codecs and filters could change other items then, so with them the chunk is kept, as
+    /// in C. A later resize clears the items that come into view in any case.
     fn stored_chunks_for(
         &self,
         meta: &B2ndMeta,
@@ -3290,6 +3294,7 @@ impl B2ndArray {
         let grid = chunk_grid(&self.meta)?;
         let mut reader = chunks.stored_reader();
         let mut writer = self.schunk.stored_chunk_writer();
+        let is_lossy = cparams_can_be_lossy(&self.schunk.cparams);
         let origin = vec![0; self.meta.ndim()];
         let mut out = Vec::with_capacity(count);
         for (idx, chunk) in stored.into_iter().enumerate() {
@@ -3298,7 +3303,7 @@ impl B2ndArray {
                 .iter()
                 .zip(&self.meta.chunkshape)
                 .all(|(&extent, &chunk)| extent == chunk as usize);
-            if !is_whole {
+            if !is_whole && !is_lossy {
                 let data = reader.read(idx)?;
                 let mut clean = vec![0; chunk_nbytes];
                 for_each_chunk_run(
@@ -4498,6 +4503,14 @@ fn cparams_raw_copy_compatible(src: &CParams, dst: &CParams) -> bool {
         && src.prefilter_user_data == dst.prefilter_user_data
         && src.prefilter_output_typesize == dst.prefilter_output_typesize
         && src.prefilter_output_is_disposable == dst.prefilter_output_is_disposable
+}
+
+/// Whether compressing data and reading it back may give other data. Nothing is known
+/// about codecs and filters registered by the user.
+fn cparams_can_be_lossy(cparams: &CParams) -> bool {
+    let is_lossless = cparams.compcode <= BLOSC_ZSTD || cparams.compcode == BLOSC_CODEC_NDLZ;
+    let mut filters = cparams.filters.iter();
+    !is_lossless || filters.any(|&filter| filter_can_be_lossy(filter))
 }
 
 fn validate_insert_buffer_size(

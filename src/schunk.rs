@@ -2585,6 +2585,11 @@ impl Schunk {
                 table[idx] = Arc::clone(&chunk);
                 base[idx] = chunk;
             }
+            // One table again, so that sharing can stop after the last view is gone.
+            let mut pairs = table.iter().zip(base.iter());
+            if pairs.all(|(current, base)| Arc::ptr_eq(current, base)) {
+                handle.base = Arc::clone(&shared.table);
+            }
         }
         self.reattach_chunks(Some(detached));
     }
@@ -15567,6 +15572,16 @@ mod tests {
         let read = || assert_eq!(schunk.decompress_chunk(5).unwrap(), [55; 40]);
         assert!(compared(&read) <= 1);
         assert!(schunk.has_shared_chunks());
+
+        // After a change of this schunk itself, sharing ends with the last view too.
+        let view = schunk.clone_with_shared_chunks().unwrap();
+        schunk.update_chunk(5, &[56; 40]).unwrap();
+        assert_eq!(view.decompress_chunk(5).unwrap(), [56; 40]);
+        drop(view);
+        let read = || assert_eq!(schunk.decompress_chunk(5).unwrap(), [56; 40]);
+        assert_eq!(compared(&read), NCHUNKS);
+        assert!(!schunk.has_shared_chunks());
+        assert_eq!(compared(&read), 0);
     }
 
     #[test]

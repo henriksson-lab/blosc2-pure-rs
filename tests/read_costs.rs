@@ -135,6 +135,23 @@ fn small_slices_do_not_write_the_whole_chunk() {
     assert!(zeroed < 4 << 20, "{zeroed} zeroed bytes");
 }
 
+/// Tables with an entry per block would take many times the size of such a chunk.
+#[test]
+fn slices_of_tiny_blocks_allocate_little_more_than_the_chunk() {
+    let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    let len = 1 << 20;
+    let meta = B2ndMeta::new(vec![len as i64], vec![len], vec![1], "|u1", 0).unwrap();
+    let array = B2ndArray::zeros(meta, cparams(1), DParams::default()).unwrap();
+    // The mask, the chunk and the result, and a short-lived index for every block read.
+    for (range, limit) in [(5..6, 4 * len), (1..len as i64, 13 * len)] {
+        let read = || array.get_slice(&[range.start], &[range.end]).unwrap();
+        let mut data = Vec::new();
+        let bytes = all_allocated(|| data = read());
+        assert_eq!(data, vec![0; (range.end - range.start) as usize]);
+        assert!(bytes < limit as usize, "{range:?}: {bytes} bytes");
+    }
+}
+
 /// Bytes that `f` allocates, zeroed or not.
 fn all_allocated(f: impl FnOnce()) -> usize {
     let count = || ALLOCATED.load(Ordering::Relaxed) + ZEROED.load(Ordering::Relaxed);

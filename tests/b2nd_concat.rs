@@ -3,7 +3,9 @@
 
 use blosc2_pure_rs::b2nd::*;
 use blosc2_pure_rs::compress::{compress, CParams, DParams, PostfilterParams, PrefilterParams};
-use blosc2_pure_rs::constants::BLOSC_ZSTD;
+use blosc2_pure_rs::constants::{
+    BLOSC_CODEC_ZFP_FIXED_PRECISION, BLOSC_FILTER_NDMEAN, BLOSC_TRUNC_PREC, BLOSC_ZSTD,
+};
 use std::path::Path;
 
 struct Rng(u64);
@@ -306,4 +308,83 @@ fn concatenation_runs_the_callbacks_of_the_user() {
         first.to_dense_buffer().unwrap(),
         joined(&old, &new, [&[8, 8], &[8, 8]], 1)
     );
+}
+
+#[test]
+fn concatenation_does_not_compress_lossy_chunks_again() {
+    let mut ndmean = cparams();
+    ndmean.filters = [0, 0, 0, 0, 0, BLOSC_FILTER_NDMEAN];
+    ndmean.filters_meta[5] = 4;
+    let mut trunc = cparams();
+    trunc.filters[0] = BLOSC_TRUNC_PREC;
+    trunc.filters_meta[0] = 10;
+    let mut zfp = cparams();
+    zfp.compcode = BLOSC_CODEC_ZFP_FIXED_PRECISION;
+    zfp.compcode_meta = 12;
+    zfp.filters = [0; 6];
+    let floats = |shape: &[i64]| -> Vec<u8> {
+        let count = nbytes(shape) / TYPESIZE;
+        let items = (0..count).map(|i| 8.0 + (i % 5) as f32);
+        items.flat_map(f32::to_le_bytes).collect()
+    };
+    for (params, is_exact_for_zeros) in [(ndmean, false), (trunc, true), (zfp, false)] {
+        let make = |shape: &[i64]| {
+            let (chunk, block) = (vec![32, 32], vec![16, 16]);
+            let meta = B2ndMeta::with_default_dtype(shape.to_vec(), chunk, block, TYPESIZE);
+            let dparams = DParams::default();
+            B2ndArray::from_dense_buffer(meta.unwrap(), &floats(shape), params.clone(), dparams)
+                .unwrap()
+        };
+        let mut first = make(&[64, 45]);
+        let mut second = make(&[20, 45]);
+        // Old items stay behind the new end.
+        first.resize(vec![64, 38]).unwrap();
+        second.resize(vec![20, 38]).unwrap();
+        let expected = joined(
+            &first.to_dense_buffer().unwrap(),
+            &second.to_dense_buffer().unwrap(),
+            [&[64, 38], &[20, 38]],
+            0,
+        );
+        let copy = first.concatenate(&second, 0).unwrap();
+        first.concatenate_in_place(&second, 0).unwrap();
+        for array in [copy, first] {
+            assert!(array.to_dense_buffer().unwrap() == expected);
+            let view = array.expand_dims_view(&[false, false]).unwrap();
+            assert!(view.to_dense_buffer().unwrap() == expected);
+
+            // The old items never come into view, just what is stored for the new ones.
+            let mut dense = vec![0; nbytes(&[90, 50])];
+            for (row, items) in expected.chunks(38 * TYPESIZE).enumerate() {
+                dense[nbytes(&[row as i64, 50])..][..items.len()].copy_from_slice(items);
+            }
+            let mut grown = array.clone();
+            grown.resize(vec![90, 50]).unwrap();
+            let grown = grown.to_dense_buffer().unwrap();
+            // Compressed from the same items, with zeros in place of the old ones.
+            let mut fresh = array.meta.clone();
+            fresh.shape = vec![90, 50];
+            let (params, dparams) = (params.clone(), DParams::default());
+            let fresh = B2ndArray::from_dense_buffer(fresh, &dense, params, dparams).unwrap();
+            let fresh = fresh.to_dense_buffer().unwrap();
+            for row in 0..90 {
+                let new = nbytes(&[row, 50]) + nbytes(&[38])..nbytes(&[row + 1, 50]);
+                assert!(grown[new.clone()] == fresh[new.clone()], "row {row}");
+                assert!(!is_exact_for_zeros || grown[new].iter().all(|&byte| byte == 0));
+            }
+
+            let mut appended = array.clone();
+            let ones = 1f32.to_le_bytes().repeat(84 * 3);
+            appended.append(1, &[84, 3], &ones).unwrap();
+            let appended = appended.to_dense_buffer().unwrap();
+            for row in appended.chunks(41 * TYPESIZE) {
+                for item in row[38 * TYPESIZE..].chunks(TYPESIZE) {
+                    // A mean can mix them with the visible items, but not with old ones.
+                    let item = f32::from_le_bytes(item.try_into().unwrap());
+                    assert!((0.0..=12.0).contains(&item));
+                    assert!(!is_exact_for_zeros || item == 1.0);
+                }
+            }
+        }
+    }
 }

@@ -7814,7 +7814,8 @@ impl ChunkBlocks {
 /// can be nearly all of a large chunk.
 ///
 /// The whole chunk is decoded into one buffer if nothing is masked, if it has VL-blocks,
-/// and if user callbacks run, since those can see where a block is stored.
+/// and if user callbacks run, since those can see where a block is stored. Also if the
+/// blocks are so small that the tables of them would take more memory than they save.
 pub(crate) fn decompress_unmasked_blocks(
     chunk: &[u8],
     dparams: &DParams,
@@ -7823,11 +7824,13 @@ pub(crate) fn decompress_unmasked_blocks(
         return Err("Invalid thread count");
     }
     let header = normalize_header_for_regular_decompression(ChunkHeader::read(chunk)?);
+    const MIN_BLOCKSIZE: i32 = 64;
     let is_masked = |maskout: &Vec<bool>| maskout.contains(&true);
     if !dparams.block_maskout.as_ref().is_some_and(is_masked)
         || dparams.postfilter.is_some()
         || header.vl_blocks()
         || header.nbytes == 0
+        || header.blocksize < MIN_BLOCKSIZE
         || !chunk_uses_only_builtin_codecs_and_filters(chunk)
     {
         return decompress_chunk_with_dparams(chunk, dparams).map(ChunkBlocks::from);
