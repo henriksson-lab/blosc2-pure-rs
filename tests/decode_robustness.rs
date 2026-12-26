@@ -1,0 +1,317 @@
+//! Decoding of unusual, damaged and hostile chunks through the public API.
+
+use blosc2_pure_rs::codecs::register_codec;
+use blosc2_pure_rs::compress::*;
+use blosc2_pure_rs::constants::*;
+use blosc2_pure_rs::schunk::Schunk;
+
+fn ramp(len: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i / 16) * 7 % 251) as u8).collect()
+}
+
+fn filters(slots: &[(usize, u8)]) -> [u8; BLOSC2_MAX_FILTERS] {
+    let mut filters = [BLOSC_NOFILTER; BLOSC2_MAX_FILTERS];
+    for &(slot, filter) in slots {
+        filters[slot] = filter;
+    }
+    filters
+}
+
+/// Leave recognizable garbage in a freed allocation of `len` bytes, which the
+/// allocator is likely to hand out again.
+fn dirty_heap(len: usize) {
+    drop(std::hint::black_box(vec![0xa5u8; len]));
+}
+
+/// Extended-header chunk with 1-byte zero-run blocks at the given offsets.
+fn zero_run_chunk(nblocks: usize) -> Vec<u8> {
+    let cbytes = BLOSC_EXTENDED_HEADER_LENGTH + 8 * nblocks;
+    let mut chunk = vec![0u8; cbytes];
+    chunk[BLOSC2_CHUNK_VERSION] = BLOSC2_VERSION_FORMAT_STABLE;
+    chunk[BLOSC2_CHUNK_VERSIONLZ] = 1;
+    chunk[BLOSC2_CHUNK_FLAGS] =
+        BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE | BLOSC_DONT_SPLIT | (BLOSC_LZ4_FORMAT << 5);
+    chunk[BLOSC2_CHUNK_TYPESIZE] = 1;
+    chunk[4..8].copy_from_slice(&(nblocks as i32).to_le_bytes());
+    chunk[8..12].copy_from_slice(&1i32.to_le_bytes());
+    chunk[12..16].copy_from_slice(&(cbytes as i32).to_le_bytes());
+    for idx in 0..nblocks {
+        let start = (BLOSC_EXTENDED_HEADER_LENGTH + 4 * (nblocks + idx)) as i32;
+        let pos = BLOSC_EXTENDED_HEADER_LENGTH + 4 * idx;
+        chunk[pos..pos + 4].copy_from_slice(&start.to_le_bytes());
+    }
+    chunk
+}
+
+#[test]
+fn replace_aligned_blocks_decodes_old_tail_with_old_delta_reference() {
+    let mut data = ramp(100_000);
+    let cparams = CParams {
+        compcode: BLOSC_LZ4,
+        typesize: 4,
+        blocksize: 16384,
+        filters: filters(&[(4, BLOSC_DELTA), (5, BLOSC_SHUFFLE)]),
+        ..Default::default()
+    };
+    let chunk = compress(&data, &cparams).unwrap();
+    let new: Vec<u8> = (0..99_000).map(|i| (i * 31 % 255) as u8).collect();
+    data[..new.len()].copy_from_slice(&new);
+
+    if let Some(updated) = replace_aligned_blocks(&chunk, 0, &new, &cparams).unwrap() {
+        assert!(decompress(&updated).unwrap() == data);
+    }
+}
+
+#[test]
+fn replace_aligned_blocks_leaves_other_codec_meta_to_a_full_rewrite() {
+    let data = ramp(100_000);
+    let cparams = CParams {
+        compcode: BLOSC_LZ4,
+        typesize: 4,
+        blocksize: 16384,
+        ..Default::default()
+    };
+    let chunk = compress(&data, &cparams).unwrap();
+    assert!(replace_aligned_blocks(&chunk, 0, &data[..8], &cparams)
+        .unwrap()
+        .is_some());
+    let other_meta = CParams {
+        compcode_meta: 3,
+        ..cparams
+    };
+    assert_eq!(
+        replace_aligned_blocks(&chunk, 0, &data[..8], &other_meta),
+        Ok(None)
+    );
+}
+
+/// Rebuild a chunk with a 16-byte Blosc1 header from an extended one.
+fn to_blosc1_chunk(chunk: &[u8], nblocks: usize) -> Vec<u8> {
+    let removed = BLOSC_EXTENDED_HEADER_LENGTH - BLOSC_MIN_HEADER_LENGTH;
+    let mut out = chunk[..BLOSC_MIN_HEADER_LENGTH].to_vec();
+    out[BLOSC2_CHUNK_VERSION] = 2;
+    out[BLOSC2_CHUNK_FLAGS] &= !BLOSC_DOBITSHUFFLE;
+    out.extend_from_slice(&chunk[BLOSC_EXTENDED_HEADER_LENGTH..]);
+    let cbytes = out.len() as i32;
+    out[12..16].copy_from_slice(&cbytes.to_le_bytes());
+    for idx in 0..nblocks {
+        let pos = BLOSC_MIN_HEADER_LENGTH + 4 * idx;
+        let start = i32::from_le_bytes(out[pos..pos + 4].try_into().unwrap());
+        out[pos..pos + 4].copy_from_slice(&(start - removed as i32).to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn set_slice_works_on_blosc1_chunks() {
+    let mut data = ramp(100_000);
+    let cparams = CParams {
+        compcode: BLOSC_LZ4,
+        typesize: 4,
+        blocksize: 16384,
+        filters: filters(&[(5, BLOSC_SHUFFLE)]),
+        ..Default::default()
+    };
+    let chunk = to_blosc1_chunk(&compress(&data, &cparams).unwrap(), 7);
+    assert!(decompress(&chunk).unwrap() == data);
+    assert_eq!(
+        replace_aligned_blocks(&chunk, 8, &[1, 2, 3, 4], &cparams),
+        Ok(None)
+    );
+
+    let mut schunk = Schunk::new(cparams, DParams::default());
+    schunk.append_chunk(&chunk).unwrap();
+    schunk.set_slice(8, &[1, 2, 3, 4]).unwrap();
+    data[8..12].copy_from_slice(&[1, 2, 3, 4]);
+    assert!(schunk.decompress_all().unwrap() == data);
+}
+
+#[test]
+fn postfilter_that_writes_nothing_does_not_expose_heap_memory() {
+    fn write_nothing(_: &mut PostfilterParams<'_>) -> i32 {
+        0
+    }
+    let cparams = CParams {
+        typesize: 4,
+        filters: filters(&[(5, BLOSC_BITSHUFFLE)]),
+        ..Default::default()
+    };
+    let chunk = compress(&ramp(3000), &cparams).unwrap();
+    let dparams = DParams {
+        postfilter: Some(write_nothing),
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        dirty_heap(3000);
+        assert_eq!(
+            decompress_with_dparams(&chunk, &dparams).unwrap(),
+            vec![0; 3000]
+        );
+    }
+}
+
+#[test]
+fn registered_codec_that_overstates_its_output_does_not_expose_heap_memory() {
+    const CODE: u8 = 239;
+    register_codec(CODE, |_, _, _, _| 1, |_, _, dest| dest.len() as i32).unwrap();
+    let cparams = CParams {
+        compcode: CODE,
+        typesize: 1,
+        filters: filters(&[]),
+        ..Default::default()
+    };
+    let chunk = compress(&ramp(3000), &cparams).unwrap();
+    for _ in 0..4 {
+        dirty_heap(3000);
+        assert_eq!(decompress(&chunk).unwrap(), vec![0; 3000]);
+    }
+}
+
+#[cfg(feature = "plugin-zfp")]
+#[test]
+fn zfp_block_must_match_the_b2nd_blockshape() {
+    use blosc2_pure_rs::b2nd::B2ndMeta;
+    let meta = |len: i32| {
+        B2ndMeta::new(vec![i64::from(len)], vec![len], vec![len], "<f4", 0)
+            .unwrap()
+            .serialize()
+            .unwrap()
+    };
+    let data: Vec<u8> = (0..750).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    let cparams = CParams {
+        compcode: BLOSC_CODEC_ZFP_FIXED_PRECISION,
+        compcode_meta: 20,
+        typesize: 4,
+        blocksize: data.len() as i32,
+        splitmode: BLOSC_NEVER_SPLIT,
+        filters: filters(&[]),
+        b2nd_metalayer: Some(meta(750)),
+        ..Default::default()
+    };
+    let chunk = compress(&data, &cparams).unwrap();
+
+    let mut schunk = Schunk::new(
+        CParams {
+            b2nd_metalayer: None,
+            ..cparams
+        },
+        DParams::default(),
+    );
+    schunk.add_metalayer("b2nd", &meta(4)).unwrap();
+    schunk.append_chunk(&chunk).unwrap();
+    let hostile = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+    assert!(hostile.decompress_chunk(0).is_err());
+
+    schunk.update_metalayer("b2nd", &meta(750)).unwrap();
+    assert_eq!(schunk.decompress_chunk(0).unwrap().len(), data.len());
+}
+
+/// The time per block must not grow with the number of blocks; this took
+/// minutes to hours when every block scanned the whole offset table.
+#[test]
+fn chunks_with_many_blocks_decode_in_linear_time() {
+    let chunk = zero_run_chunk(300_000);
+    assert!(decompress(&chunk).unwrap() == vec![0; 300_000]);
+    assert!(getitem(&chunk, 1, 299_998).unwrap() == vec![0; 299_998]);
+
+    let blocks: Vec<Vec<u8>> = (0..20_000)
+        .map(|i| format!("string number {i}").into_bytes())
+        .collect();
+    let refs: Vec<&[u8]> = blocks.iter().map(Vec::as_slice).collect();
+    let cparams = CParams {
+        typesize: 1,
+        ..Default::default()
+    };
+    let chunk = compress_vl_blocks(&refs, &cparams).unwrap();
+    assert!(decompress_vl_blocks(&chunk).unwrap() == blocks);
+    assert!(decompress(&chunk).unwrap() == blocks.concat());
+    let mut out = vec![Vec::new(); blocks.len()];
+    let mut sizes = vec![0; blocks.len()];
+    let count = blocks.len() as i32;
+    let ctx = DContext::new(DParams::default());
+    let cbytes = chunk.len() as i32;
+    assert_eq!(
+        blosc2_vldecompress_ctx_c(&ctx, &chunk, cbytes, &mut out, &mut sizes, count),
+        count
+    );
+    assert!(out == blocks);
+}
+
+/// Multithreaded C compression stores blocks in the order the threads finish.
+#[test]
+fn blocks_stored_out_of_order_decode() {
+    let mut data = ramp(65536);
+    let cparams = CParams {
+        compcode: BLOSC_LZ4,
+        typesize: 4,
+        blocksize: 4096,
+        ..Default::default()
+    };
+    let chunk = compress(&data, &cparams).unwrap();
+    let nblocks = 16;
+    let table = BLOSC_EXTENDED_HEADER_LENGTH;
+    let start = |idx: usize| {
+        if idx == nblocks {
+            return chunk.len();
+        }
+        i32::from_le_bytes(chunk[table + 4 * idx..][..4].try_into().unwrap()) as usize
+    };
+    let mut shuffled = chunk[..start(0)].to_vec();
+    for i in 0..nblocks {
+        let idx = i * 7 % nblocks;
+        let pos = shuffled.len() as i32;
+        shuffled[table + 4 * idx..][..4].copy_from_slice(&pos.to_le_bytes());
+        shuffled.extend_from_slice(&chunk[start(idx)..start(idx + 1)]);
+    }
+    assert_ne!(shuffled, chunk);
+    assert!(decompress(&shuffled).unwrap() == data);
+    assert!(decompress_with_threads(&shuffled, 4).unwrap() == data);
+    assert!(getitem(&shuffled, 1000, 10_000).unwrap() == data[4000..44_000]);
+
+    data[5000..5004].fill(9);
+    let updated = replace_aligned_blocks(&shuffled, 5000, &[9; 4], &cparams)
+        .unwrap()
+        .unwrap();
+    assert!(decompress(&updated).unwrap() == data);
+}
+
+fn lazy_roundtrip(schunk: &Schunk) -> (tempfile::TempDir, blosc2_pure_rs::schunk::LazySchunk) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lazy.b2frame");
+    schunk.to_file(path.to_str().unwrap()).unwrap();
+    let lazy = Schunk::open_lazy_frame(&path).unwrap();
+    (dir, lazy)
+}
+
+#[test]
+fn lazy_chunk_keeps_large_repeated_values_whole() {
+    let value: Vec<u8> = (0..300).map(|i| (i % 251) as u8).collect();
+    let cparams = CParams {
+        typesize: 300,
+        ..Default::default()
+    };
+    let chunk = blosc2_chunk_repeatval_with_cparams(600, &value, &cparams).unwrap();
+    let mut schunk = Schunk::new(cparams, DParams::default());
+    schunk.append_chunk(&chunk).unwrap();
+    let (_dir, lazy) = lazy_roundtrip(&schunk);
+    let lazy_chunk = lazy.lazy_chunk(0).unwrap();
+    assert_eq!(decompress(&lazy_chunk).unwrap(), value.repeat(2));
+}
+
+#[cfg(feature = "plugin-bytedelta")]
+#[test]
+fn lazy_schunk_decodes_bytedelta_with_schunk_typesize() {
+    for typesize in [4, 300] {
+        let cparams = CParams {
+            compcode: BLOSC_LZ4,
+            typesize,
+            filters: filters(&[(4, BLOSC_SHUFFLE), (5, BLOSC_FILTER_BYTEDELTA)]),
+            ..Default::default()
+        };
+        let data = ramp(6000);
+        let mut schunk = Schunk::new(cparams, DParams::default());
+        schunk.append_buffer(&data).unwrap();
+        let (_dir, lazy) = lazy_roundtrip(&schunk);
+        assert!(lazy.decompress_chunk(0).unwrap() == data);
+    }
+}

@@ -1293,3 +1293,117 @@ fn test_getitem() {
         ffi::blosc2_free_ctx(dctx);
     }
 }
+
+/// Data section and offsets of a contiguous frame.
+fn frame_data_and_offsets(frame: &[u8]) -> (Vec<u8>, Vec<u64>) {
+    let start = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
+    let cbytes = i64::from_be_bytes(frame[39..47].try_into().unwrap()) as usize;
+    let offsets = blosc2_pure_rs::compress::decompress_chunk(&frame[start + cbytes..])
+        .unwrap()
+        .chunks_exact(8)
+        .map(|offset| u64::from_le_bytes(offset.try_into().unwrap()))
+        .collect();
+    (frame[start..start + cbytes].to_vec(), offsets)
+}
+
+/// C overwrites or deletes the stored chunk of the one that it changes, so no two
+/// chunks may share it, even if they are equal.
+#[test]
+fn test_c_changes_one_chunk_of_a_rust_full_array() {
+    use blosc2_pure_rs::b2nd::{B2ndArray, B2ndMeta};
+    use blosc2_pure_rs::compress::{CParams, DParams};
+
+    let _b = init_blosc2();
+    let dir = tempfile::tempdir().unwrap();
+    let full = || {
+        let meta = B2ndMeta::new(vec![12], vec![4], vec![2], "<i4", 0).unwrap();
+        let cparams = CParams {
+            typesize: 4,
+            compcode: 0,
+            ..Default::default()
+        };
+        B2ndArray::full(meta, &7i32.to_le_bytes(), cparams, DParams::default()).unwrap()
+    };
+    let to_i32 = |data: Vec<u8>| -> Vec<i32> {
+        data.chunks_exact(4)
+            .map(|item| i32::from_le_bytes(item.try_into().unwrap()))
+            .collect()
+    };
+
+    unsafe {
+        // The stored chunks and offsets are the same as in C.
+        let mut cparams = ffi::blosc2_get_blosc2_cparams_defaults();
+        cparams.typesize = 4;
+        let mut storage = ffi::blosc2_get_blosc2_storage_defaults();
+        storage.contiguous = true;
+        storage.cparams = &mut cparams;
+        let ctx = ffi::b2nd_create_ctx(
+            &storage,
+            1,
+            [12i64].as_ptr(),
+            [4i32].as_ptr(),
+            [2i32].as_ptr(),
+            c"<i4".as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+        );
+        let mut array = std::ptr::null_mut();
+        let value = 7i32;
+        assert_eq!(
+            ffi::b2nd_full(ctx, &mut array, std::ptr::from_ref(&value).cast()),
+            0
+        );
+        let (mut frame, mut len, mut needs_free) = (std::ptr::null_mut(), 0i64, false);
+        assert_eq!(
+            ffi::b2nd_to_cframe(array, &mut frame, &mut len, &mut needs_free),
+            0
+        );
+        let c_frame = std::slice::from_raw_parts(frame, len as usize).to_vec();
+        ffi::b2nd_free(array);
+        ffi::b2nd_free_ctx(ctx);
+        let (data, offsets) = frame_data_and_offsets(&full().to_contiguous_frame());
+        assert_eq!((data.len(), offsets.as_slice()), (108, &[0, 36, 72][..]));
+        assert_eq!((data, offsets), frame_data_and_offsets(&c_frame));
+
+        for sparse in [false, true] {
+            for delete in [false, true] {
+                let path = dir.path().join(format!("full-{sparse}-{delete}"));
+                if sparse {
+                    full().save_sframe(&path).unwrap();
+                } else {
+                    full().schunk.write_contiguous_frame_path(&path).unwrap();
+                }
+                let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+                let mut array = std::ptr::null_mut();
+                assert_eq!(ffi::b2nd_open(c_path.as_ptr(), &mut array), 0);
+                let expected = if delete {
+                    assert_eq!(ffi::b2nd_delete(array, 0, 4, 4), 0);
+                    vec![7; 8]
+                } else {
+                    let rc = ffi::b2nd_set_slice_cbuffer(
+                        [1i32].as_ptr().cast(),
+                        [1i64].as_ptr(),
+                        4,
+                        [5i64].as_ptr(),
+                        [6i64].as_ptr(),
+                        array,
+                    );
+                    assert_eq!(rc, 0);
+                    vec![7, 7, 7, 7, 7, 1, 7, 7, 7, 7, 7, 7]
+                };
+                let mut out = vec![0i32; expected.len()];
+                let out_len = std::mem::size_of_val(out.as_slice()) as i64;
+                let rc = ffi::b2nd_to_cbuffer(array, out.as_mut_ptr().cast(), out_len);
+                assert_eq!(
+                    (rc, &out),
+                    (0, &expected),
+                    "sparse {sparse} delete {delete}"
+                );
+                assert_eq!(ffi::b2nd_free(array), 0);
+                let reopened = B2ndArray::open(&path).unwrap();
+                assert_eq!(to_i32(reopened.to_dense_buffer().unwrap()), expected);
+            }
+        }
+    }
+}

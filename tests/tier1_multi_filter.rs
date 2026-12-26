@@ -1010,43 +1010,71 @@ fn test_negative_trunc_prec_meta_c_rust_output_parity() {
     );
 }
 
+/// With DELTA and three or more active filters C overwrites its own source buffer while
+/// compressing, and neither library can decode the result to the input. Rust deliberately
+/// does not copy that: its chunks differ from C's, but must decode correctly in both.
+fn assert_rust_chunk_decodes_in_both(
+    data: &[u8],
+    filters: [u8; BLOSC2_MAX_FILTERS],
+    filters_meta: [u8; BLOSC2_MAX_FILTERS],
+) {
+    for (compcode, nthreads, use_dict) in [
+        (BLOSC_LZ4, 1, false),
+        (BLOSC_LZ4, 3, false),
+        (BLOSC_LZ4, 1, true),
+        (BLOSC_ZSTD, 1, false),
+    ] {
+        let cparams = CParams {
+            compcode,
+            clevel: 5,
+            typesize: 4,
+            blocksize: 1024,
+            splitmode: BLOSC_NEVER_SPLIT,
+            filters,
+            filters_meta,
+            nthreads,
+            use_dict,
+            ..Default::default()
+        };
+        let chunk = compress(data, &cparams).unwrap();
+        assert_chunk_header_pipeline(&chunk, filters, filters_meta);
+        assert!(
+            decompress(&chunk).unwrap() == data,
+            "Rust decode of {filters:?} differs from the input"
+        );
+        assert!(
+            c_decompress_to_vec(&chunk, data.len()) == data,
+            "C decode of Rust {filters:?} differs from the input"
+        );
+    }
+}
+
 #[test]
-fn test_delta_trunc_prec_shuffle_c_rust_output_parity() {
+fn test_delta_trunc_prec_shuffle_decodes_in_both() {
     let _b = init();
-    let data = mixed_f32(4096);
-    let filters = [0, 0, 0, BLOSC_DELTA, BLOSC_TRUNC_PREC, BLOSC_SHUFFLE];
-    let filters_meta = [0, 0, 0, 0, 16, 0];
-    let cparams = CParams {
-        compcode: BLOSC_LZ4,
-        clevel: 5,
-        typesize: 4,
-        blocksize: 1024,
-        splitmode: BLOSC_NEVER_SPLIT,
-        filters,
-        filters_meta,
-        ..Default::default()
-    };
-
-    let rust_chunk = compress(&data, &cparams).unwrap();
-    assert_chunk_header_pipeline(&rust_chunk, filters, filters_meta);
-    let rust_output = decompress(&rust_chunk).unwrap();
-    let c_chunk = c_compress_with_filters(&data, BLOSC_LZ4, 5, 4, 1024, filters, filters_meta);
-    assert_chunk_header_pipeline(&c_chunk, filters, filters_meta);
-    let c_output = c_decompress_to_vec(&c_chunk, data.len());
-
-    assert_eq!(
-        rust_output, c_output,
-        "Rust and C DELTA+TRUNC_PREC+SHUFFLE outputs differ"
+    // The low mantissa bits of this data are zero, so 16 bits of precision lose nothing.
+    assert_rust_chunk_decodes_in_both(
+        &mixed_f32(16384),
+        [0, 0, 0, BLOSC_DELTA, BLOSC_TRUNC_PREC, BLOSC_SHUFFLE],
+        [0, 0, 0, 0, 16, 0],
     );
-    assert_eq!(
-        decompress(&c_chunk).unwrap(),
-        c_output,
-        "Rust decode of C DELTA+TRUNC_PREC+SHUFFLE differs from C output"
-    );
-    assert_eq!(
-        c_decompress_to_vec(&rust_chunk, data.len()),
-        c_output,
-        "C decode of Rust DELTA+TRUNC_PREC+SHUFFLE differs from C output"
+}
+
+#[test]
+fn test_delta_with_three_or_more_filters_decodes_in_both() {
+    let _b = init();
+    let data = sequential_u32(16384);
+    for filters in [
+        [BLOSC_DELTA, BLOSC_SHUFFLE, BLOSC_BITSHUFFLE, 0, 0, 0],
+        [0, 0, BLOSC_DELTA, BLOSC_SHUFFLE, BLOSC_BITSHUFFLE, 1],
+    ] {
+        assert_rust_chunk_decodes_in_both(&data, filters, [0; BLOSC2_MAX_FILTERS]);
+    }
+    #[cfg(feature = "plugin-bytedelta")]
+    assert_rust_chunk_decodes_in_both(
+        &data,
+        [0, 0, 0, BLOSC_DELTA, BLOSC_SHUFFLE, BLOSC_FILTER_BYTEDELTA],
+        [0, 0, 0, 0, 0, 4],
     );
 }
 

@@ -380,8 +380,9 @@ fn default_compress_parameters_match_c_example_frame() {
     assert_eq!(schunk.cparams.typesize, 1);
     assert_eq!(schunk.cparams.blocksize, 0);
     assert_eq!(schunk.cparams.splitmode, BLOSC_FORWARD_COMPAT_SPLIT);
-    assert_eq!(schunk.cparams.nthreads, 4);
-    assert_eq!(schunk.dparams.nthreads, 4);
+    let header = fs::read(&compressed).unwrap();
+    assert_eq!(header[63..65], 4i16.to_be_bytes());
+    assert_eq!(header[66..68], 4i16.to_be_bytes());
     assert_eq!(
         schunk.cparams.filters[BLOSC2_MAX_FILTERS - 1],
         BLOSC_SHUFFLE
@@ -734,7 +735,7 @@ fn empty_input_creates_empty_frame_like_terminal_c_fread() {
     );
 
     let schunk = Schunk::open_frame_at(&compressed, 0).unwrap();
-    assert_eq!(schunk.nchunks(), 1);
+    assert_eq!(schunk.nchunks(), 0);
     assert_eq!(schunk.nbytes, 0);
 
     assert_success_c_stats_stdout(
@@ -1117,4 +1118,63 @@ fn decompression_accepts_non_utf8_input_paths() {
         restored.as_os_str(),
     ]));
     assert_eq!(fs::read(restored).unwrap(), b"payload");
+}
+
+#[test]
+fn decompress_bytedelta_frame_that_needs_the_schunk_typesize() {
+    use blosc2_pure_rs::constants::{BLOSC_FILTER_BYTEDELTA, BLOSC_SHUFFLE};
+    let dir = tempfile::tempdir().unwrap();
+    for typesize in [4, 300] {
+        let data = compressible_data(typesize as usize * 100);
+        let mut schunk = Schunk::new(
+            CParams {
+                typesize,
+                filters: [0, 0, 0, 0, BLOSC_SHUFFLE, BLOSC_FILTER_BYTEDELTA],
+                ..Default::default()
+            },
+            DParams::default(),
+        );
+        schunk.append_buffer(&data).unwrap();
+        let frame_path = dir.path().join(format!("bytedelta{typesize}.b2frame"));
+        let output_path = dir.path().join(format!("bytedelta{typesize}.out"));
+        fs::write(&frame_path, schunk.to_contiguous_frame()).unwrap();
+        assert_success(run([
+            OsStr::new("decompress"),
+            frame_path.as_os_str(),
+            output_path.as_os_str(),
+        ]));
+        assert_eq!(fs::read(&output_path).unwrap(), data);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unusable_stdout_is_an_error_but_the_work_is_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.bin");
+    let compressed = dir.path().join("out.b2frame");
+    let restored = dir.path().join("restored.bin");
+    fs::write(&input, b"payload").unwrap();
+    for (command, from, to) in [
+        ("compress", &input, &compressed),
+        ("decompress", &compressed, &restored),
+    ] {
+        // The reading end of the pipe is closed before the command starts.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(RUST_BIN)
+            .arg(command)
+            .arg(from)
+            .arg(to)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Cannot write to standard output."),
+            "{stderr}"
+        );
+    }
+    assert_eq!(fs::read(&restored).unwrap(), b"payload");
 }

@@ -312,6 +312,17 @@ fn rust_b2nd_zfp_array(compcode: u8, meta: u8, data: &[u8]) -> B2ndArray {
 }
 
 fn c_b2nd_zfp_dense_and_chunks(compcode: u8, meta: u8, data: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    c_b2nd_zfp_dense_and_chunks_for_shape(compcode, meta, data, [4, 4], [4, 4], [4, 4])
+}
+
+fn c_b2nd_zfp_dense_and_chunks_for_shape(
+    compcode: u8,
+    meta: u8,
+    data: &[u8],
+    shape: [i64; 2],
+    chunkshape: [i32; 2],
+    blockshape: [i32; 2],
+) -> (Vec<u8>, Vec<Vec<u8>>) {
     unsafe {
         let mut cparams = ffi::blosc2_get_blosc2_cparams_defaults();
         cparams.compcode = compcode;
@@ -331,9 +342,6 @@ fn c_b2nd_zfp_dense_and_chunks(compcode: u8, meta: u8, data: &[u8]) -> (Vec<u8>,
         storage.cparams = &mut cparams;
         storage.dparams = &mut dparams;
 
-        let shape = [4i64, 4];
-        let chunkshape = [4i32, 4];
-        let blockshape = [4i32, 4];
         let dtype = CString::new("<f4").unwrap();
         let ctx = ffi::b2nd_create_ctx(
             &storage,
@@ -655,6 +663,64 @@ fn test_zfp_b2nd_static_codec_matches_c_plugin_fixture() {
                 "ZFP compressed chunk bytes mismatch for compcode={compcode} meta={compcode_meta} chunk={idx}"
             );
         }
+    }
+}
+
+/// Blocks and chunks at the edge of the array are padded, but always hold a whole
+/// B2ND block, so the block size check in the ZFP decoder must accept them.
+#[cfg(feature = "plugin-zfp")]
+#[test]
+fn test_zfp_b2nd_padded_edge_blocks_from_c_decode() {
+    let _b = init_blosc2();
+    let (shape, chunkshape, blockshape) = ([10, 11], [7, 8], [4, 5]);
+    let data: Vec<u8> = (0..110)
+        .flat_map(|i| ((i as f32).sin() * 3.25 + i as f32 * 0.125).to_ne_bytes())
+        .collect();
+    let meta = B2ndMeta::new(
+        shape.to_vec(),
+        chunkshape.to_vec(),
+        blockshape.to_vec(),
+        "<f4",
+        0,
+    )
+    .unwrap();
+
+    for (compcode, compcode_meta) in [
+        (BLOSC_CODEC_ZFP_FIXED_ACCURACY, (-2i8) as u8),
+        (BLOSC_CODEC_ZFP_FIXED_PRECISION, 25),
+        (BLOSC_CODEC_ZFP_FIXED_RATE, 45),
+    ] {
+        let (c_dense, c_chunks) = c_b2nd_zfp_dense_and_chunks_for_shape(
+            compcode,
+            compcode_meta,
+            &data,
+            shape,
+            chunkshape,
+            blockshape,
+        );
+        let mut array = B2ndArray::from_dense_buffer(
+            meta.clone(),
+            &data,
+            CParams {
+                compcode,
+                compcode_meta,
+                typesize: 4,
+                splitmode: BLOSC_NEVER_SPLIT,
+                filters: [BLOSC_NOFILTER; BLOSC2_MAX_FILTERS],
+                ..Default::default()
+            },
+            DParams::default(),
+        )
+        .unwrap();
+        assert_eq!(array.schunk.chunks.len(), 4);
+        // Only decoding is compared: in precision mode the encoders can differ in the
+        // last bit of a value for this data.
+        array.schunk.chunks = c_chunks;
+        assert_eq!(
+            array.to_dense_buffer().unwrap(),
+            c_dense,
+            "C chunks with compcode={compcode} meta={compcode_meta}"
+        );
     }
 }
 
@@ -1130,7 +1196,7 @@ fn test_raw_c_abi_codec_registration_forwards_codec_params_like_c() {
         decoder: Some(raw_codec_decoder),
     };
     assert_eq!(
-        codecs::blosc2_register_codec_abi(&plugin_range_raw_codec),
+        unsafe { codecs::blosc2_register_codec_abi(&plugin_range_raw_codec) },
         BLOSC2_ERROR_CODEC_PARAM,
         "raw C-shaped public registration rejects plugin/global IDs below the user range"
     );
@@ -1146,12 +1212,12 @@ fn test_raw_c_abi_codec_registration_forwards_codec_params_like_c() {
         decoder: Some(raw_codec_decoder),
     };
     assert_eq!(
-        codecs::blosc2_register_codec_abi(&raw_codec),
+        unsafe { codecs::blosc2_register_codec_abi(&raw_codec) },
         BLOSC2_ERROR_SUCCESS,
         "raw C-shaped blosc2_codec descriptors use the public user-codec range"
     );
     assert_eq!(
-        codecs::blosc2_register_codec_abi(&raw_codec),
+        unsafe { codecs::blosc2_register_codec_abi(&raw_codec) },
         BLOSC2_ERROR_SUCCESS,
         "raw C-shaped registration is idempotent for the same ID/name"
     );
@@ -1171,7 +1237,7 @@ fn test_raw_c_abi_codec_registration_forwards_codec_params_like_c() {
         ..raw_codec
     };
     assert_eq!(
-        codecs::blosc2_register_codec_abi(&renamed_raw_codec),
+        unsafe { codecs::blosc2_register_codec_abi(&renamed_raw_codec) },
         BLOSC2_ERROR_CODEC_PARAM,
         "raw C-shaped registration rejects duplicate IDs under a different name"
     );
@@ -1183,7 +1249,7 @@ fn test_raw_c_abi_codec_registration_forwards_codec_params_like_c() {
         ..raw_codec
     };
     assert_eq!(
-        codecs::blosc2_register_codec_abi(&duplicate_name_raw_codec),
+        unsafe { codecs::blosc2_register_codec_abi(&duplicate_name_raw_codec) },
         BLOSC2_ERROR_SUCCESS,
         "C raw codec registration allows the same name on a different ID"
     );
@@ -1204,12 +1270,12 @@ fn test_raw_c_abi_codec_registration_forwards_codec_params_like_c() {
         decoder: Some(raw_codec_decoder),
     };
     assert_eq!(
-        codecs::blosc2_register_codec_abi(&empty_name_raw_codec),
+        unsafe { codecs::blosc2_register_codec_abi(&empty_name_raw_codec) },
         BLOSC2_ERROR_SUCCESS,
         "raw C-shaped registration parses an empty C string as a valid codec name"
     );
     assert_eq!(
-        codecs::blosc2_register_codec_abi(&empty_name_raw_codec),
+        unsafe { codecs::blosc2_register_codec_abi(&empty_name_raw_codec) },
         BLOSC2_ERROR_SUCCESS,
         "empty-name raw C-shaped registration is idempotent by ID/name"
     );

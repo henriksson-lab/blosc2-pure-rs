@@ -632,12 +632,26 @@ pub fn blosc2_register_codec_c(codec: Option<&Blosc2Codec>) -> i32 {
 ///
 /// This accepts the C callback shape:
 /// `(input, input_len, output, output_len, meta, cparams/dparams, chunk)`.
-pub fn blosc2_register_codec_abi(codec: *const Blosc2CodecAbi) -> i32 {
+///
+/// # Safety
+///
+/// `codec` must be null or point to a valid, initialized [`Blosc2CodecAbi`].
+/// Its `compname` must be null or point to a NUL-terminated string. Both only
+/// need to stay valid for the duration of this call. The `encoder` and
+/// `decoder` callbacks must follow the C-Blosc2 callback contract and stay
+/// callable, from any thread, for the rest of the program.
+///
+/// Safe code cannot call it:
+///
+/// ```compile_fail,E0133
+/// blosc2_pure_rs::codecs::blosc2_register_codec_abi(std::ptr::null());
+/// ```
+pub unsafe fn blosc2_register_codec_abi(codec: *const Blosc2CodecAbi) -> i32 {
     if codec.is_null() {
         return BLOSC2_ERROR_INVALID_PARAM;
     }
     let codec = unsafe { &*codec };
-    match register_blosc2_codec_abi_impl(codec) {
+    match unsafe { register_blosc2_codec_abi_impl(codec) } {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
         Err("Codec IDs must be >= 32")
         | Err("User-defined codec IDs must be >= 160")
@@ -676,30 +690,43 @@ fn register_blosc2_codec_impl(codec: &Blosc2Codec) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn blosc2_codec_abi_name(name: *const c_char) -> Result<&'static str, &'static str> {
+/// # Safety
+///
+/// `name` must be null or point to a NUL-terminated string.
+unsafe fn blosc2_codec_abi_name(name: *const c_char) -> Result<String, &'static str> {
     if name.is_null() {
         return Err("User-defined codec name cannot be empty");
     }
     let c_name = unsafe { CStr::from_ptr(name) };
-    let name = match c_name.to_str() {
+    Ok(match c_name.to_str() {
         Ok(name) => name.to_owned(),
         Err(_) => c_name
             .to_bytes()
             .iter()
             .map(|&byte| char::from(byte))
             .collect(),
-    };
-    Ok(Box::leak(name.into_boxed_str()))
+    })
 }
 
-fn register_blosc2_codec_abi_impl(codec: &Blosc2CodecAbi) -> Result<(), &'static str> {
+/// # Safety
+///
+/// Same contract as [`blosc2_register_codec_abi`].
+unsafe fn register_blosc2_codec_abi_impl(codec: &Blosc2CodecAbi) -> Result<(), &'static str> {
     if codec.compcode < BLOSC2_USER_DEFINED_CODECS_START {
         return Err("User-defined codec IDs must be >= 160");
     }
-    let name = blosc2_codec_abi_name(codec.compname)?;
+    let name = unsafe { blosc2_codec_abi_name(codec.compname) }?;
     let mut codecs = user_codecs()
         .write()
         .map_err(|_| "Codec registry poisoned")?;
+    if let Some(existing) = codecs.get(&codec.compcode) {
+        if existing.name == Some(name.as_str()) {
+            return Ok(());
+        }
+        return Err("User-defined codec ID already registered");
+    }
+    // Only a name that enters the registry needs to live forever.
+    let name: &'static str = Box::leak(name.into_boxed_str());
     let registered = UserCodec {
         name: Some(name),
         complib: Some(codec.complib),
@@ -707,12 +734,6 @@ fn register_blosc2_codec_abi_impl(codec: &Blosc2CodecAbi) -> Result<(), &'static
         compress: UserCodecCompress::CAbi(codec.encoder),
         decompress: UserCodecDecompress::CAbi(codec.decoder),
     };
-    if let Some(existing) = codecs.get(&codec.compcode) {
-        if existing.name == Some(name) {
-            return Ok(());
-        }
-        return Err("User-defined codec ID already registered");
-    }
     codecs.insert(codec.compcode, registered);
     drop(codecs);
     remember_codec_order(codec.compcode)?;
@@ -1565,12 +1586,13 @@ fn lz4_decompress_with_dict(src: &[u8], dest: &mut [u8], dict: &[u8]) -> i32 {
 
 /// Zlib (deflate) compression of a single block.
 ///
-/// `clevel` (0–9) is passed directly to flate2's `Compression`.
+/// `clevel` (0–9) is passed directly to flate2's `Compression`; larger values,
+/// which flate2 would panic on, are treated as 9.
 fn zlib_compress(src: &[u8], dest: &mut [u8], clevel: u8) -> i32 {
     use flate2::Compression;
 
     // Use compress directly into dest buffer via flate2's low-level API
-    let level = Compression::new(clevel as u32);
+    let level = Compression::new(clevel.min(9) as u32);
     let mut compress = flate2::Compress::new(level, true);
 
     let status = compress.compress(src, dest, flate2::FlushCompress::Finish);
@@ -1823,6 +1845,12 @@ fn compress_zfp_plugin_block(
     let Some(capacity) = config.maximum_size(desc.scalar_type, desc.dims) else {
         return 0;
     };
+    if !zfp_is_aligned(src.as_ptr(), desc.scalar_type) {
+        let mut aligned = vec![0u64; src.len().div_ceil(8)];
+        let aligned = zfp_aligned_bytes(&mut aligned, src.len());
+        aligned.copy_from_slice(src);
+        return compress_zfp_plugin_block(compcode, meta, aligned, dest, Some(context));
+    }
     // SAFETY: the source slice stays valid for the duration of compression.
     let Ok(field) = (unsafe {
         ZfpField::from_raw(src.as_ptr(), src.len(), desc.scalar_type, desc.dims, [0; 4])
@@ -1866,6 +1894,15 @@ fn decompress_zfp_plugin_block(
     else {
         return 0;
     };
+    if !zfp_is_aligned(dest.as_ptr(), desc.scalar_type) {
+        let mut aligned = vec![0u64; dest.len().div_ceil(8)];
+        let aligned = zfp_aligned_bytes(&mut aligned, dest.len());
+        let nbytes = decompress_zfp_plugin_block(compcode, meta, src, aligned, Some(context));
+        if nbytes > 0 {
+            dest.copy_from_slice(aligned);
+        }
+        return nbytes;
+    }
     // SAFETY: the field has exclusive access to dest until decompression finishes.
     let Ok(mut field) = (unsafe {
         ZfpFieldMut::from_raw(
@@ -1885,6 +1922,22 @@ fn decompress_zfp_plugin_block(
         Ok(0) | Err(_) => 0,
         Ok(_) => i32::try_from(dest.len()).unwrap_or(BLOSC2_ERROR_DATA),
     }
+}
+
+/// Whether `ptr` is aligned for `scalar_type`, which zfp-rs requires. C ZFP is
+/// handed the caller's pointer as is, so misaligned blocks go through a copy.
+#[cfg(feature = "plugin-zfp")]
+fn zfp_is_aligned(ptr: *const u8, scalar_type: ZfpScalarType) -> bool {
+    (ptr as usize).is_multiple_of(scalar_type.size())
+}
+
+/// View the first `len` bytes of an 8-byte aligned buffer.
+#[cfg(feature = "plugin-zfp")]
+fn zfp_aligned_bytes(words: &mut [u64], len: usize) -> &mut [u8] {
+    assert!(len <= std::mem::size_of_val(words));
+    // SAFETY: the range is inside `words`, which stays mutably borrowed, and
+    // every byte pattern is a valid `u8` and `u64`.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), len) }
 }
 
 #[cfg(feature = "plugin-zfp")]
@@ -1930,7 +1983,9 @@ fn describe_zfp_block(
     let expected = values
         .checked_mul(usize::try_from(typesize).map_err(|_| ())?)
         .ok_or(())?;
-    if data_len < expected {
+    // C does not check this. ZFP codes exactly one B2ND block, so for any other
+    // size part of the data would be lost or left unwritten.
+    if data_len != expected {
         return Err(());
     }
     Ok(ZfpBlockDescriptor {
@@ -2040,6 +2095,9 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
     let mut tab_cell = [0usize; NDLZ_HASH_TABLE_SIZE];
     let mut tab_pair = [0usize; NDLZ_HASH_TABLE_SIZE];
     let mut tab_triple = [0usize; NDLZ_HASH_TABLE_SIZE];
+    // As in C, these keep their values from one cell to the next.
+    let mut hash_triple = [0usize; 6];
+    let mut hash_pair = [0usize; 7];
 
     for cell_row in 0..stop_rows {
         'cell_cols: for cell_col in 0..stop_cols {
@@ -2082,9 +2140,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
 
             let hash_cell = full_cell.then(|| ndlz_hash_bucket(&cell));
             let mut update_triple = [0usize; 6];
-            let mut hash_triple = [0usize; 6];
             let mut update_pair = [0usize; 7];
-            let mut hash_pair = [0usize; 7];
 
             if full_cell {
                 if let Some(literal_start) =
@@ -2141,7 +2197,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
                                 }
                                 continue 'cell_cols;
                             }
-                        } else {
+                        } else if tab_triple[bucket] == 0 {
                             update_triple[row] = token_pos + 1 + row * cell_shape;
                             hash_triple[row] = bucket;
                         }
@@ -2177,7 +2233,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
                                 }
                                 continue 'cell_cols;
                             }
-                        } else {
+                        } else if tab_pair[bucket] == 0 {
                             update_pair[row] = token_pos + 1 + row * cell_shape;
                             hash_pair[row] = bucket;
                         }
@@ -2268,7 +2324,10 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
                                 }
                                 continue 'cell_cols;
                             }
-                        } else if rows[1] - rows[0] == 1 && rows[2] - rows[1] == 1 {
+                        } else if tab_triple[bucket] == 0
+                            && rows[1] - rows[0] == 1
+                            && rows[2] - rows[1] == 1
+                        {
                             update_triple[rows[0]] = token_pos + 1 + rows[0] * cell_shape;
                             hash_triple[rows[0]] = bucket;
                         }
@@ -2307,7 +2366,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
                                 }
                                 continue 'cell_cols;
                             }
-                        } else if rows[1] - rows[0] == 1 {
+                        } else if tab_pair[bucket] == 0 && rows[1] - rows[0] == 1 {
                             update_pair[rows[0]] = token_pos + 1 + rows[0] * cell_shape;
                             hash_pair[rows[0]] = bucket;
                         }
@@ -2392,6 +2451,9 @@ fn decompress_ndlz_cell_stream(cell_shape: usize, src: &[u8], dest: &mut [u8]) -
         return -1;
     };
     if expected_len > dest.len() {
+        return 0;
+    }
+    if expected_len == 0 {
         return 0;
     }
     dest[..expected_len].fill(0);
@@ -3327,11 +3389,11 @@ mod tests {
             decoder: Some(c_abi_codec_decoder),
         };
         assert_eq!(
-            blosc2_register_codec_abi(&codec as *const Blosc2CodecAbi),
+            unsafe { blosc2_register_codec_abi(&codec as *const Blosc2CodecAbi) },
             BLOSC2_ERROR_SUCCESS
         );
         assert_eq!(
-            blosc2_register_codec_abi(std::ptr::null()),
+            unsafe { blosc2_register_codec_abi(std::ptr::null()) },
             BLOSC2_ERROR_INVALID_PARAM
         );
         assert_eq!(registered_codec_name(CODE), Some("raw-c-abi-codec"));
@@ -3494,7 +3556,7 @@ mod tests {
             decoder: Some(c_abi_codec_decoder),
         };
         assert_eq!(
-            blosc2_register_codec_abi(&codec as *const Blosc2CodecAbi),
+            unsafe { blosc2_register_codec_abi(&codec as *const Blosc2CodecAbi) },
             BLOSC2_ERROR_SUCCESS
         );
 
@@ -3557,7 +3619,7 @@ mod tests {
             decoder: Some(c_abi_codec_decoder),
         };
         assert_eq!(
-            blosc2_register_codec_abi(&codec as *const Blosc2CodecAbi),
+            unsafe { blosc2_register_codec_abi(&codec as *const Blosc2CodecAbi) },
             BLOSC2_ERROR_SUCCESS
         );
 
@@ -3642,7 +3704,7 @@ mod tests {
             decoder: Some(c_abi_codec_decoder),
         };
         assert_eq!(
-            blosc2_register_codec_abi(&null_encoder as *const Blosc2CodecAbi),
+            unsafe { blosc2_register_codec_abi(&null_encoder as *const Blosc2CodecAbi) },
             BLOSC2_ERROR_SUCCESS
         );
         let mut encoded = vec![0; 32];
@@ -3661,7 +3723,7 @@ mod tests {
             decoder: None,
         };
         assert_eq!(
-            blosc2_register_codec_abi(&null_decoder as *const Blosc2CodecAbi),
+            unsafe { blosc2_register_codec_abi(&null_decoder as *const Blosc2CodecAbi) },
             BLOSC2_ERROR_SUCCESS
         );
         let mut decoded = vec![0; 7];
@@ -3684,10 +3746,13 @@ mod tests {
             decoder: Some(c_abi_codec_decoder),
         };
         assert_eq!(
-            blosc2_register_codec_abi(&null_name as *const Blosc2CodecAbi),
+            unsafe { blosc2_register_codec_abi(&null_name as *const Blosc2CodecAbi) },
             BLOSC2_ERROR_INVALID_PARAM
         );
-        assert_eq!(blosc2_codec_abi_name(b"\0".as_ptr().cast()), Ok(""));
+        assert_eq!(
+            unsafe { blosc2_codec_abi_name(b"\0".as_ptr().cast()) },
+            Ok(String::new())
+        );
     }
 
     #[test]
@@ -3703,11 +3768,11 @@ mod tests {
             decoder: Some(c_abi_codec_decoder),
         };
         assert_eq!(
-            blosc2_register_codec_abi(&codec as *const Blosc2CodecAbi),
+            unsafe { blosc2_register_codec_abi(&codec as *const Blosc2CodecAbi) },
             BLOSC2_ERROR_SUCCESS
         );
         assert_eq!(
-            blosc2_register_codec_abi(&codec as *const Blosc2CodecAbi),
+            unsafe { blosc2_register_codec_abi(&codec as *const Blosc2CodecAbi) },
             BLOSC2_ERROR_SUCCESS
         );
 
@@ -3716,7 +3781,7 @@ mod tests {
             ..codec
         };
         assert_eq!(
-            blosc2_register_codec_abi(&same_callbacks_different_name as *const Blosc2CodecAbi),
+            unsafe { blosc2_register_codec_abi(&same_callbacks_different_name) },
             BLOSC2_ERROR_CODEC_PARAM
         );
         assert_eq!(registered_codec_name(CODE), Some("raw-c-abi-duplicate-id"));
@@ -4048,6 +4113,173 @@ mod tests {
         );
         assert_eq!(dbytes, input.len() as i32);
         assert!(decoded.iter().any(|&byte| byte != 0));
+    }
+
+    #[cfg(feature = "plugin-zfp")]
+    #[test]
+    fn zfp_result_does_not_depend_on_buffer_alignment() {
+        for typesize in [4usize, 8] {
+            let dtype = if typesize == 4 { "<f4" } else { "<f8" };
+            let b2nd_meta = B2ndMeta::new(vec![16, 16], vec![16, 16], vec![16, 16], dtype, 0)
+                .unwrap()
+                .serialize()
+                .unwrap();
+            let cparams = CodecCParamsContext {
+                compcode: BLOSC_CODEC_ZFP_FIXED_PRECISION,
+                compcode_meta: 10,
+                clevel: 5,
+                use_dict: 0,
+                typesize: typesize as i32,
+                blocksize: (256 * typesize) as i32,
+                splitmode: BLOSC_NEVER_SPLIT,
+                filters: [BLOSC_NOFILTER; BLOSC2_MAX_FILTERS],
+                filters_meta: [0; BLOSC2_MAX_FILTERS],
+                nthreads: 1,
+                nchunk: 0,
+                user_data: 0,
+                instr_codec: false,
+                codec_params: 0,
+            };
+            let dparams = CodecDParamsContext {
+                nthreads: 1,
+                typesize: typesize as i32,
+                nchunk: 0,
+                user_data: 0,
+            };
+            let context = CodecCallbackContext {
+                compcode: BLOSC_CODEC_ZFP_FIXED_PRECISION,
+                complib: None,
+                meta: 10,
+                clevel: 5,
+                cparams: Some(&cparams),
+                dparams: Some(&dparams),
+                chunk: zfp_test_chunk_context(),
+                b2nd_metalayer: Some(&b2nd_meta),
+                user_data: 0,
+            };
+            let input: Vec<u8> = (0..256)
+                .flat_map(|i| {
+                    let value = f64::from(i) * 0.25 + 1.0;
+                    if typesize == 4 {
+                        (value as f32).to_ne_bytes().to_vec()
+                    } else {
+                        value.to_ne_bytes().to_vec()
+                    }
+                })
+                .collect();
+
+            let mut expected = None;
+            for offset in 0..8 {
+                // Every offset of an 8-byte aligned buffer, so that the test
+                // does not rely on what the allocator returns.
+                let mut words = vec![0u64; input.len() / 8 + 1];
+                let buffer = zfp_aligned_bytes(&mut words, input.len() + 8);
+                let block = &mut buffer[offset..offset + input.len()];
+
+                block.copy_from_slice(&input);
+                let mut encoded = vec![0; input.len()];
+                let cbytes = compress_block_with_context(
+                    BLOSC_CODEC_ZFP_FIXED_PRECISION,
+                    5,
+                    10,
+                    block,
+                    &mut encoded,
+                    Some(context),
+                );
+                assert!(cbytes > 0, "typesize {typesize}, offset {offset}");
+                encoded.truncate(cbytes as usize);
+
+                block.fill(0);
+                let dbytes = decompress_block_with_context(
+                    BLOSC_CODEC_ZFP_FIXED_PRECISION,
+                    10,
+                    &encoded,
+                    block,
+                    Some(context),
+                );
+                assert_eq!(dbytes, input.len() as i32);
+                let result = (encoded, block.to_vec());
+                assert_eq!(expected.get_or_insert(result.clone()), &result);
+            }
+        }
+    }
+
+    #[test]
+    fn zlib_compress_clamps_out_of_range_level() {
+        let data = [1u8; 100];
+        let mut at_nine = [0u8; 200];
+        let mut above = [0u8; 200];
+        let cbytes = compress_block(BLOSC_ZLIB, 9, &data, &mut at_nine);
+        assert!(cbytes > 0);
+        assert_eq!(compress_block(BLOSC_ZLIB, 255, &data, &mut above), cbytes);
+        assert_eq!(at_nine, above);
+    }
+
+    /// Lengths and FNV-1a hashes of what C-Blosc2's `ndlz4_compress` and
+    /// `ndlz8_compress` write for this input, which has more distinct rows
+    /// than the hash tables hold without collisions.
+    #[cfg(feature = "plugin-ndlz")]
+    #[test]
+    fn ndlz_encoder_matches_c_output_on_hash_collisions() {
+        let (rows, cols) = (120usize, 96usize);
+        for (meta, c_len, c_hash) in [
+            (4u8, 11_221, 0x24d2_a608_ad66_5ecdu64),
+            (8, 10_913, 0x882d_688d_b774_0c4c),
+        ] {
+            let mut state = 12_345u32;
+            let mut next = || {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as usize
+            };
+            let palette: Vec<u8> = (0..256 * 8).map(|_| next() as u8).collect();
+            let mut input = Vec::with_capacity(rows * cols);
+            for _ in 0..rows * cols / 8 {
+                let start = next() % 256 * 8;
+                input.extend_from_slice(&palette[start..start + 8]);
+            }
+            for row in 1..rows {
+                if next() % 2 == 0 {
+                    let from = next() % row;
+                    input.copy_within(from * cols..(from + 1) * cols, row * cols);
+                }
+            }
+
+            let mut encoded = vec![0; input.len()];
+            let shape = [rows as i32, cols as i32];
+            let cbytes = compress_ndlz_2d_block(meta, shape, &input, &mut encoded);
+            assert_eq!(cbytes, c_len, "meta {meta}");
+            encoded.truncate(cbytes as usize);
+            let hash = encoded
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+                });
+            assert_eq!(hash, c_hash, "meta {meta}");
+
+            let mut decoded = vec![0; input.len()];
+            let dbytes = decompress_block_with_meta(BLOSC_CODEC_NDLZ, meta, &encoded, &mut decoded);
+            assert_eq!(dbytes, input.len() as i32);
+            assert_eq!(decoded, input);
+        }
+    }
+
+    #[cfg(feature = "plugin-ndlz")]
+    #[test]
+    fn ndlz_empty_blockshape_returns_zero_without_looping() {
+        for (rows, cols) in [(i32::MAX, 0i32), (0, i32::MAX), (0, 0)] {
+            let mut stream = vec![2u8];
+            stream.extend_from_slice(&rows.to_le_bytes());
+            stream.extend_from_slice(&cols.to_le_bytes());
+            stream.push(0);
+            let mut decoded = [7u8; 64];
+            for meta in [4, 8] {
+                assert_eq!(
+                    decompress_block_with_meta(BLOSC_CODEC_NDLZ, meta, &stream, &mut decoded),
+                    0
+                );
+            }
+            assert_eq!(decoded, [7u8; 64]);
+        }
     }
 
     #[cfg(feature = "plugin-ndlz")]

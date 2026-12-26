@@ -22,55 +22,8 @@ use crate::header::ChunkHeader;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
-#[cfg(feature = "_ffi")]
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-
-#[cfg(feature = "_ffi")]
-#[repr(C)]
-struct Blosc2DParamsFfi {
-    nthreads: i16,
-    schunk: *mut c_void,
-    postfilter: *mut c_void,
-    postparams: *mut c_void,
-    typesize: i32,
-}
-
-#[cfg(feature = "_ffi")]
-unsafe extern "C" {
-    #[link_name = "blosc2_decompress"]
-    fn c_blosc2_decompress(
-        src: *const c_void,
-        srcsize: i32,
-        dest: *mut c_void,
-        destsize: i32,
-    ) -> i32;
-    #[link_name = "blosc2_create_dctx"]
-    fn c_blosc2_create_dctx(dparams: Blosc2DParamsFfi) -> *mut c_void;
-    #[link_name = "blosc2_free_ctx"]
-    fn c_blosc2_free_ctx(context: *mut c_void);
-    #[link_name = "blosc2_vldecompress_ctx"]
-    fn c_blosc2_vldecompress_ctx(
-        context: *mut c_void,
-        src: *const c_void,
-        srcsize: i32,
-        dests: *mut *mut c_void,
-        destsizes: *mut i32,
-        maxblocks: i32,
-    ) -> i32;
-    #[link_name = "blosc2_vldecompress_block_ctx"]
-    fn c_blosc2_vldecompress_block_ctx(
-        context: *mut c_void,
-        src: *const c_void,
-        srcsize: i32,
-        nblock: i32,
-        dest: *mut *mut u8,
-        destsize: *mut i32,
-    ) -> i32;
-    fn free(ptr: *mut c_void);
-}
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Process-wide default codec used by the Blosc1 API (`blosc1_compress`).
 /// Mirrors C-Blosc2's signed `g_compressor` state, including the historical
@@ -89,71 +42,132 @@ static GLOBAL_NTHREADS: AtomicI16 = AtomicI16::new(1);
 /// Whether to prepend a delta filter in the Blosc1 API pipeline. Mirrors `g_delta`.
 static GLOBAL_DELTA: AtomicBool = AtomicBool::new(false);
 
-static THREAD_POOLS: OnceLock<Mutex<HashMap<i16, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+/// Worker pools with their thread count, the most recently used one last.
+type ThreadPools = Vec<(i16, Arc<rayon::ThreadPool>)>;
+
+static THREAD_POOLS: Mutex<ThreadPools> = Mutex::new(Vec::new());
+/// Cached pools keep their idle threads, so only a few are worth keeping.
+const MAX_CACHED_THREAD_POOLS: usize = 4;
 const MEMCPY_PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
 const MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD: usize = 2 * 1024 * 1024;
 
 type CompressScratch = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
 thread_local! {
+    static IS_LIBRARY_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DECOMPRESS_SCRATCH: RefCell<(Vec<u8>, Vec<u8>)> =
         const { RefCell::new((Vec::new(), Vec::new())) };
     static COMPRESS_SCRATCH: RefCell<CompressScratch> =
         const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
 }
 
-/// Access the lazily-initialized map of cached rayon thread pools keyed by thread count.
-fn thread_pools() -> &'static Mutex<HashMap<i16, Arc<rayon::ThreadPool>>> {
-    THREAD_POOLS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Whether this thread belongs to one of the thread pools of this crate.
+pub(crate) fn is_library_worker() -> bool {
+    IS_LIBRARY_WORKER.get()
+}
+
+fn lock_thread_pools(cache: &Mutex<ThreadPools>) -> MutexGuard<'_, ThreadPools> {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub(crate) fn free_cached_resources() {
-    if let Some(pools) = THREAD_POOLS.get() {
-        pools
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
+    lock_thread_pools(&THREAD_POOLS).clear();
+}
+
+/// Look up the pool with `nthreads` threads and mark it as the most recently used one.
+fn cached_thread_pool(cache: &Mutex<ThreadPools>, nthreads: i16) -> Option<Arc<rayon::ThreadPool>> {
+    let mut pools = lock_thread_pools(cache);
+    let idx = pools.iter().position(|(count, _)| *count == nthreads)?;
+    pools[idx..].rotate_left(1);
+    pools.last().map(|(_, pool)| Arc::clone(pool))
 }
 
 /// Return a cached rayon thread pool sized for `nthreads`, or `None` when serial execution suffices.
-fn thread_pool_for(nthreads: i16) -> Option<Arc<rayon::ThreadPool>> {
+fn thread_pool_from(cache: &Mutex<ThreadPools>, nthreads: i16) -> Option<Arc<rayon::ThreadPool>> {
     if nthreads <= 1 {
         return None;
     }
 
-    {
-        let pools = thread_pools()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(pool) = pools.get(&nthreads) {
-            return Some(Arc::clone(pool));
-        }
+    if let Some(pool) = cached_thread_pool(cache, nthreads) {
+        return Some(pool);
     }
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(nthreads as usize)
+        .start_handler(|_| IS_LIBRARY_WORKER.set(true))
         .build()
         .ok()
         .map(Arc::new)?;
 
-    let mut pools = thread_pools()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = pools.entry(nthreads).or_insert_with(|| Arc::clone(&pool));
-    Some(Arc::clone(entry))
+    let mut pools = lock_thread_pools(cache);
+    // Another thread may have added the same pool in the meantime.
+    if let Some((_, pool)) = pools.iter().find(|(count, _)| *count == nthreads) {
+        return Some(Arc::clone(pool));
+    }
+    if pools.len() >= MAX_CACHED_THREAD_POOLS {
+        // Callers still using it hold their own reference, and dropping the last one
+        // does not wait for the threads.
+        pools.remove(0);
+    }
+    pools.push((nthreads, Arc::clone(&pool)));
+    Some(pool)
 }
 
-fn effective_nthreads(requested: i16, jobs: usize) -> i16 {
-    if requested <= 1 || jobs <= 1 {
+/// Number of threads that a call asking for `requested` of them may use.
+///
+/// Always 1 on a rayon worker thread, whoever owns its pool: a worker that waits for
+/// another pool steals further jobs of its own pool meanwhile. If those end up here
+/// again, the calls nest on one stack until it overflows.
+fn usable_nthreads(requested: i16) -> i16 {
+    if requested <= 1 || rayon::current_thread_index().is_some() {
         return 1;
     }
-    let available = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(jobs);
-    requested
-        .min(jobs.min(available).min(i16::MAX as usize) as i16)
-        .max(1)
+    let available = std::thread::available_parallelism().map_or(usize::MAX, usize::from);
+    requested.min(available.min(i16::MAX as usize) as i16)
+}
+
+/// Number of threads worth using for `jobs` independent jobs.
+fn effective_nthreads(requested: i16, jobs: usize) -> i16 {
+    if jobs <= 1 {
+        return 1;
+    }
+    usable_nthreads(requested).min(jobs.min(i16::MAX as usize) as i16)
+}
+
+/// Pool and number of threads worth using for `jobs` independent jobs, or `None` when
+/// the caller has to run them serially.
+///
+/// The pool can have more threads than that. For one `requested` there are only four pool
+/// sizes, which fit in the cache, so calls with varying numbers of jobs do not keep
+/// starting new pools; waking a few jobs in a much larger pool would be slower. The pool
+/// never has more than `requested` threads, so its thread indices are valid `tid`s for
+/// callbacks.
+pub(crate) fn thread_pool_for_jobs(
+    requested: i16,
+    jobs: usize,
+) -> Option<(Arc<rayon::ThreadPool>, i16)> {
+    thread_pool_for_jobs_from(&THREAD_POOLS, requested, jobs)
+}
+
+fn thread_pool_for_jobs_from(
+    cache: &Mutex<ThreadPools>,
+    requested: i16,
+    jobs: usize,
+) -> Option<(Arc<rayon::ThreadPool>, i16)> {
+    if jobs <= 1 {
+        return None;
+    }
+    let usable = usable_nthreads(requested);
+    let threads = usable.min(jobs.min(i16::MAX as usize) as i16);
+    let size = usable.min(match jobs {
+        0..=4 => 4,
+        5..=8 => 8,
+        9..=16 => 16,
+        _ => i16::MAX,
+    });
+    Some((thread_pool_from(cache, size)?, threads))
 }
 
 fn memcpy_parallel_threads(nbytes: usize, requested: i16) -> i16 {
@@ -609,6 +623,9 @@ fn apply_blosc_decompress_env_overrides() -> Result<i16, &'static str> {
 /// A prefilter runs once per block, ahead of the standard filter pipeline,
 /// and writes its transformed output into `output`. Returning a non-zero
 /// status aborts compression unless `output_is_disposable` is set.
+///
+/// All blocks run once more when compression starts over, which happens when the
+/// chunk ends up stored uncompressed or no dictionary could be made for it.
 #[derive(Debug)]
 pub struct PrefilterParams<'a> {
     /// Opaque user-supplied data passed back into the callback.
@@ -664,17 +681,6 @@ pub type PrefilterFn = for<'a> fn(&mut PrefilterParams<'a>) -> i32;
 /// Function pointer type for a postfilter callback. A return of `0` indicates success.
 pub type PostfilterFn = for<'a> fn(&mut PostfilterParams<'a>) -> i32;
 
-/// Run `op` on the cached rayon thread pool for `nthreads`; falls back to serial execution when `nthreads <= 1`.
-pub(crate) fn with_thread_pool<T: Send>(nthreads: i16, op: impl FnOnce() -> T + Send) -> T {
-    if nthreads <= 1 {
-        return op();
-    }
-    match thread_pool_for(nthreads) {
-        Some(pool) => pool.install(op),
-        None => op(),
-    }
-}
-
 /// Grow `buf` to exactly `len`, zero-filling any new bytes.
 #[inline]
 fn ensure_scratch_len(buf: &mut Vec<u8>, len: usize) {
@@ -724,13 +730,14 @@ fn decompression_output_buffer(len: usize, zeroed: bool) -> Result<Vec<u8>, &'st
 
 /// Borrow two thread-local scratch buffers of `blocksize` bytes for the duration of `f`.
 fn with_decompress_scratch<T>(blocksize: usize, f: impl FnOnce(&mut [u8], &mut [u8]) -> T) -> T {
-    DECOMPRESS_SCRATCH.with(|scratch| {
-        let mut scratch = scratch.borrow_mut();
-        ensure_scratch_len(&mut scratch.0, blocksize);
-        ensure_scratch_len(&mut scratch.1, blocksize);
-        let (scratch1, scratch2) = &mut *scratch;
-        f(&mut scratch1[..blocksize], &mut scratch2[..blocksize])
-    })
+    // Take the buffers out instead of holding a borrow while `f` runs: user callbacks
+    // (and rayon work stealing) may re-enter this function on the same thread.
+    let (mut scratch1, mut scratch2) = DECOMPRESS_SCRATCH.take();
+    ensure_scratch_len(&mut scratch1, blocksize);
+    ensure_scratch_len(&mut scratch2, blocksize);
+    let result = f(&mut scratch1[..blocksize], &mut scratch2[..blocksize]);
+    DECOMPRESS_SCRATCH.set((scratch1, scratch2));
+    result
 }
 
 /// Borrow thread-local compression scratch buffers for the duration of `f`.
@@ -741,13 +748,13 @@ fn with_compress_scratch<T>(
     blocksize: usize,
     f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>, &mut Vec<u8>, &mut Vec<u8>) -> T,
 ) -> T {
-    COMPRESS_SCRATCH.with(|scratch| {
-        let mut scratch = scratch.borrow_mut();
-        let (buf1, buf2, compress_buf, prefilter_buf) = &mut *scratch;
-        let min_compress_buf = blocksize + (blocksize / 255) + 64;
-        ensure_scratch_len_uninit(compress_buf, min_compress_buf);
-        f(buf1, buf2, compress_buf, prefilter_buf)
-    })
+    // Taken out rather than borrowed; see `with_decompress_scratch`.
+    let (mut buf1, mut buf2, mut compress_buf, mut prefilter_buf) = COMPRESS_SCRATCH.take();
+    let min_compress_buf = blocksize + (blocksize / 255) + 64;
+    ensure_scratch_len_uninit(&mut compress_buf, min_compress_buf);
+    let result = f(&mut buf1, &mut buf2, &mut compress_buf, &mut prefilter_buf);
+    COMPRESS_SCRATCH.set((buf1, buf2, compress_buf, prefilter_buf));
+    result
 }
 
 /// Compression parameters.
@@ -772,6 +779,9 @@ pub struct CParams {
     /// Train and embed a per-chunk codec dictionary when supported.
     pub use_dict: bool,
     /// Number of worker threads for block-parallel compression.
+    ///
+    /// Has no effect on a rayon worker thread, such as inside a `par_iter` or a
+    /// `ThreadPool::install`: the calling thread then does all the work.
     pub nthreads: i16,
     /// Logical super-chunk index exposed to prefilter callbacks. `-1` means standalone chunk.
     pub nchunk: i64,
@@ -828,8 +838,14 @@ pub fn blosc2_get_blosc2_cparams_defaults() -> CParams {
 #[derive(Debug, Clone)]
 pub struct DParams {
     /// Number of worker threads for block-parallel decompression.
+    ///
+    /// Has no effect on a rayon worker thread, such as inside a `par_iter` or a
+    /// `ThreadPool::install`: the calling thread then does all the work.
     pub nthreads: i16,
     /// Optional postfilter hook applied after the backward filter pipeline.
+    ///
+    /// Partial writes, such as [`Schunk::set_slice`](crate::schunk::Schunk::set_slice),
+    /// may read the rest of a chunk through the postfilter and store the result, as C does.
     pub postfilter: Option<PostfilterFn>,
     /// User data pointer exposed to `postfilter`.
     pub postfilter_user_data: usize,
@@ -886,10 +902,44 @@ fn filter_cparams_context(cparams: &CParams, blocksize: i32) -> filters::FilterC
     }
 }
 
+/// Whether decoding `chunk` runs no user-registered codec or filter.
+pub(crate) fn chunk_uses_only_builtin_codecs_and_filters(chunk: &[u8]) -> bool {
+    ChunkHeader::read(chunk).is_ok_and(|header| {
+        supported_core_or_static_codec(header.compcode())
+            && header.filters.iter().all(|&filter| {
+                matches!(
+                    filter,
+                    BLOSC_NOFILTER
+                        | BLOSC_SHUFFLE
+                        | BLOSC_BITSHUFFLE
+                        | BLOSC_DELTA
+                        | BLOSC_TRUNC_PREC
+                ) || filters::is_static_global_filter_enabled(filter)
+            })
+    })
+}
+
+/// Set the typesize for decoding a chunk to the one in its header, as C does.
+///
+/// A header cannot hold typesizes above 255 and stores 1 instead. The schunk
+/// typesize is then kept, because BYTEDELTA needs it (see
+/// [`schunk_filter_typesize`]); everything that is exposed to callbacks goes
+/// through [`normalized_typesize`].
+fn set_chunk_dparams_typesize(dparams: &mut DParams, header: &ChunkHeader) {
+    if header.typesize != 1 || schunk_filter_typesize(dparams.schunk, dparams.typesize).is_none() {
+        dparams.typesize = i32::from(header.typesize);
+    }
+}
+
+/// Typesize of the owning schunk when it differs from the capped chunk typesize.
+fn schunk_filter_typesize(schunk: usize, typesize: i32) -> Option<usize> {
+    (schunk != 0 && typesize > BLOSC_MAX_TYPESIZE as i32).then_some(typesize as usize)
+}
+
 fn filter_dparams_context(dparams: &DParams) -> filters::FilterDParamsContext {
     filters::FilterDParamsContext {
         nthreads: dparams.nthreads,
-        typesize: dparams.typesize,
+        typesize: normalized_typesize(dparams.typesize),
         nchunk: dparams.nchunk,
         user_data: dparams.postfilter_user_data,
         postparams: dparams.postfilter_user_data,
@@ -918,7 +968,7 @@ fn codec_cparams_context(cparams: &CParams, blocksize: i32) -> codecs::CodecCPar
 fn codec_dparams_context(dparams: &DParams) -> codecs::CodecDParamsContext {
     codecs::CodecDParamsContext {
         nthreads: dparams.nthreads,
-        typesize: dparams.typesize,
+        typesize: normalized_typesize(dparams.typesize),
         nchunk: dparams.nchunk,
         user_data: 0,
     }
@@ -1468,20 +1518,22 @@ pub fn blosc2_vldecompress_ctx_c(
     if !header.vl_blocks() {
         return blosc2_error_code("Chunk does not use VL-blocks");
     }
-    if let Err(err) = validate_vl_layout(chunk, &header) {
-        return blosc2_error_code(err);
-    }
+    let max_bsize = match validate_vl_layout(chunk, &header) {
+        Ok(max_bsize) => max_bsize,
+        Err(err) => return blosc2_error_code(err),
+    };
     let count = header.blocksize as usize;
     if count > nblocks {
         return BLOSC2_ERROR_INVALID_PARAM;
     }
-    let dparams = ctx.dparams();
+    let mut dparams = ctx.dparams();
+    set_chunk_dparams_typesize(&mut dparams, &header);
     let maskout = match validated_block_maskout(&dparams, count) {
         Ok(maskout) => maskout,
         Err(err) => return blosc2_error_code(err),
     };
     for idx in 0..count {
-        let block_size = match vl_block_uncompressed_size(chunk, idx) {
+        let block_size = match vl_block_nbytes(chunk, &header, idx) {
             Ok(size) => size,
             Err(err) => return blosc2_error_code(err),
         };
@@ -1497,7 +1549,7 @@ pub fn blosc2_vldecompress_ctx_c(
             // claims only size parity and returns deterministic zeroes.
             continue;
         }
-        match decompress_vl_block_with_dparams(chunk, idx, &dparams) {
+        match decompress_validated_vl_block(chunk, &header, max_bsize, idx, &dparams) {
             Ok(block) => {
                 blocks[idx] = block;
             }
@@ -1643,7 +1695,19 @@ fn should_split(
         && (blocksize / typesize) >= min_buffersize
 }
 
-/// Compute the automatic blocksize (stune algorithm).
+/// Blocksize for a new chunk of `nbytes` bytes. Fails if an explicit blocksize leads to
+/// blocks that no decoder accepts (C only notices that when decompressing).
+pub(crate) fn checked_blocksize(cparams: &CParams, nbytes: i32) -> Result<i32, &'static str> {
+    let blocksize = compute_blocksize(cparams, nbytes);
+    if blocksize > BLOSC2_MAXBLOCKSIZE as i32 {
+        return Err("Blocksize too large");
+    }
+    Ok(blocksize)
+}
+
+/// Compute the automatic blocksize (stune algorithm), or clip an explicit one to `nbytes`.
+///
+/// Automatic blocksizes are at most 4 MiB, far below `BLOSC2_MAXBLOCKSIZE`.
 pub(crate) fn compute_blocksize(cparams: &CParams, nbytes: i32) -> i32 {
     let clevel = cparams.clevel as i32;
     let typesize = cparams.typesize;
@@ -2062,10 +2126,36 @@ fn read_cbuffer_query_header(chunk: &[u8]) -> Result<ChunkHeader, &'static str> 
     Ok(header)
 }
 
+/// Facts established by the layout validation, so that decoding many blocks does
+/// not have to scan the block-offset table again for each of them.
+struct ChunkLayout {
+    /// End of each block's compressed payload; empty for chunks without a regular block table.
+    block_limits: Vec<usize>,
+    /// Largest uncompressed VL-block size; 0 for chunks without VL-blocks.
+    max_vl_block_nbytes: usize,
+}
+
+/// Validate the block-offset table of any chunk before decoding it.
+fn validate_chunk_layout(chunk: &[u8], header: &ChunkHeader) -> Result<ChunkLayout, &'static str> {
+    if header.vl_blocks() {
+        Ok(ChunkLayout {
+            block_limits: Vec::new(),
+            max_vl_block_nbytes: validate_vl_layout(chunk, header)?,
+        })
+    } else {
+        Ok(ChunkLayout {
+            block_limits: validate_block_layout(chunk, header)?,
+            max_vl_block_nbytes: 0,
+        })
+    }
+}
+
 /// Validate the VL-block offset table and stored uncompressed sizes before decoding.
-fn validate_vl_layout(chunk: &[u8], header: &ChunkHeader) -> Result<(), &'static str> {
+///
+/// Returns the largest uncompressed block size.
+fn validate_vl_layout(chunk: &[u8], header: &ChunkHeader) -> Result<usize, &'static str> {
     if !header.vl_blocks() {
-        return Ok(());
+        return Ok(0);
     }
 
     let nblocks = header.blocksize as usize;
@@ -2086,32 +2176,41 @@ fn validate_vl_layout(chunk: &[u8], header: &ChunkHeader) -> Result<(), &'static
     let min_block_start = table_end
         .checked_add(dict.map_or(0, |dict| 4 + dict.len()))
         .ok_or("Invalid dictionary size")?;
-    let mut total_nbytes = 0usize;
-    let mut previous = min_block_start;
-
-    for idx in 0..nblocks {
+    let read_start = |idx: usize| -> Result<usize, &'static str> {
         let bstart_pos = header_len + idx * 4;
-        let src_pos_i32 = i32::from_le_bytes(chunk[bstart_pos..bstart_pos + 4].try_into().unwrap());
-        if src_pos_i32 < 0 {
-            return Err("Invalid negative block offset");
-        }
-        let src_pos = src_pos_i32 as usize;
-        if src_pos < min_block_start || (idx > 0 && src_pos <= previous) || src_pos > chunk_limit {
+        let start = i32::from_le_bytes(chunk[bstart_pos..bstart_pos + 4].try_into().unwrap());
+        let start = usize::try_from(start).map_err(|_| "Invalid negative block offset")?;
+        if start < min_block_start || start > chunk_limit {
             return Err("Invalid VL-block offset");
         }
-        previous = src_pos;
+        Ok(start)
+    };
+    let mut total_nbytes = 0usize;
+    let mut max_nbytes = 0usize;
+    let mut next = read_start(0)?;
 
-        let block_limit = compressed_block_limit(chunk, header, src_pos, nblocks)?;
+    for idx in 0..nblocks {
+        let src_pos = next;
+        // Offsets are strictly increasing, so the next one ends this block.
+        next = if idx + 1 < nblocks {
+            read_start(idx + 1)?
+        } else {
+            chunk_limit
+        };
+        if idx + 1 < nblocks && next <= src_pos {
+            return Err("Invalid VL-block offset");
+        }
         let size_end = src_pos
             .checked_add(4)
             .ok_or("Invalid VL-block size offset")?;
-        if size_end > block_limit {
+        if size_end > next {
             return Err("Chunk truncated reading VL-block size");
         }
         let bsize = i32::from_le_bytes(chunk[src_pos..size_end].try_into().unwrap());
         if bsize <= 0 {
             return Err("Invalid VL-block size");
         }
+        max_nbytes = max_nbytes.max(bsize as usize);
         total_nbytes = total_nbytes
             .checked_add(bsize as usize)
             .ok_or("Invalid VL-block sizes")?;
@@ -2120,13 +2219,16 @@ fn validate_vl_layout(chunk: &[u8], header: &ChunkHeader) -> Result<(), &'static
     if total_nbytes != header.nbytes as usize {
         return Err("VL-block sizes do not add up to chunk nbytes");
     }
-    Ok(())
+    Ok(max_nbytes)
 }
 
 /// Validate the regular Blosc block offset table before block decode.
-fn validate_block_layout(chunk: &[u8], header: &ChunkHeader) -> Result<(), &'static str> {
+///
+/// Returns the end of each block's payload, i.e. what [`compressed_block_limit`]
+/// computes for a single block. Empty for chunks without a regular block table.
+fn validate_block_layout(chunk: &[u8], header: &ChunkHeader) -> Result<Vec<usize>, &'static str> {
     if header.vl_blocks() || header.memcpyed() || header.special_type() != BLOSC2_NO_SPECIAL {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let nblocks = header.nblocks();
@@ -2143,7 +2245,7 @@ fn validate_block_layout(chunk: &[u8], header: &ChunkHeader) -> Result<(), &'sta
     let min_block_start = table_end
         .checked_add(dict.map_or(0, |dict| 4 + dict.len()))
         .ok_or("Invalid dictionary size")?;
-    let mut starts = Vec::with_capacity(nblocks);
+    let mut starts = Vec::with_capacity(nblocks + 1);
     for idx in 0..nblocks {
         let bstart_pos = header_len + idx * 4;
         let src_pos_i32 = i32::from_le_bytes(chunk[bstart_pos..bstart_pos + 4].try_into().unwrap());
@@ -2156,11 +2258,23 @@ fn validate_block_layout(chunk: &[u8], header: &ChunkHeader) -> Result<(), &'sta
         }
         starts.push(src_pos);
     }
-    starts.sort_unstable();
-    if starts.windows(2).any(|pair| pair[0] == pair[1]) {
+    if starts.windows(2).all(|pair| pair[0] < pair[1]) {
+        // The usual case: blocks are stored in order, so each one ends where the next starts.
+        starts.push(chunk_limit);
+        starts.remove(0);
+        return Ok(starts);
+    }
+    // Multithreaded C compression may store the blocks in any order.
+    let mut sorted = starts.clone();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err("Duplicate block offset");
     }
-    Ok(())
+    for start in &mut starts {
+        let next = sorted.partition_point(|pos| *pos <= *start);
+        *start = sorted.get(next).copied().unwrap_or(chunk_limit);
+    }
+    Ok(starts)
 }
 
 /// Number of independent sub-streams a block is split into for compression (`typesize` when splitting, otherwise `1`).
@@ -2210,6 +2324,8 @@ fn stored_block_len(dont_split: bool, is_leftover: bool, typesize: usize, bsize:
 
 /// Compute the upper byte bound for the compressed-block payload starting at `src_pos`
 /// by finding the next non-overlapping block start in the block-offset table.
+///
+/// This scans the whole table; use the limits from [`validate_block_layout`] for many blocks.
 fn compressed_block_limit(
     chunk: &[u8],
     header: &ChunkHeader,
@@ -2279,14 +2395,11 @@ fn maybe_memcpy_fallback_for_budget(
     flags: u8,
     blocksize: usize,
     output_limit: Option<usize>,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, &'static str> {
     if output_limit.is_some_and(|limit| limit < BLOSC_EXTENDED_HEADER_LENGTH + src.len()) {
-        return None;
+        return Ok(None);
     }
-    if cparams.clevel != 0 && cparams.use_dict {
-        return None;
-    }
-    prefiltered_memcpy_chunk_with_flags(src, cparams, blocksize, flags | BLOSC_MEMCPYED).ok()
+    prefiltered_memcpy_chunk_with_flags(src, cparams, blocksize, flags | BLOSC_MEMCPYED).map(Some)
 }
 
 pub(crate) fn memcpy_chunk(src: &[u8], cparams: &CParams, blocksize: usize) -> Vec<u8> {
@@ -2331,7 +2444,7 @@ fn special_chunk(
     repeated_value: Option<&[u8]>,
 ) -> Result<Vec<u8>, &'static str> {
     let cparams = CParams {
-        typesize: typesize as i32,
+        typesize: i32::try_from(typesize).map_err(|_| "Invalid typesize")?,
         ..Default::default()
     };
     special_chunk_with_cparams_raw(special_type, nbytes, &cparams, repeated_value, false)
@@ -2406,7 +2519,7 @@ fn special_chunk_with_cparams_raw(
             .checked_add(value.len())
             .ok_or("Invalid special value size")?;
     }
-    let blocksize = compute_blocksize(&cparams, nbytes as i32);
+    let blocksize = checked_blocksize(&cparams, nbytes as i32)?;
     let mut chunk = vec![0u8; cbytes];
     let header = ChunkHeader {
         version: BLOSC2_VERSION_FORMAT_STABLE,
@@ -2702,6 +2815,7 @@ fn prefiltered_memcpy_chunk_with_flags(
             &mut scratch,
             0,
             false,
+            None,
         )?
         .expect("prefilter was checked above");
         if prefiltered.data.len() != block.len() {
@@ -2938,44 +3052,41 @@ fn apply_postfilter_to_blocks(
         return Err("Invalid blocksize");
     }
     let nblocks = nbytes.div_ceil(blocksize);
-    if dparams.nthreads > 1 && nblocks > 1 {
-        let threads = effective_nthreads(dparams.nthreads, nblocks);
+    if let Some((pool, threads)) = thread_pool_for_jobs(dparams.nthreads, nblocks) {
         let next_block = AtomicUsize::new(0);
         let dest_addr = dest.as_mut_ptr() as usize;
         let first_err = Mutex::new(None::<&'static str>);
-        with_thread_pool(threads, || {
-            rayon::scope(|scope| {
-                for _ in 0..threads as usize {
-                    let next_block = &next_block;
-                    let first_err = &first_err;
-                    scope.spawn(move |_| loop {
-                        let block_idx = next_block.fetch_add(1, Ordering::Relaxed);
-                        if block_idx >= nblocks {
-                            break;
+        pool.in_place_scope(|scope| {
+            for _ in 0..threads as usize {
+                let next_block = &next_block;
+                let first_err = &first_err;
+                scope.spawn(move |_| loop {
+                    let block_idx = next_block.fetch_add(1, Ordering::Relaxed);
+                    if block_idx >= nblocks {
+                        break;
+                    }
+                    let block_start = block_idx * blocksize;
+                    let block_end = (block_start + blocksize).min(nbytes);
+                    let bsize = block_end - block_start;
+                    let block = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (dest_addr as *mut u8).add(block_start),
+                            bsize,
+                        )
+                    };
+                    let input = block.to_vec();
+                    let tid = rayon::current_thread_index().unwrap_or(0) as i32;
+                    if let Err(err) =
+                        apply_postfilter(dparams, &input, block, block_start, block_idx, tid)
+                    {
+                        let mut slot = first_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(err);
                         }
-                        let block_start = block_idx * blocksize;
-                        let block_end = (block_start + blocksize).min(nbytes);
-                        let bsize = block_end - block_start;
-                        let block = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                (dest_addr as *mut u8).add(block_start),
-                                bsize,
-                            )
-                        };
-                        let input = block.to_vec();
-                        let tid = rayon::current_thread_index().unwrap_or(0) as i32;
-                        if let Err(err) =
-                            apply_postfilter(dparams, &input, block, block_start, block_idx, tid)
-                        {
-                            let mut slot = first_err.lock().unwrap();
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
-                            break;
-                        }
-                    });
-                }
-            });
+                        break;
+                    }
+                });
+            }
         });
         if let Some(err) = *first_err.lock().unwrap() {
             return Err(err);
@@ -3046,12 +3157,14 @@ fn get_run(data: &[u8]) -> Option<u8> {
 fn compress_block_with_scratch(
     src: &[u8],
     block_data: &[u8],
+    delta_ref: Option<DeltaReference<'_>>,
     block_start: usize,
     blocksize: usize,
     is_leftover: bool,
     cparams: &CParams,
     dont_split: bool,
     typesize: usize,
+    schunk_typesize: Option<usize>,
     buf1: &mut Vec<u8>,
     buf2: &mut Vec<u8>,
     compress_buf: &mut Vec<u8>,
@@ -3089,6 +3202,7 @@ fn compress_block_with_scratch(
         prefilter_buf,
         tid,
         true,
+        delta_ref,
     )? {
         skip_filters = filtered.skip_filters;
         force_zero_run = filtered.force_zero_run;
@@ -3155,13 +3269,8 @@ fn compress_block_with_scratch(
     }
 
     // Apply forward filter pipeline
-    let delta_ref_storage = if block_start == 0 {
-        None
-    } else {
-        delta_reference_block(src, cparams, blocksize, tid)?
-    };
     let filter_cparams = filter_cparams_context(cparams, blocksize as i32);
-    let filtered_buf = filters::apply_filter_pipeline_for_compression_with_context(
+    let filtered_buf = filters::apply_filter_pipeline_for_compression_with_schunk_typesize(
         block_data,
         &mut buf1[..bsize],
         &mut buf2[..bsize],
@@ -3169,7 +3278,7 @@ fn compress_block_with_scratch(
         &cparams.filters_meta,
         typesize,
         block_start,
-        delta_ref_storage,
+        delta_ref.map(|delta_ref| delta_ref.data),
         Some(filters::FilterPipelineContext {
             cparams: Some(&filter_cparams),
             dparams: None,
@@ -3184,6 +3293,7 @@ fn compress_block_with_scratch(
             b2nd_metalayer: cparams.b2nd_metalayer.as_deref(),
             user_data: cparams.prefilter_user_data,
         }),
+        schunk_typesize,
     );
     if filtered_buf == 0 {
         return Err("Filter pipeline failed");
@@ -3257,29 +3367,6 @@ fn active_filter_count(filters: &[u8; BLOSC2_MAX_FILTERS]) -> usize {
         .count()
 }
 
-fn c_source_write_active_ordinal(cparams: &CParams) -> Option<usize> {
-    if cparams.prefilter.is_some() {
-        return None;
-    }
-
-    let active = active_filter_count(&cparams.filters);
-    if active == 0 {
-        return None;
-    }
-
-    // C's apply_filter_pipeline_for_compression rotates three destinations: dest, tmp, and the
-    // original source pointer.
-    let prefilter_rotation = 0usize;
-    (1..=active)
-        .rev()
-        .find(|ordinal| (ordinal + prefilter_rotation) % 3 == 0)
-}
-
-fn c_forward_pipeline_writes_source(cparams: &CParams) -> bool {
-    delta_filter_slot(&cparams.filters).is_some()
-        && c_source_write_active_ordinal(cparams).is_some()
-}
-
 fn c_raw_stream_decode_needs_memcpy_fallback(cparams: &CParams) -> bool {
     let Some(delta_slot) = delta_filter_slot(&cparams.filters) else {
         return false;
@@ -3291,36 +3378,35 @@ fn c_raw_stream_decode_needs_memcpy_fallback(cparams: &CParams) -> bool {
             .all(|&filter| filter == BLOSC_NOFILTER)
 }
 
-fn filter_prefix_through_active_ordinal(
-    filters: &[u8; BLOSC2_MAX_FILTERS],
-    ordinal: usize,
-) -> [u8; BLOSC2_MAX_FILTERS] {
-    let mut prefix = [BLOSC_NOFILTER; BLOSC2_MAX_FILTERS];
-    let mut active = 0usize;
-    for (idx, &filter) in filters.iter().enumerate() {
-        if filter == BLOSC_NOFILTER {
-            continue;
-        }
-        active += 1;
-        if active <= ordinal {
-            prefix[idx] = filter;
-        } else {
-            break;
-        }
-    }
-    prefix
+/// Reference data that DELTA encodes the blocks after the first one against.
+#[derive(Clone, Copy)]
+struct DeltaReference<'a> {
+    data: &'a [u8],
+    /// Set when `data` is the prefiltered block 0: whether the prefilter discarded it.
+    prefilter_discarded: Option<bool>,
 }
 
+/// Get the reference data for DELTA, or `None` if there is nothing to encode against it.
+///
+/// The decoder uses its decoded block 0, so with a prefilter this has to be the
+/// prefiltered block. (C takes the raw source, and such chunks decode to wrong data.)
+/// `scratch` holds that block; `apply_prefilter` then takes it from here, so that the
+/// prefilter does not run twice for it.
 fn delta_reference_block<'a>(
     src: &'a [u8],
     cparams: &CParams,
-    _blocksize: usize,
-    _tid: i32,
-) -> Result<Option<&'a [u8]>, &'static str> {
-    if delta_filter_slot(&cparams.filters).is_none() {
+    blocksize: usize,
+    scratch: &'a mut Vec<u8>,
+) -> Result<Option<DeltaReference<'a>>, &'static str> {
+    if src.len() <= blocksize || delta_filter_slot(&cparams.filters).is_none() {
         return Ok(None);
     }
-    Ok(Some(src))
+    let block = &src[..blocksize];
+    let block0 = apply_prefilter(cparams, block, 0, blocksize, scratch, 0, false, None)?;
+    Ok(Some(DeltaReference {
+        data: block0.as_ref().map_or(src, |block0| block0.data),
+        prefilter_discarded: block0.map(|block0| block0.skip_filters),
+    }))
 }
 
 struct PrefilteredBlock<'a> {
@@ -3331,6 +3417,8 @@ struct PrefilteredBlock<'a> {
 
 /// Invoke the optional prefilter for one block.
 /// Returns `Ok(Some(transformed))` when a prefilter ran, or `Ok(None)` when no prefilter is configured.
+/// Block 0 comes from `delta_ref` when that already holds it.
+#[allow(clippy::too_many_arguments)]
 fn apply_prefilter<'a>(
     cparams: &CParams,
     block: &'a [u8],
@@ -3339,10 +3427,23 @@ fn apply_prefilter<'a>(
     scratch: &'a mut Vec<u8>,
     tid: i32,
     simulate_disposable_zero: bool,
+    delta_ref: Option<DeltaReference<'a>>,
 ) -> Result<Option<PrefilteredBlock<'a>>, &'static str> {
     let Some(prefilter) = cparams.prefilter else {
         return Ok(None);
     };
+    let force_zero_run = |discarded: bool| {
+        cparams.prefilter_output_is_disposable && (discarded || simulate_disposable_zero)
+    };
+    if let (0, Some(block0)) = (block_start, delta_ref) {
+        if let Some(discarded) = block0.prefilter_discarded {
+            return Ok(Some(PrefilteredBlock {
+                data: block0.data,
+                skip_filters: discarded,
+                force_zero_run: force_zero_run(discarded),
+            }));
+        }
+    }
 
     let output_typesize = if cparams.prefilter_output_typesize > 0 {
         cparams.prefilter_output_typesize
@@ -3388,8 +3489,7 @@ fn apply_prefilter<'a>(
     Ok(Some(PrefilteredBlock {
         data: &scratch[..output_size],
         skip_filters: discard_disposable,
-        force_zero_run: cparams.prefilter_output_is_disposable
-            && (discard_disposable || simulate_disposable_zero),
+        force_zero_run: force_zero_run(discard_disposable),
     }))
 }
 
@@ -3418,7 +3518,7 @@ fn apply_postfilter(
         input,
         output,
         size: input.len() as i32,
-        typesize: dparams.typesize,
+        typesize: normalized_typesize(dparams.typesize),
         offset: block_start as i32,
         nchunk: dparams.nchunk,
         nblock: block_idx as i32,
@@ -3518,6 +3618,12 @@ fn compress_pre_filtered_block_with_scratch(
                 &mut result[payload_pos..payload_pos + max_out],
             ),
             None => {
+                if !codecs::is_static_global_codec_enabled(cparams.compcode) {
+                    // Registered codecs are safe functions that may read their output
+                    // buffer, or claim more bytes than they wrote; the scratch buffer can
+                    // be uninitialized.
+                    result[payload_pos..payload_pos + max_out].fill(0);
+                }
                 let cparams_context = codec_cparams_context(cparams, blocksize as i32);
                 let codec_context = codecs::CodecCallbackContext {
                     compcode: cparams.compcode,
@@ -3597,27 +3703,18 @@ fn filtered_blocks_for_dict(
     blocksize: usize,
     nblocks: usize,
     typesize: usize,
+    schunk_typesize: Option<usize>,
     filters_are_noop: bool,
-    emulate_source_alias: bool,
+    delta_ref: Option<DeltaReference<'_>>,
 ) -> Result<Vec<Vec<u8>>, &'static str> {
     let single_shuffle = single_shuffle_filter(&cparams.filters, &cparams.filters_meta, typesize);
     let mut scratch: Vec<u8> = Vec::new();
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(nblocks);
     let mut prefilter_scratch: Vec<u8> = Vec::new();
-    let mut filter_source =
-        (emulate_source_alias && c_forward_pipeline_writes_source(cparams)).then(|| src.to_vec());
-    let source_write_ordinal = c_source_write_active_ordinal(cparams);
-    let mut source_write_buf1 = Vec::new();
-    let mut source_write_buf2 = Vec::new();
     for block_idx in 0..nblocks {
         let block_start = block_idx * blocksize;
         let block_end = (block_start + blocksize).min(src.len());
-        let block_storage = filter_source
-            .as_ref()
-            .map(|source| source[block_start..block_end].to_vec());
-        let block_data = block_storage
-            .as_deref()
-            .unwrap_or(&src[block_start..block_end]);
+        let block_data = &src[block_start..block_end];
         let mut skip_filters = false;
         let block_data = if let Some(filtered) = apply_prefilter(
             cparams,
@@ -3627,6 +3724,7 @@ fn filtered_blocks_for_dict(
             &mut prefilter_scratch,
             0,
             false,
+            delta_ref,
         )? {
             skip_filters = filtered.skip_filters;
             filtered.data
@@ -3634,7 +3732,8 @@ fn filtered_blocks_for_dict(
             block_data
         };
         let bsize = block_data.len();
-        if filters_are_noop || skip_filters {
+        // The decoder undoes DELTA for discarded (zero) blocks too.
+        if filters_are_noop || (skip_filters && delta_ref.is_none()) {
             out.push(block_data.to_vec());
             continue;
         }
@@ -3646,13 +3745,8 @@ fn filtered_blocks_for_dict(
         }
         let mut buf1 = vec![0u8; bsize];
         scratch.resize(bsize, 0);
-        let delta_ref_storage = if block_start == 0 {
-            None
-        } else {
-            delta_reference_block(src, cparams, blocksize, 0)?
-        };
         let filter_cparams = filter_cparams_context(cparams, blocksize as i32);
-        let fb = filters::apply_filter_pipeline_for_compression_with_context(
+        let fb = filters::apply_filter_pipeline_for_compression_with_schunk_typesize(
             block_data,
             &mut buf1,
             &mut scratch[..bsize],
@@ -3660,7 +3754,7 @@ fn filtered_blocks_for_dict(
             &cparams.filters_meta,
             typesize,
             block_start,
-            delta_ref_storage,
+            delta_ref.map(|delta_ref| delta_ref.data),
             Some(filters::FilterPipelineContext {
                 cparams: Some(&filter_cparams),
                 dparams: None,
@@ -3675,48 +3769,11 @@ fn filtered_blocks_for_dict(
                 b2nd_metalayer: cparams.b2nd_metalayer.as_deref(),
                 user_data: cparams.prefilter_user_data,
             }),
+            schunk_typesize,
         );
         match fb {
-            1 => {
-                if let Some(source) = filter_source.as_mut() {
-                    if let Some(ordinal) = source_write_ordinal {
-                        let source_write_data = source_alias_filtered_block(
-                            cparams,
-                            block_data,
-                            source,
-                            block_start,
-                            blocksize,
-                            bsize,
-                            typesize,
-                            ordinal,
-                            &mut source_write_buf1,
-                            &mut source_write_buf2,
-                        )?;
-                        source[block_start..block_start + bsize]
-                            .copy_from_slice(&source_write_data);
-                    }
-                }
-                out.push(buf1);
-            }
+            1 => out.push(buf1),
             2 => {
-                if let Some(source) = filter_source.as_mut() {
-                    if let Some(ordinal) = source_write_ordinal {
-                        let source_write_data = source_alias_filtered_block(
-                            cparams,
-                            block_data,
-                            source,
-                            block_start,
-                            blocksize,
-                            bsize,
-                            typesize,
-                            ordinal,
-                            &mut source_write_buf1,
-                            &mut source_write_buf2,
-                        )?;
-                        source[block_start..block_start + bsize]
-                            .copy_from_slice(&source_write_data);
-                    }
-                }
                 std::mem::swap(&mut buf1, &mut scratch);
                 buf1.truncate(bsize);
                 out.push(buf1);
@@ -3725,59 +3782,6 @@ fn filtered_blocks_for_dict(
         }
     }
     Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn source_alias_filtered_block(
-    cparams: &CParams,
-    block_data: &[u8],
-    source: &[u8],
-    block_start: usize,
-    blocksize: usize,
-    bsize: usize,
-    typesize: usize,
-    ordinal: usize,
-    buf1: &mut Vec<u8>,
-    buf2: &mut Vec<u8>,
-) -> Result<Vec<u8>, &'static str> {
-    let prefix_filters = filter_prefix_through_active_ordinal(&cparams.filters, ordinal);
-    ensure_scratch_len_uninit(buf1, bsize);
-    ensure_scratch_len_uninit(buf2, bsize);
-    let delta_ref_storage = if block_start == 0 {
-        None
-    } else {
-        delta_reference_block(source, cparams, blocksize, 0)?
-    };
-    let filter_cparams = filter_cparams_context(cparams, blocksize as i32);
-    let fb = filters::apply_filter_pipeline_for_compression_with_context(
-        block_data,
-        &mut buf1[..bsize],
-        &mut buf2[..bsize],
-        &prefix_filters,
-        &cparams.filters_meta,
-        typesize,
-        block_start,
-        delta_ref_storage,
-        Some(filters::FilterPipelineContext {
-            cparams: Some(&filter_cparams),
-            dparams: None,
-            chunk: filters::FilterChunkContext {
-                schunk: cparams.schunk,
-                nchunk: cparams.nchunk,
-                nblock: (block_start / blocksize) as i32,
-                block_offset: block_start,
-                blocksize,
-                bsize,
-            },
-            b2nd_metalayer: cparams.b2nd_metalayer.as_deref(),
-            user_data: cparams.prefilter_user_data,
-        }),
-    );
-    match fb {
-        1 => Ok(buf1[..bsize].to_vec()),
-        2 => Ok(buf2[..bsize].to_vec()),
-        _ => Err("Filter pipeline failed"),
-    }
 }
 
 /// Train a Zstd dictionary from the same sample window C feeds into
@@ -3911,6 +3915,7 @@ fn compress_chunk_with_output_limit(
     output_limit: Option<usize>,
 ) -> Result<Vec<u8>, &'static str> {
     validate_cparams(cparams, src.len())?;
+    let schunk_typesize = schunk_filter_typesize(cparams.schunk, cparams.typesize);
     let normalized_cparams = normalized_cparams(cparams);
     let cparams = &normalized_cparams;
     let nbytes = src.len() as i32;
@@ -3938,7 +3943,7 @@ fn compress_chunk_with_output_limit(
     }
 
     let typesize = cparams.typesize as usize;
-    let blocksize = compute_blocksize(cparams, nbytes) as usize;
+    let blocksize = checked_blocksize(cparams, nbytes)? as usize;
     let nblocks = (nbytes as usize).div_ceil(blocksize);
 
     let filter_flags = compute_filter_flags(&cparams.filters);
@@ -3962,9 +3967,12 @@ fn compress_chunk_with_output_limit(
 
     let header_len = BLOSC_EXTENDED_HEADER_LENGTH;
     let bstarts_len = nblocks * 4;
-    let c_mutates_filter_source = c_forward_pipeline_writes_source(cparams);
-    let use_parallel =
-        output_limit.is_none() && cparams.nthreads > 1 && nblocks > 1 && !c_mutates_filter_source;
+    // Deliberate difference from C: with DELTA and three or more active filters, C's
+    // `pipeline_forward` rotates the source buffer into the pipeline and overwrites it, so
+    // later blocks are encoded against a damaged delta reference and the chunk cannot be
+    // decoded by either library. Here the source stays intact, at the price of not being
+    // byte-equal to C's (broken) output: the chunk always decodes here, and in C too when
+    // DELTA is the first active filter (C's decoder is wrong for DELTA in later positions).
     let table_end = header_len
         .checked_add(bstarts_len)
         .ok_or("Invalid block table size")?;
@@ -3976,7 +3984,7 @@ fn compress_chunk_with_output_limit(
             header_fallback_flags,
             blocksize,
             output_limit,
-        ) {
+        )? {
             return Ok(memcpyed);
         }
         return Err(err);
@@ -3996,15 +4004,19 @@ fn compress_chunk_with_output_limit(
         return prefiltered_memcpy_chunk(src, cparams, blocksize);
     }
 
+    let mut delta_ref_scratch = Vec::new();
+    let delta_ref = delta_reference_block(src, cparams, blocksize, &mut delta_ref_scratch)?;
+
     if cparams.use_dict && codecs::codec_supports_dict(cparams.compcode) && cparams.clevel > 0 {
-        let training_blocks = filtered_blocks_for_dict(
+        let filtered_blocks = filtered_blocks_for_dict(
             src,
             cparams,
             blocksize,
             nblocks,
             typesize,
+            schunk_typesize,
             filters_are_noop,
-            true,
+            delta_ref,
         )?;
         let sample_nblocks = if dont_split {
             nblocks
@@ -4014,7 +4026,7 @@ fn compress_chunk_with_output_limit(
         .max(8);
         let sample_size = (nbytes as usize) / sample_nblocks / 16;
         let training_buffer_len = sample_nblocks.saturating_mul(sample_size);
-        let training_buffer = dictionary_training_buffer(&training_blocks, training_buffer_len);
+        let training_buffer = dictionary_training_buffer(&filtered_blocks, training_buffer_len);
         let zstd_sample_sizes = vec![sample_size; sample_nblocks];
         if let Some(dict) = build_codec_dictionary(
             training_buffer.as_deref().unwrap_or(&[]),
@@ -4024,25 +4036,18 @@ fn compress_chunk_with_output_limit(
             bstarts_len,
             &zstd_sample_sizes,
         ) {
-            let filtered_blocks = if c_mutates_filter_source {
-                filtered_blocks_for_dict(
-                    src,
-                    cparams,
-                    blocksize,
-                    nblocks,
-                    typesize,
-                    filters_are_noop,
-                    false,
-                )?
-            } else {
-                training_blocks
+            let memcpy_fallback = || {
+                maybe_memcpy_fallback_for_budget(src, cparams, flags, blocksize, output_limit)?
+                    .ok_or("Destination too small")
             };
             let dict_section_len = 4 + dict.len();
             let table_and_dict_end = header_len
                 .checked_add(bstarts_len)
                 .and_then(|pos| pos.checked_add(dict_section_len))
                 .ok_or("Invalid dictionary size")?;
-            check_output_budget(table_and_dict_end, output_limit)?;
+            if check_output_budget(table_and_dict_end, output_limit).is_err() {
+                return memcpy_fallback();
+            }
             let mut output = vec![0u8; table_and_dict_end];
             let mut output_pos = header_len + bstarts_len;
 
@@ -4063,7 +4068,7 @@ fn compress_chunk_with_output_limit(
                     .copy_from_slice(&(output_pos as i32).to_le_bytes());
 
                 let (block_len, _block_all_zero, _any_literal_stream) =
-                    compress_pre_filtered_block_with_scratch(
+                    match compress_pre_filtered_block_with_scratch(
                         filtered,
                         src.as_ptr(),
                         cparams,
@@ -4076,11 +4081,23 @@ fn compress_chunk_with_output_limit(
                         block_idx as i32,
                         &mut compress_scratch,
                         output_limit.map(|limit| limit.saturating_sub(output_pos)),
-                    )?;
-                ensure_len_with_budget(&mut output, output_pos + block_len, output_limit)?;
+                    ) {
+                        Ok(block) => block,
+                        Err("Destination too small") => return memcpy_fallback(),
+                        Err(err) => return Err(err),
+                    };
+                if ensure_len_with_budget(&mut output, output_pos + block_len, output_limit)
+                    .is_err()
+                {
+                    return memcpy_fallback();
+                }
                 output[output_pos..output_pos + block_len]
                     .copy_from_slice(&compress_scratch[..block_len]);
                 output_pos += block_len;
+            }
+
+            if output_pos > i32::MAX as usize {
+                return memcpy_fallback();
             }
 
             let blosc2_flags = BLOSC2_USEDICT;
@@ -4112,7 +4129,11 @@ fn compress_chunk_with_output_limit(
     let mut any_literal_stream = false;
     let mut output;
 
-    if use_parallel {
+    let pool = match output_limit {
+        None => thread_pool_for_jobs(cparams.nthreads, nblocks),
+        Some(_) => None,
+    };
+    if let Some((pool, threads)) = pool {
         struct ParallelBlockMeta {
             len: usize,
             all_zero: bool,
@@ -4139,67 +4160,59 @@ fn compress_chunk_with_output_limit(
         let output_addr = output.as_mut_ptr() as usize;
         let block_metas: Vec<OnceLock<Result<ParallelBlockMeta, &'static str>>> =
             (0..nblocks).map(|_| OnceLock::new()).collect();
-        let threads = effective_nthreads(cparams.nthreads, nblocks);
-        with_thread_pool(threads, || {
-            rayon::scope(|scope| {
-                let threads_usize = threads as usize;
-                for worker_idx in 0..threads_usize {
-                    let block_metas = &block_metas;
-                    let slot_offsets = &slot_offsets;
-                    let slot_lens = &slot_lens;
-                    let range_start = nblocks * worker_idx / threads_usize;
-                    let range_end = nblocks * (worker_idx + 1) / threads_usize;
-                    scope.spawn(move |_| {
-                        with_compress_scratch(
-                            blocksize,
-                            |buf1, buf2, compress_buf, prefilter_buf| {
-                                for block_idx in range_start..range_end {
-                                    let start = block_idx * blocksize;
-                                    let end = (start + blocksize).min(nbytes as usize);
-                                    let is_leftover =
-                                        block_idx == nblocks - 1 && (end - start) < blocksize;
-                                    let compressed = compress_block_with_scratch(
-                                        src,
-                                        &src[start..end],
-                                        start,
-                                        blocksize,
-                                        is_leftover,
-                                        cparams,
-                                        dont_split,
-                                        typesize,
-                                        buf1,
-                                        buf2,
-                                        compress_buf,
-                                        prefilter_buf,
-                                        worker_idx as i32,
-                                        None,
-                                    )
-                                    .map(
-                                        |(len, all_zero, has_literal)| {
-                                            let slot_len = slot_lens[block_idx];
-                                            debug_assert!(len <= slot_len);
-                                            unsafe {
-                                                let slot = std::slice::from_raw_parts_mut(
-                                                    (output_addr as *mut u8)
-                                                        .add(slot_offsets[block_idx]),
-                                                    slot_len,
-                                                );
-                                                slot[..len].copy_from_slice(&compress_buf[..len]);
-                                            }
-                                            ParallelBlockMeta {
-                                                len,
-                                                all_zero,
-                                                has_literal,
-                                            }
-                                        },
+        pool.in_place_scope(|scope| {
+            let threads_usize = threads as usize;
+            for worker_idx in 0..threads_usize {
+                let block_metas = &block_metas;
+                let slot_offsets = &slot_offsets;
+                let slot_lens = &slot_lens;
+                let range_start = nblocks * worker_idx / threads_usize;
+                let range_end = nblocks * (worker_idx + 1) / threads_usize;
+                scope.spawn(move |_| {
+                    with_compress_scratch(blocksize, |buf1, buf2, compress_buf, prefilter_buf| {
+                        for block_idx in range_start..range_end {
+                            let start = block_idx * blocksize;
+                            let end = (start + blocksize).min(nbytes as usize);
+                            let is_leftover = block_idx == nblocks - 1 && (end - start) < blocksize;
+                            let compressed = compress_block_with_scratch(
+                                src,
+                                &src[start..end],
+                                delta_ref,
+                                start,
+                                blocksize,
+                                is_leftover,
+                                cparams,
+                                dont_split,
+                                typesize,
+                                schunk_typesize,
+                                buf1,
+                                buf2,
+                                compress_buf,
+                                prefilter_buf,
+                                worker_idx as i32,
+                                None,
+                            )
+                            .map(|(len, all_zero, has_literal)| {
+                                let slot_len = slot_lens[block_idx];
+                                debug_assert!(len <= slot_len);
+                                unsafe {
+                                    let slot = std::slice::from_raw_parts_mut(
+                                        (output_addr as *mut u8).add(slot_offsets[block_idx]),
+                                        slot_len,
                                     );
-                                    let _ = block_metas[block_idx].set(compressed);
+                                    slot[..len].copy_from_slice(&compress_buf[..len]);
                                 }
-                            },
-                        );
+                                ParallelBlockMeta {
+                                    len,
+                                    all_zero,
+                                    has_literal,
+                                }
+                            });
+                            let _ = block_metas[block_idx].set(compressed);
+                        }
                     });
-                }
-            });
+                });
+            }
         });
 
         let block_metas: Vec<ParallelBlockMeta> = block_metas
@@ -4260,10 +4273,6 @@ fn compress_chunk_with_output_limit(
         let mut compress_buf = Vec::with_capacity(blocksize + (blocksize / 255) + 64);
         ensure_scratch_len_uninit(&mut compress_buf, blocksize + (blocksize / 255) + 64);
         let mut prefilter_buf = Vec::new();
-        let mut filter_source = c_mutates_filter_source.then(|| src.to_vec());
-        let source_write_ordinal = c_source_write_active_ordinal(cparams);
-        let mut source_write_buf1 = Vec::new();
-        let mut source_write_buf2 = Vec::new();
 
         for block_idx in 0..nblocks {
             let block_start = block_idx * blocksize;
@@ -4271,217 +4280,48 @@ fn compress_chunk_with_output_limit(
             let original_bsize = block_end - block_start;
             let is_leftover = block_idx == nblocks - 1 && original_bsize < blocksize;
 
-            if !c_mutates_filter_source {
-                let bstart_offset = header_len + block_idx * 4;
-                output[bstart_offset..bstart_offset + 4]
-                    .copy_from_slice(&(output_pos as i32).to_le_bytes());
+            let bstart_offset = header_len + block_idx * 4;
+            output[bstart_offset..bstart_offset + 4]
+                .copy_from_slice(&(output_pos as i32).to_le_bytes());
 
-                let (block_len, block_all_zero, block_has_literal) =
-                    match compress_block_with_scratch(
-                        src,
-                        &src[block_start..block_end],
-                        block_start,
-                        blocksize,
-                        is_leftover,
-                        cparams,
-                        dont_split,
-                        typesize,
-                        &mut buf1,
-                        &mut buf2,
-                        &mut compress_buf,
-                        &mut prefilter_buf,
-                        0,
-                        output_limit.map(|limit| limit.saturating_sub(output_pos)),
-                    ) {
-                        Ok(block) => block,
-                        Err("Destination too small") => {
-                            if let Some(memcpyed) = maybe_memcpy_fallback_for_budget(
-                                src,
-                                cparams,
-                                flags,
-                                blocksize,
-                                output_limit,
-                            ) {
-                                return Ok(memcpyed);
-                            }
-                            return Err("Destination too small");
-                        }
-                        Err(err) => return Err(err),
-                    };
-                if let Err(err) =
-                    ensure_len_with_budget(&mut output, output_pos + block_len, output_limit)
-                {
+            let (block_len, block_all_zero, block_has_literal) = match compress_block_with_scratch(
+                src,
+                &src[block_start..block_end],
+                delta_ref,
+                block_start,
+                blocksize,
+                is_leftover,
+                cparams,
+                dont_split,
+                typesize,
+                schunk_typesize,
+                &mut buf1,
+                &mut buf2,
+                &mut compress_buf,
+                &mut prefilter_buf,
+                0,
+                output_limit.map(|limit| limit.saturating_sub(output_pos)),
+            ) {
+                Ok(block) => block,
+                Err("Destination too small") => {
                     if let Some(memcpyed) = maybe_memcpy_fallback_for_budget(
                         src,
                         cparams,
                         flags,
                         blocksize,
                         output_limit,
-                    ) {
+                    )? {
                         return Ok(memcpyed);
                     }
-                    return Err(err);
+                    return Err("Destination too small");
                 }
-                output[output_pos..output_pos + block_len]
-                    .copy_from_slice(&compress_buf[..block_len]);
-                output_pos += block_len;
-                if !block_all_zero {
-                    all_zero_runs = false;
-                }
-                if block_has_literal {
-                    any_literal_stream = true;
-                }
-                continue;
-            }
-
-            let block_storage = filter_source
-                .as_ref()
-                .map(|source| source[block_start..block_end].to_vec());
-            let block_data = block_storage
-                .as_deref()
-                .unwrap_or(&src[block_start..block_end]);
-            let mut skip_filters = false;
-            let mut force_zero_run = false;
-            let block_data = if let Some(filtered) = apply_prefilter(
-                cparams,
-                block_data,
-                block_start,
-                blocksize,
-                &mut prefilter_buf,
-                0,
-                true,
-            )? {
-                skip_filters = filtered.skip_filters;
-                force_zero_run = filtered.force_zero_run;
-                filtered.data
-            } else {
-                block_data
+                Err(err) => return Err(err),
             };
-            let bsize = block_data.len();
-
-            // Store block start offset
-            let bstart_offset = header_len + block_idx * 4;
-            output[bstart_offset..bstart_offset + 4]
-                .copy_from_slice(&(output_pos as i32).to_le_bytes());
-
-            // Get filtered data — skip pipeline if filters are no-ops
-            let filtered: &[u8] = if filters_are_noop || skip_filters {
-                block_data
-            } else if let Some(shuffle_typesize) = single_shuffle {
-                ensure_scratch_len_uninit(&mut buf1, bsize);
-                filters::shuffle(shuffle_typesize, block_data, &mut buf1[..bsize]);
-                &buf1[..bsize]
-            } else {
-                ensure_scratch_len_uninit(&mut buf1, bsize);
-                ensure_scratch_len_uninit(&mut buf2, bsize);
-                let delta_ref_storage = if block_start == 0 {
-                    None
-                } else {
-                    let delta_source = filter_source.as_deref().unwrap_or(src);
-                    delta_reference_block(delta_source, cparams, blocksize, 0)?
-                };
-                let filter_cparams = filter_cparams_context(cparams, blocksize as i32);
-                let fb = filters::apply_filter_pipeline_for_compression_with_context(
-                    block_data,
-                    &mut buf1[..bsize],
-                    &mut buf2[..bsize],
-                    &cparams.filters,
-                    &cparams.filters_meta,
-                    typesize,
-                    block_start,
-                    delta_ref_storage,
-                    Some(filters::FilterPipelineContext {
-                        cparams: Some(&filter_cparams),
-                        dparams: None,
-                        chunk: filters::FilterChunkContext {
-                            schunk: cparams.schunk,
-                            nchunk: cparams.nchunk,
-                            nblock: block_idx as i32,
-                            block_offset: block_start,
-                            blocksize,
-                            bsize,
-                        },
-                        b2nd_metalayer: cparams.b2nd_metalayer.as_deref(),
-                        user_data: cparams.prefilter_user_data,
-                    }),
-                );
-                match fb {
-                    1 => &buf1[..bsize],
-                    2 => &buf2[..bsize],
-                    _ => return Err("Filter pipeline failed"),
-                }
-            };
-            let zero_storage;
-            let filtered = if force_zero_run {
-                zero_storage = vec![0u8; bsize];
-                &zero_storage[..]
-            } else {
-                filtered
-            };
-            let filtered_owned;
-            let filtered = if let Some(source) = filter_source.as_mut() {
-                let source_write_owned;
-                let source_write_data: &[u8] = if filters_are_noop || skip_filters {
-                    filtered
-                } else if let Some(ordinal) = source_write_ordinal {
-                    source_write_owned = source_alias_filtered_block(
-                        cparams,
-                        block_data,
-                        source,
-                        block_start,
-                        blocksize,
-                        bsize,
-                        typesize,
-                        ordinal,
-                        &mut source_write_buf1,
-                        &mut source_write_buf2,
-                    )?;
-                    &source_write_owned[..]
-                } else {
-                    filtered
-                };
-                source[block_start..block_start + bsize].copy_from_slice(source_write_data);
-                filtered_owned = filtered.to_vec();
-                &filtered_owned[..]
-            } else {
-                filtered
-            };
-
-            let (block_len, block_all_zero_runs, block_has_literal) =
-                match compress_pre_filtered_block_with_scratch(
-                    filtered,
-                    src.as_ptr(),
-                    cparams,
-                    dont_split,
-                    typesize,
-                    is_leftover,
-                    None,
-                    block_start,
-                    blocksize,
-                    block_idx as i32,
-                    &mut compress_buf,
-                    output_limit.map(|limit| limit.saturating_sub(output_pos)),
-                ) {
-                    Ok(block) => block,
-                    Err("Destination too small") => {
-                        if let Some(memcpyed) = maybe_memcpy_fallback_for_budget(
-                            src,
-                            cparams,
-                            flags,
-                            blocksize,
-                            output_limit,
-                        ) {
-                            return Ok(memcpyed);
-                        }
-                        return Err("Destination too small");
-                    }
-                    Err(err) => return Err(err),
-                };
             if let Err(err) =
                 ensure_len_with_budget(&mut output, output_pos + block_len, output_limit)
             {
                 if let Some(memcpyed) =
-                    maybe_memcpy_fallback_for_budget(src, cparams, flags, blocksize, output_limit)
+                    maybe_memcpy_fallback_for_budget(src, cparams, flags, blocksize, output_limit)?
                 {
                     return Ok(memcpyed);
                 }
@@ -4489,7 +4329,7 @@ fn compress_chunk_with_output_limit(
             }
             output[output_pos..output_pos + block_len].copy_from_slice(&compress_buf[..block_len]);
             output_pos += block_len;
-            if !block_all_zero_runs {
+            if !block_all_zero {
                 all_zero_runs = false;
             }
             if block_has_literal {
@@ -4503,12 +4343,23 @@ fn compress_chunk_with_output_limit(
             .checked_add(src.len())
             .ok_or("Input too large")?;
         check_output_budget(fallback_len, output_limit)?;
-        return Ok(memcpy_chunk_with_flags(
+        return prefiltered_memcpy_chunk_with_flags(
             src,
             cparams,
             blocksize,
             flags | BLOSC_MEMCPYED,
-        ));
+        );
+    }
+
+    // cbytes and the block offsets are i32. C never gets here because destsize is an i32
+    // too, so it falls back to memcpy; without an output limit do the same.
+    if output_pos > i32::MAX as usize && !all_zero_runs {
+        return prefiltered_memcpy_chunk_with_flags(
+            src,
+            cparams,
+            blocksize,
+            flags | BLOSC_MEMCPYED,
+        );
     }
 
     let should_memcpy_oversized_chunk = output_limit.is_some()
@@ -4521,7 +4372,7 @@ fn compress_chunk_with_output_limit(
                 .ok_or("Input too large")?
     {
         if let Some(memcpyed) =
-            maybe_memcpy_fallback_for_budget(src, cparams, flags, blocksize, output_limit)
+            maybe_memcpy_fallback_for_budget(src, cparams, flags, blocksize, output_limit)?
         {
             return Ok(memcpyed);
         }
@@ -4559,12 +4410,12 @@ fn compress_chunk_with_output_limit(
 /// returning one Blosc2 chunk per input. Each call shares the supplied parameters
 /// but compresses each chunk single-threaded.
 pub fn compress_many(buffers: &[&[u8]], cparams: &CParams) -> Result<Vec<Vec<u8>>, &'static str> {
-    if buffers.len() > 1 && cparams.nthreads > 1 {
+    if let Some((pool, _)) = thread_pool_for_jobs(cparams.nthreads, buffers.len()) {
         let per_chunk_params = CParams {
             nthreads: 1,
             ..cparams.clone()
         };
-        with_thread_pool(effective_nthreads(cparams.nthreads, buffers.len()), || {
+        pool.install(|| {
             buffers
                 .par_iter()
                 .map(|buffer| compress(buffer, &per_chunk_params))
@@ -4605,6 +4456,7 @@ fn validate_vl_inputs(blocks: &[&[u8]], cparams: &CParams) -> Result<usize, &'st
 fn filtered_vl_blocks(
     blocks: &[&[u8]],
     cparams: &CParams,
+    schunk_typesize: Option<usize>,
     max_blocksize: usize,
     tid: i32,
 ) -> Result<Vec<Vec<u8>>, &'static str> {
@@ -4625,6 +4477,7 @@ fn filtered_vl_blocks(
             &mut prefilter_scratch,
             tid,
             false,
+            None,
         )? {
             skip_filters = filtered.skip_filters;
             filtered.data
@@ -4644,7 +4497,7 @@ fn filtered_vl_blocks(
         let mut buf1 = vec![0u8; block.len()];
         scratch.resize(block.len(), 0);
         let filter_cparams = filter_cparams_context(cparams, max_blocksize as i32);
-        let selected = filters::apply_filter_pipeline_for_compression_with_context(
+        let selected = filters::apply_filter_pipeline_for_compression_with_schunk_typesize(
             block,
             &mut buf1,
             &mut scratch[..block.len()],
@@ -4667,6 +4520,7 @@ fn filtered_vl_blocks(
                 b2nd_metalayer: cparams.b2nd_metalayer.as_deref(),
                 user_data: cparams.prefilter_user_data,
             }),
+            schunk_typesize,
         );
         match selected {
             1 => out.push(buf1),
@@ -4760,11 +4614,12 @@ fn compress_filtered_vl_block(
 fn compress_vl_block(
     block: &[u8],
     cparams: &CParams,
+    schunk_typesize: Option<usize>,
     max_blocksize: usize,
     block_idx: i32,
     tid: i32,
 ) -> Result<Vec<u8>, &'static str> {
-    let filtered = filtered_vl_blocks(&[block], cparams, max_blocksize, tid)?;
+    let filtered = filtered_vl_blocks(&[block], cparams, schunk_typesize, max_blocksize, tid)?;
     compress_filtered_vl_block(
         &filtered[0],
         std::ptr::null(),
@@ -4793,6 +4648,7 @@ fn compress_vl_blocks_with_output_limit(
     output_limit: Option<usize>,
 ) -> Result<Vec<u8>, &'static str> {
     let total_nbytes = validate_vl_inputs(blocks, cparams)?;
+    let schunk_typesize = schunk_filter_typesize(cparams.schunk, cparams.typesize);
     let normalized_cparams = normalized_cparams(cparams);
     let cparams = &normalized_cparams;
     let max_blocksize = blocks.iter().map(|block| block.len()).max().unwrap_or(1);
@@ -4813,7 +4669,13 @@ fn compress_vl_blocks_with_output_limit(
         && blocks.len() >= 8
         && total_nbytes / blocks.len() >= 16;
     let filtered_blocks = if can_use_dict {
-        Some(filtered_vl_blocks(blocks, cparams, max_blocksize, 0)?)
+        Some(filtered_vl_blocks(
+            blocks,
+            cparams,
+            schunk_typesize,
+            max_blocksize,
+            0,
+        )?)
     } else {
         None
     };
@@ -4832,26 +4694,25 @@ fn compress_vl_blocks_with_output_limit(
     });
     let dict = dict.as_deref();
 
-    let compressed_blocks: Vec<Vec<u8>> = match (filtered_blocks.as_ref(), dict) {
-        (Some(filtered_blocks), Some(dict)) if cparams.nthreads > 1 && blocks.len() > 1 => {
-            with_thread_pool(effective_nthreads(cparams.nthreads, blocks.len()), || {
-                filtered_blocks
-                    .par_iter()
-                    .enumerate()
-                    .map(|(idx, block)| {
-                        compress_filtered_vl_block(
-                            block,
-                            std::ptr::null(),
-                            cparams,
-                            max_blocksize,
-                            idx as i32,
-                            Some(dict),
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })?
-        }
-        (Some(filtered_blocks), Some(dict)) => filtered_blocks
+    let pool = thread_pool_for_jobs(cparams.nthreads, blocks.len()).map(|(pool, _)| pool);
+    let compressed_blocks: Vec<Vec<u8>> = match (filtered_blocks.as_ref(), dict, pool) {
+        (Some(filtered_blocks), Some(dict), Some(pool)) => pool.install(|| {
+            filtered_blocks
+                .par_iter()
+                .enumerate()
+                .map(|(idx, block)| {
+                    compress_filtered_vl_block(
+                        block,
+                        std::ptr::null(),
+                        cparams,
+                        max_blocksize,
+                        idx as i32,
+                        Some(dict),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?,
+        (Some(filtered_blocks), Some(dict), None) => filtered_blocks
             .iter()
             .enumerate()
             .map(|(idx, block)| {
@@ -4865,27 +4726,35 @@ fn compress_vl_blocks_with_output_limit(
                 )
             })
             .collect::<Result<Vec<_>, _>>()?,
-        _ if cparams.nthreads > 1 && blocks.len() > 1 => {
-            with_thread_pool(effective_nthreads(cparams.nthreads, blocks.len()), || {
-                blocks
-                    .par_iter()
-                    .enumerate()
-                    .map(|(idx, block)| {
-                        compress_vl_block(
-                            block,
-                            cparams,
-                            max_blocksize,
-                            idx as i32,
-                            rayon::current_thread_index().unwrap_or(0) as i32,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })?
-        }
+        (_, _, Some(pool)) => pool.install(|| {
+            blocks
+                .par_iter()
+                .enumerate()
+                .map(|(idx, block)| {
+                    compress_vl_block(
+                        block,
+                        cparams,
+                        schunk_typesize,
+                        max_blocksize,
+                        idx as i32,
+                        rayon::current_thread_index().unwrap_or(0) as i32,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?,
         _ => blocks
             .iter()
             .enumerate()
-            .map(|(idx, block)| compress_vl_block(block, cparams, max_blocksize, idx as i32, 0))
+            .map(|(idx, block)| {
+                compress_vl_block(
+                    block,
+                    cparams,
+                    schunk_typesize,
+                    max_blocksize,
+                    idx as i32,
+                    0,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?,
     };
 
@@ -4945,6 +4814,8 @@ fn compress_vl_blocks_with_output_limit(
 }
 
 /// Decompress a single block from chunk data. Returns decompressed block bytes.
+///
+/// `block_limits` comes from [`validate_block_layout`]; without it the block table is scanned.
 #[allow(clippy::too_many_arguments)]
 fn decompress_block_data(
     chunk: &[u8],
@@ -4957,6 +4828,7 @@ fn decompress_block_data(
     dref: Option<&[u8]>,
     dict: Option<&[u8]>,
     dparams: &DParams,
+    block_limits: Option<&[usize]>,
 ) -> Result<Vec<u8>, &'static str> {
     let typesize = header.typesize as usize;
     let dont_split = header.dont_split();
@@ -4996,7 +4868,10 @@ fn decompress_block_data(
         }
     }
 
-    let block_limit = compressed_block_limit(chunk, header, src_pos, nblocks)?;
+    let block_limit = match block_limits {
+        Some(limits) => *limits.get(block_idx).ok_or("Invalid block index")?,
+        None => compressed_block_limit(chunk, header, src_pos, nblocks)?,
+    };
 
     let nstreams = stream_count(dont_split, is_leftover, typesize, bsize);
     let neblock = bsize / nstreams;
@@ -5093,7 +4968,7 @@ fn decompress_block_data(
     let dref_end = blocksize.min(dref.map_or(0, |d| d.len()));
     let actual_dref = dref.map(|d| &d[..dref_end]);
     let filter_dparams = filter_dparams_context(dparams);
-    let result_buf = filters::apply_filter_pipeline_for_decompression_with_context(
+    let result_buf = filters::apply_filter_pipeline_for_decompression_with_schunk_typesize(
         &mut buf1[..bsize],
         &mut buf2[..bsize],
         bsize,
@@ -5118,6 +4993,7 @@ fn decompress_block_data(
             b2nd_metalayer: dparams.b2nd_metalayer.as_deref(),
             user_data: dparams.postfilter_user_data,
         }),
+        schunk_filter_typesize(dparams.schunk, dparams.typesize),
     );
 
     let result = if result_buf == 1 {
@@ -5135,7 +5011,8 @@ fn decompress_block_data(
 /// Decompress a single block directly into `dest`, reusing caller-provided scratch buffers.
 ///
 /// Applies the backward filter pipeline and optional postfilter. `dref` carries the
-/// decoded contents of block 0 when delta filtering is active.
+/// decoded contents of block 0 when delta filtering is active. `block_limit` is the end of
+/// the block's compressed payload, from [`validate_block_layout`].
 #[allow(clippy::too_many_arguments)]
 fn decompress_block_into(
     chunk: &[u8],
@@ -5151,6 +5028,7 @@ fn decompress_block_into(
     scratch1: &mut [u8],
     scratch2: &mut [u8],
     tid: i32,
+    block_limit: usize,
 ) -> Result<(), &'static str> {
     let bsize = dest.len();
 
@@ -5177,7 +5055,7 @@ fn decompress_block_into(
         return Err("Invalid negative block offset");
     }
     let mut src_pos = src_pos_i32 as usize;
-    if src_pos > chunk_limit {
+    if src_pos > block_limit || block_limit > chunk_limit {
         return Err("Invalid block offset");
     }
     if let Some(dict) = dict {
@@ -5190,8 +5068,6 @@ fn decompress_block_into(
             return Err("Invalid dictionary block offset");
         }
     }
-
-    let block_limit = compressed_block_limit(chunk, header, src_pos, nblocks)?;
 
     let nstreams = stream_count(dont_split, is_leftover, typesize, bsize);
     let neblock = bsize / nstreams;
@@ -5312,7 +5188,7 @@ fn decompress_block_into(
     let dref_end = blocksize.min(dref.map_or(0, |d| d.len()));
     let actual_dref = dref.map(|d| &d[..dref_end]);
     let filter_dparams = filter_dparams_context(dparams);
-    let result_buf = filters::apply_filter_pipeline_for_decompression_with_context(
+    let result_buf = filters::apply_filter_pipeline_for_decompression_with_schunk_typesize(
         &mut scratch1[..bsize],
         &mut scratch2[..bsize],
         bsize,
@@ -5337,6 +5213,7 @@ fn decompress_block_into(
             b2nd_metalayer: dparams.b2nd_metalayer.as_deref(),
             user_data: dparams.postfilter_user_data,
         }),
+        schunk_filter_typesize(dparams.schunk, dparams.typesize),
     );
 
     let input = match result_buf {
@@ -5687,150 +5564,6 @@ fn blosc1_cbuffer_validate_shallow(chunk: &[u8]) -> Result<(), Blosc1ValidateErr
     Ok(())
 }
 
-#[cfg(feature = "_ffi")]
-fn ffi_zstd_dict_chunk(header: &ChunkHeader) -> bool {
-    header.use_dict() && header.compcode() == BLOSC_ZSTD
-}
-
-#[cfg(feature = "_ffi")]
-fn ffi_dparams(dparams: &DParams, typesize: i32) -> Blosc2DParamsFfi {
-    Blosc2DParamsFfi {
-        nthreads: dparams.nthreads,
-        schunk: std::ptr::null_mut(),
-        postfilter: std::ptr::null_mut(),
-        postparams: std::ptr::null_mut(),
-        typesize,
-    }
-}
-
-#[cfg(feature = "_ffi")]
-fn decompress_into_with_c_blosc2(
-    chunk: &[u8],
-    header: &ChunkHeader,
-    dest: &mut [u8],
-) -> Result<usize, &'static str> {
-    let nbytes = header.nbytes as usize;
-    if dest.len() < nbytes {
-        return Err("Destination buffer too small");
-    }
-    let destsize = i32::try_from(dest.len()).map_err(|_| "Destination buffer too large")?;
-    let written = unsafe {
-        c_blosc2_decompress(
-            chunk.as_ptr() as *const c_void,
-            header.cbytes,
-            dest.as_mut_ptr() as *mut c_void,
-            destsize,
-        )
-    };
-    if written < 0 || written as usize != nbytes {
-        return Err("Codec decompression failed");
-    }
-    Ok(written as usize)
-}
-
-#[cfg(feature = "_ffi")]
-fn vldecompress_with_c_blosc2(
-    chunk: &[u8],
-    header: &ChunkHeader,
-    dparams: &DParams,
-) -> Result<Vec<Vec<u8>>, &'static str> {
-    let nblocks = header.blocksize as usize;
-    let dctx = unsafe { c_blosc2_create_dctx(ffi_dparams(dparams, header.typesize as i32)) };
-    if dctx.is_null() {
-        return Err("Cannot create decompression context");
-    }
-
-    let mut dests = vec![std::ptr::null_mut::<c_void>(); nblocks];
-    let mut sizes = vec![0i32; nblocks];
-    let rc = unsafe {
-        c_blosc2_vldecompress_ctx(
-            dctx,
-            chunk.as_ptr() as *const c_void,
-            header.cbytes,
-            dests.as_mut_ptr(),
-            sizes.as_mut_ptr(),
-            nblocks as i32,
-        )
-    };
-    unsafe {
-        c_blosc2_free_ctx(dctx);
-    }
-    if rc < 0 || rc as usize != nblocks {
-        for ptr in dests {
-            if !ptr.is_null() {
-                unsafe { free(ptr) };
-            }
-        }
-        return Err("Codec decompression failed");
-    }
-
-    let mut blocks = Vec::with_capacity(nblocks);
-    if dests
-        .iter()
-        .zip(&sizes)
-        .any(|(&ptr, &size)| ptr.is_null() || size < 0)
-    {
-        for ptr in dests {
-            if !ptr.is_null() {
-                unsafe { free(ptr) };
-            }
-        }
-        return Err("Codec decompression failed");
-    }
-    for (ptr, size) in dests.into_iter().zip(sizes) {
-        if ptr.is_null() || size < 0 {
-            return Err("Codec decompression failed");
-        }
-        let block = unsafe { std::slice::from_raw_parts(ptr as *const u8, size as usize) }.to_vec();
-        unsafe {
-            free(ptr);
-        }
-        blocks.push(block);
-    }
-    Ok(blocks)
-}
-
-#[cfg(feature = "_ffi")]
-fn vldecompress_block_with_c_blosc2(
-    chunk: &[u8],
-    header: &ChunkHeader,
-    nblock: usize,
-    dparams: &DParams,
-) -> Result<Vec<u8>, &'static str> {
-    let dctx = unsafe { c_blosc2_create_dctx(ffi_dparams(dparams, header.typesize as i32)) };
-    if dctx.is_null() {
-        return Err("Cannot create decompression context");
-    }
-    let mut ptr = std::ptr::null_mut::<u8>();
-    let mut size = 0i32;
-    let rc = unsafe {
-        c_blosc2_vldecompress_block_ctx(
-            dctx,
-            chunk.as_ptr() as *const c_void,
-            header.cbytes,
-            nblock as i32,
-            &mut ptr,
-            &mut size,
-        )
-    };
-    unsafe {
-        c_blosc2_free_ctx(dctx);
-    }
-    if rc < 0 || ptr.is_null() || size < 0 {
-        if !ptr.is_null() {
-            unsafe {
-                free(ptr as *mut c_void);
-            }
-        }
-        return Err("Codec decompression failed");
-    }
-    let block = unsafe { std::slice::from_raw_parts(ptr, size as usize) }.to_vec();
-    unsafe {
-        free(ptr as *mut c_void);
-    }
-    Ok(block)
-}
-
 /// Locate the byte span (length-prefix + payload) of VL-block index `nblock` within a VL-block chunk.
 fn vl_block_span<'a>(
     chunk: &'a [u8],
@@ -5902,14 +5635,13 @@ fn vl_block_span<'a>(
     Ok(&chunk[start..end])
 }
 
-fn vl_block_uncompressed_size(chunk: &[u8], nblock: usize) -> Result<usize, &'static str> {
-    let header = normalize_regular_header_blocksize(ChunkHeader::read(chunk)?);
-    validate_header(&header, chunk.len())?;
-    if !header.vl_blocks() {
-        return Err("Chunk does not use VL-blocks");
-    }
-    validate_vl_layout(chunk, &header)?;
-    let span = vl_block_span(chunk, &header, nblock)?;
+/// Uncompressed size of one block; the VL layout must have been validated.
+fn vl_block_nbytes(
+    chunk: &[u8],
+    header: &ChunkHeader,
+    nblock: usize,
+) -> Result<usize, &'static str> {
+    let span = vl_block_span(chunk, header, nblock)?;
     if span.len() < 4 {
         return Err("VL-block span too small");
     }
@@ -5920,21 +5652,14 @@ fn vl_block_uncompressed_size(chunk: &[u8], nblock: usize) -> Result<usize, &'st
     Ok(bsize_i32 as usize)
 }
 
-fn vl_max_block_nbytes(chunk: &[u8], header: &ChunkHeader) -> Result<usize, &'static str> {
-    let nblocks = header.blocksize as usize;
-    let mut max_nbytes = 0usize;
-    for nblock in 0..nblocks {
-        let span = vl_block_span(chunk, header, nblock)?;
-        if span.len() < 4 {
-            return Err("VL-block span too small");
-        }
-        let bsize_i32 = i32::from_le_bytes(span[..4].try_into().unwrap());
-        if bsize_i32 <= 0 {
-            return Err("Invalid VL-block uncompressed size");
-        }
-        max_nbytes = max_nbytes.max(bsize_i32 as usize);
+fn vl_block_uncompressed_size(chunk: &[u8], nblock: usize) -> Result<usize, &'static str> {
+    let header = normalize_regular_header_blocksize(ChunkHeader::read(chunk)?);
+    validate_header(&header, chunk.len())?;
+    if !header.vl_blocks() {
+        return Err("Chunk does not use VL-blocks");
     }
-    Ok(max_nbytes)
+    validate_vl_layout(chunk, &header)?;
+    vl_block_nbytes(chunk, &header, nblock)
 }
 
 /// Return the number of variable-length blocks in a VL-block chunk.
@@ -5991,26 +5716,33 @@ pub(crate) fn decompress_vl_block_with_dparams(
     let header = normalize_regular_header_blocksize(ChunkHeader::read(chunk)?);
     validate_header(&header, chunk.len())?;
     let mut normalized_dparams = dparams.clone();
-    normalized_dparams.typesize = header.typesize as i32;
+    set_chunk_dparams_typesize(&mut normalized_dparams, &header);
     let dparams = &normalized_dparams;
     if !header.vl_blocks() {
         return Err("Chunk does not use VL-blocks");
     }
-    validate_vl_layout(chunk, &header)?;
+    let max_bsize = validate_vl_layout(chunk, &header)?;
+    decompress_validated_vl_block(chunk, &header, max_bsize, nblock, dparams)
+}
+
+/// Decompress one block of a VL-block chunk whose layout has been validated.
+///
+/// `max_bsize` is the largest uncompressed block size and `dparams.typesize` must
+/// already be normalized to the chunk.
+fn decompress_validated_vl_block(
+    chunk: &[u8],
+    header: &ChunkHeader,
+    max_bsize: usize,
+    nblock: usize,
+    dparams: &DParams,
+) -> Result<Vec<u8>, &'static str> {
     let nblocks = header.blocksize as usize;
     let maskout = validated_block_maskout(dparams, nblocks)?;
     if nblock >= nblocks {
         return Err("VL-block index out of range");
     }
-    let span = vl_block_span(chunk, &header, nblock)?;
-    if span.len() < 4 {
-        return Err("VL-block span too small");
-    }
-    let bsize_i32 = i32::from_le_bytes(span[..4].try_into().unwrap());
-    if bsize_i32 <= 0 {
-        return Err("Invalid VL-block uncompressed size");
-    }
-    let bsize = bsize_i32 as usize;
+    let span = vl_block_span(chunk, header, nblock)?;
+    let bsize = vl_block_nbytes(chunk, header, nblock)?;
     if block_is_masked(maskout, nblock) {
         // C allocates the full VL block and leaves masked contents
         // indeterminate. Safe Rust returns deterministic zero bytes, while
@@ -6018,16 +5750,9 @@ pub(crate) fn decompress_vl_block_with_dparams(
         return Ok(vec![0; bsize]);
     }
 
-    #[cfg(feature = "_ffi")]
-    if ffi_zstd_dict_chunk(&header) && dparams.postfilter.is_none() {
-        if let Ok(block) = vldecompress_block_with_c_blosc2(chunk, &header, nblock, dparams) {
-            return Ok(block);
-        }
-    }
-
     let payload = &span[4..];
     let typesize = header.typesize as usize;
-    let dict = embedded_codec_dictionary(chunk, &header)?;
+    let dict = embedded_codec_dictionary(chunk, header)?;
 
     let mut filtered = vec![0u8; bsize];
     if payload.len() == bsize {
@@ -6071,7 +5796,7 @@ pub(crate) fn decompress_vl_block_with_dparams(
 
     let mut scratch = vec![0u8; bsize];
     let filter_dparams = filter_dparams_context(dparams);
-    let result_buf = filters::apply_filter_pipeline_for_decompression_with_context(
+    let result_buf = filters::apply_filter_pipeline_for_decompression_with_schunk_typesize(
         &mut filtered,
         &mut scratch,
         bsize,
@@ -6096,6 +5821,7 @@ pub(crate) fn decompress_vl_block_with_dparams(
             b2nd_metalayer: dparams.b2nd_metalayer.as_deref(),
             user_data: dparams.postfilter_user_data,
         }),
+        schunk_filter_typesize(dparams.schunk, dparams.typesize),
     );
     let input = if result_buf == 1 {
         &filtered[..]
@@ -6105,7 +5831,6 @@ pub(crate) fn decompress_vl_block_with_dparams(
         return Err("Filter pipeline failed");
     };
     let mut output = vec![0u8; bsize];
-    let max_bsize = vl_max_block_nbytes(chunk, &header)?;
     let postfilter_offset = nblock
         .checked_mul(max_bsize)
         .ok_or("VL-block postfilter offset overflow")?;
@@ -6133,19 +5858,15 @@ fn decompress_vl_blocks_with_dparams(
     if !header.vl_blocks() {
         return Err("Chunk does not use VL-blocks");
     }
-    validate_vl_layout(chunk, &header)?;
-
-    #[cfg(feature = "_ffi")]
-    if ffi_zstd_dict_chunk(&header) && dparams.postfilter.is_none() {
-        if let Ok(blocks) = vldecompress_with_c_blosc2(chunk, &header, dparams) {
-            return Ok(blocks);
-        }
-    }
+    let max_bsize = validate_vl_layout(chunk, &header)?;
 
     let nblocks = header.blocksize as usize;
     validated_block_maskout(dparams, nblocks)?;
+    let mut normalized_dparams = dparams.clone();
+    set_chunk_dparams_typesize(&mut normalized_dparams, &header);
+    let dparams = &normalized_dparams;
     (0..nblocks)
-        .map(|nblock| decompress_vl_block_with_dparams(chunk, nblock, dparams))
+        .map(|nblock| decompress_validated_vl_block(chunk, &header, max_bsize, nblock, dparams))
         .collect()
 }
 
@@ -6238,7 +5959,13 @@ pub fn get_items_with_dparams(
     let dict = embedded_codec_dictionary(chunk, &header)?;
     let has_delta = header.filters.contains(&BLOSC_DELTA);
     let mut effective_dparams = dparams.clone();
-    effective_dparams.typesize = i32::from(header.typesize);
+    set_chunk_dparams_typesize(&mut effective_dparams, &header);
+    // A few blocks are cheaper to locate by scanning the table than by indexing all of it.
+    let block_limits = if last_block - first_block > 1 {
+        Some(validate_block_layout(chunk, &header)?)
+    } else {
+        None
+    };
     let block0_ref = if has_delta {
         let block0_end = blocksize.min(nbytes);
         Some(decompress_block_data(
@@ -6252,6 +5979,7 @@ pub fn get_items_with_dparams(
             None,
             dict,
             &effective_dparams,
+            block_limits.as_deref(),
         )?)
     } else {
         None
@@ -6281,6 +6009,7 @@ pub fn get_items_with_dparams(
                 block0_ref.as_deref(),
                 dict,
                 &effective_dparams,
+                block_limits.as_deref(),
             )?
         };
 
@@ -6316,6 +6045,20 @@ fn item_range_byte_len(chunk: &[u8], start: usize, nitems: usize) -> Result<usiz
     Ok(byte_len)
 }
 
+/// Fill `dest`, which starts `range_start` bytes into the chunk, with repetitions of `value`.
+///
+/// Values above 255 bytes are stored with a header typesize of 1, so neither block nor
+/// item boundaries have to line up with the value.
+fn fill_repeated_value(value: &[u8], range_start: usize, dest: &mut [u8]) {
+    let phase = range_start % value.len();
+    let head_len = ((value.len() - phase) % value.len()).min(dest.len());
+    let (head, rest) = dest.split_at_mut(head_len);
+    head.copy_from_slice(&value[phase..phase + head_len]);
+    for item in rest.chunks_mut(value.len()) {
+        item.copy_from_slice(&value[..item.len()]);
+    }
+}
+
 fn write_special_item_range(
     chunk: &[u8],
     header: &ChunkHeader,
@@ -6331,24 +6074,17 @@ fn write_special_item_range(
     let stored_value_size = (header.cbytes as usize)
         .checked_sub(payload_start)
         .ok_or("Invalid special value size")?;
-    let typesize = usize::from(header.typesize).min(stored_value_size);
     let value_end = payload_start
-        .checked_add(typesize)
+        .checked_add(stored_value_size)
         .ok_or("Invalid special value size")?;
-    if typesize == 0 || value_end > header.cbytes as usize || value_end > chunk.len() {
+    if stored_value_size == 0 || value_end > chunk.len() {
         return Err("Invalid special value size");
     }
-    if !nbytes.is_multiple_of(typesize)
-        || !range_start.is_multiple_of(typesize)
-        || !dest.len().is_multiple_of(typesize)
-    {
+    if !nbytes.is_multiple_of(stored_value_size) {
         return Err("Invalid special value nbytes");
     }
 
-    let repeated = &chunk[payload_start..value_end];
-    for item in dest.chunks_exact_mut(typesize) {
-        item.copy_from_slice(repeated);
-    }
+    fill_repeated_value(&chunk[payload_start..value_end], range_start, dest);
     Ok(())
 }
 
@@ -6424,6 +6160,7 @@ fn read_block_payload_spans(
     chunk: &[u8],
     header: &ChunkHeader,
     min_payload_start: usize,
+    block_limits: &[usize],
 ) -> Result<Vec<std::ops::Range<usize>>, &'static str> {
     let nblocks = header.nblocks();
     let header_len = header.header_len();
@@ -6450,7 +6187,7 @@ fn read_block_payload_spans(
             return Err("Invalid block offset");
         }
 
-        let end = compressed_block_limit(chunk, header, start, nblocks)?;
+        let end = *block_limits.get(block_idx).ok_or("Invalid block index")?;
 
         if end <= start || end > chunk_limit || end > chunk.len() {
             return Err("Invalid block offset order");
@@ -6472,11 +6209,7 @@ pub fn replace_aligned_blocks(
 ) -> Result<Option<Vec<u8>>, &'static str> {
     let header = normalize_header_for_regular_decompression(ChunkHeader::read(chunk)?);
     validate_header(&header, chunk.len())?;
-    if header.vl_blocks() {
-        validate_vl_layout(chunk, &header)?;
-    } else {
-        validate_block_layout(chunk, &header)?;
-    }
+    let layout = validate_chunk_layout(chunk, &header)?;
     if data.is_empty() {
         return Ok(Some(chunk.to_vec()));
     }
@@ -6512,6 +6245,11 @@ pub fn replace_aligned_blocks(
         return Ok(Some(updated));
     }
 
+    // Rewritten chunks get an extended header, so Blosc1 chunks need a full rewrite.
+    if !header.is_extended() {
+        return Ok(None);
+    }
+
     let blocksize = header.blocksize as usize;
     if blocksize == 0 {
         return Ok(None);
@@ -6524,6 +6262,7 @@ pub fn replace_aligned_blocks(
         return Err("Item range out of bounds");
     }
     if cparams.compcode != header.compcode()
+        || cparams.compcode_meta != header.compcode_meta
         || normalized_typesize(cparams.typesize) as u8 != header.typesize
         || cparams.filters != header.filters
         || cparams.filters_meta != header.filters_meta
@@ -6546,7 +6285,8 @@ pub fn replace_aligned_blocks(
     let min_payload_start = table_end
         .checked_add(dict.map_or(0, |dict| 4 + dict.len()))
         .ok_or("Invalid dictionary size")?;
-    let old_spans = read_block_payload_spans(chunk, &header, min_payload_start)?;
+    let old_spans =
+        read_block_payload_spans(chunk, &header, min_payload_start, &layout.block_limits)?;
 
     let block_dparams = DParams {
         typesize: cparams.typesize,
@@ -6555,9 +6295,9 @@ pub fn replace_aligned_blocks(
         b2nd_metalayer: cparams.b2nd_metalayer.clone(),
         ..DParams::default()
     };
-    let delta_ref = if has_delta && first_block == 0 {
-        Some(data[..blocksize.min(data.len())].to_vec())
-    } else if has_delta {
+    // Partially replaced blocks still have to be decoded against the old block 0,
+    // while replaced blocks are encoded against the new one.
+    let old_delta_ref = if has_delta && (first_block != 0 || byte_end < nbytes) {
         let block0_end = blocksize.min(nbytes);
         let block0 = decompress_block_data(
             chunk,
@@ -6570,10 +6310,16 @@ pub fn replace_aligned_blocks(
             Some(&vec![0u8; blocksize.min(nbytes)]),
             dict,
             &block_dparams,
+            Some(&layout.block_limits),
         )?;
         Some(block0)
     } else {
         None
+    };
+    let delta_ref = if has_delta && first_block == 0 {
+        Some(data[..blocksize.min(data.len())].to_vec())
+    } else {
+        old_delta_ref.clone()
     };
 
     let mut block_payloads: Vec<Vec<u8>> = Vec::with_capacity(nblocks);
@@ -6613,9 +6359,10 @@ pub fn replace_aligned_blocks(
                 blocksize,
                 is_leftover,
                 &header,
-                delta_ref.as_deref(),
+                old_delta_ref.as_deref(),
                 dict,
                 &block_dparams,
+                Some(&layout.block_limits),
             )?;
             block_data = old_block;
             let data_start = replacement_start - byte_start;
@@ -6631,7 +6378,7 @@ pub fn replace_aligned_blocks(
             buf1.resize(bsize, 0);
             buf2.resize(bsize, 0);
             let filter_cparams = filter_cparams_context(cparams, blocksize as i32);
-            let filtered_buf = filters::apply_filter_pipeline_for_compression_with_context(
+            let filtered_buf = filters::apply_filter_pipeline_for_compression_with_schunk_typesize(
                 &block_data,
                 &mut buf1[..bsize],
                 &mut buf2[..bsize],
@@ -6654,6 +6401,7 @@ pub fn replace_aligned_blocks(
                     b2nd_metalayer: cparams.b2nd_metalayer.as_deref(),
                     user_data: cparams.prefilter_user_data,
                 }),
+                schunk_filter_typesize(cparams.schunk, cparams.typesize),
             );
             match filtered_buf {
                 1 => &buf1[..bsize],
@@ -6891,6 +6639,7 @@ pub fn blosc2_error_code(err: &str) -> i32 {
         "Invalid compression level" => BLOSC2_ERROR_CODEC_PARAM,
         "Unsupported Blosc1 shuffle mode"
         | "Invalid blocksize"
+        | "Blocksize too large"
         | "Invalid split mode"
         | "Invalid splitmode"
         | "Invalid thread count"
@@ -7364,24 +7113,18 @@ pub fn decompress_chunk_with_dparams(
 
     let header = normalize_header_for_regular_decompression(ChunkHeader::read(chunk)?);
     validate_header(&header, chunk.len())?;
-    if header.vl_blocks() {
-        validate_vl_layout(chunk, &header)?;
-    } else {
-        validate_block_layout(chunk, &header)?;
-    }
+    let layout = validate_chunk_layout(chunk, &header)?;
     let nbytes = header.nbytes as usize;
+    // Postfilters and registered codecs are safe functions that may read their
+    // output buffer, or claim more bytes than they wrote.
     let mut output = decompression_output_buffer(
         nbytes,
-        header.special_type() == BLOSC2_SPECIAL_UNINIT || dparams.block_maskout.is_some(),
+        header.special_type() == BLOSC2_SPECIAL_UNINIT
+            || dparams.block_maskout.is_some()
+            || dparams.postfilter.is_some()
+            || !core_builtin_codec(header.compcode()),
     )?;
-    let written = match decompress_chunk_into_with_header(chunk, &header, &mut output, dparams) {
-        Ok(written) => written,
-        #[cfg(feature = "_ffi")]
-        Err(_) if ffi_zstd_dict_chunk(&header) && dparams.postfilter.is_none() => {
-            decompress_into_with_c_blosc2(chunk, &header, &mut output)?
-        }
-        Err(err) => return Err(err),
-    };
+    let written = decompress_chunk_into_with_header(chunk, &header, &layout, &mut output, dparams)?;
     debug_assert_eq!(written, nbytes);
     Ok(output)
 }
@@ -7404,19 +7147,8 @@ pub fn decompress_chunk_into_with_dparams(
 
     let header = normalize_header_for_regular_decompression(ChunkHeader::read(chunk)?);
     validate_header(&header, chunk.len())?;
-    if header.vl_blocks() {
-        validate_vl_layout(chunk, &header)?;
-    } else {
-        validate_block_layout(chunk, &header)?;
-    }
-    match decompress_chunk_into_with_header(chunk, &header, dest, dparams) {
-        Ok(written) => Ok(written),
-        #[cfg(feature = "_ffi")]
-        Err(_) if ffi_zstd_dict_chunk(&header) && dparams.postfilter.is_none() => {
-            decompress_into_with_c_blosc2(chunk, &header, dest)
-        }
-        Err(err) => Err(err),
-    }
+    let layout = validate_chunk_layout(chunk, &header)?;
+    decompress_chunk_into_with_header(chunk, &header, &layout, dest, dparams)
 }
 
 /// Backwards-compatible alias for [`decompress_chunk_into_with_dparams`].
@@ -7485,15 +7217,17 @@ fn apply_postfilter_to_unmasked_blocks(
 /// Decompress a chunk given its already-parsed header, writing the output into `dest`.
 ///
 /// Selects the appropriate fast path (special chunks, memcpyed payload, VL blocks,
-/// delta-sequential, or block-parallel decoding) based on the header.
+/// delta-sequential, or block-parallel decoding) based on the header. `layout` is what
+/// [`validate_chunk_layout`] returned for this chunk.
 fn decompress_chunk_into_with_header(
     chunk: &[u8],
     header: &ChunkHeader,
+    layout: &ChunkLayout,
     dest: &mut [u8],
     dparams: &DParams,
 ) -> Result<usize, &'static str> {
     let mut normalized_dparams = dparams.clone();
-    normalized_dparams.typesize = header.typesize as i32;
+    set_chunk_dparams_typesize(&mut normalized_dparams, header);
     let dparams = &normalized_dparams;
     let nbytes = header.nbytes as usize;
     if dest.len() < nbytes {
@@ -7509,7 +7243,7 @@ fn decompress_chunk_into_with_header(
         let maskout = validated_block_maskout(dparams, nblocks)?;
         let mut output_len = 0usize;
         for nblock in 0..nblocks {
-            let bsize = vl_block_uncompressed_size(chunk, nblock)?;
+            let bsize = vl_block_nbytes(chunk, header, nblock)?;
             let end = output_len
                 .checked_add(bsize)
                 .ok_or("VL-block sizes do not add up to chunk nbytes")?;
@@ -7520,7 +7254,13 @@ fn decompress_chunk_into_with_header(
                 output_len = end;
                 continue;
             }
-            let block = decompress_vl_block_with_dparams(chunk, nblock, dparams)?;
+            let block = decompress_validated_vl_block(
+                chunk,
+                header,
+                layout.max_vl_block_nbytes,
+                nblock,
+                dparams,
+            )?;
             if block.len() != bsize {
                 return Err("VL-block sizes do not add up to chunk nbytes");
             }
@@ -7590,30 +7330,34 @@ fn decompress_chunk_into_with_header(
                 )?;
                 return Ok(nbytes);
             }
-            if should_parallelize_memcpyed(nbytes, dparams.nthreads) {
-                let threads = memcpy_parallel_threads(nbytes, dparams.nthreads) as usize;
+            let pool = if should_parallelize_memcpyed(nbytes, dparams.nthreads) {
+                let jobs = nbytes / MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD;
+                thread_pool_for_jobs(dparams.nthreads, jobs)
+            } else {
+                None
+            };
+            if let Some((pool, threads)) = pool {
+                let threads = threads as usize;
                 let part_len = nbytes.div_ceil(threads);
                 let src_addr = src.as_ptr() as usize;
                 let dst_addr = dest.as_mut_ptr() as usize;
-                with_thread_pool(threads as i16, || {
-                    rayon::scope(|scope| {
-                        for worker_idx in 0..threads {
-                            let start = worker_idx * part_len;
-                            if start >= nbytes {
-                                break;
-                            }
-                            let end = (start + part_len).min(nbytes);
-                            scope.spawn(move |_| unsafe {
-                                // SAFETY: each worker copies a distinct
-                                // contiguous subrange from `src` to `dest`.
-                                std::ptr::copy_nonoverlapping(
-                                    (src_addr as *const u8).add(start),
-                                    (dst_addr as *mut u8).add(start),
-                                    end - start,
-                                );
-                            });
+                pool.in_place_scope(|scope| {
+                    for worker_idx in 0..threads {
+                        let start = worker_idx * part_len;
+                        if start >= nbytes {
+                            break;
                         }
-                    });
+                        let end = (start + part_len).min(nbytes);
+                        scope.spawn(move |_| unsafe {
+                            // SAFETY: each worker copies a distinct
+                            // contiguous subrange from `src` to `dest`.
+                            std::ptr::copy_nonoverlapping(
+                                (src_addr as *const u8).add(start),
+                                (dst_addr as *mut u8).add(start),
+                                end - start,
+                            );
+                        });
+                    }
                 });
                 apply_postfilter_to_blocks(dparams, &mut dest[..nbytes], nbytes, blocksize, 0)?;
                 return Ok(nbytes);
@@ -7642,30 +7386,64 @@ fn decompress_chunk_into_with_header(
     if has_delta {
         // Delta filter requires block 0 decoded first because later blocks
         // reference it. Reuse scratch buffers while writing finished blocks
-        // directly into the final output buffer.
+        // directly into the final output buffer. When block 0 is masked it is
+        // decoded into a private buffer, so the reference is still right and the
+        // masked output stays untouched (C reads uninitialized output here).
+        // With a postfilter the reference is private too, because it has to be the
+        // block before postfiltering (C uses the postfiltered one, which is wrong).
         with_decompress_scratch(
             blocksize,
             |scratch1, scratch2| -> Result<(), &'static str> {
                 let block0_end = blocksize.min(nbytes);
                 let (first_block, rest) = output.split_at_mut(block0_end);
-                if !block_is_masked(maskout, 0) {
+                let block0_masked = block_is_masked(maskout, 0);
+                let need_ref = (1..nblocks).any(|idx| !block_is_masked(maskout, idx));
+                let private_ref = need_ref && (block0_masked || dparams.postfilter.is_some());
+                let mut private_block0 = Vec::new();
+                let block0: &mut [u8] = if private_ref {
+                    private_block0.resize(block0_end, 0);
+                    &mut private_block0
+                } else if !block0_masked {
+                    &mut *first_block
+                } else {
+                    &mut []
+                };
+                let without_postfilter;
+                let block0_dparams = if private_ref && dparams.postfilter.is_some() {
+                    without_postfilter = DParams {
+                        postfilter: None,
+                        ..dparams.clone()
+                    };
+                    &without_postfilter
+                } else {
+                    dparams
+                };
+                if !block0.is_empty() {
                     decompress_block_into(
                         chunk,
                         0,
                         0,
-                        first_block,
+                        block0,
                         blocksize,
                         nblocks == 1 && block0_end < blocksize,
                         header,
                         None,
                         dict,
-                        dparams,
+                        block0_dparams,
                         scratch1,
                         scratch2,
                         0,
+                        layout.block_limits[0],
                     )?;
                 }
-                let dref: &[u8] = first_block;
+                let dref: &[u8] = if private_ref {
+                    if !block0_masked {
+                        apply_postfilter(dparams, &private_block0, first_block, 0, 0, 0)?;
+                    }
+                    &private_block0
+                } else {
+                    first_block
+                };
 
                 for block_idx in 1..nblocks {
                     if block_is_masked(maskout, block_idx) {
@@ -7693,28 +7471,26 @@ fn decompress_chunk_into_with_header(
                         scratch1,
                         scratch2,
                         0,
+                        layout.block_limits[block_idx],
                     )?;
                 }
                 Ok(())
             },
         )?;
-    } else if dparams.nthreads > 1 && nblocks > 1 {
+    } else if let Some((pool, threads)) = thread_pool_for_jobs(dparams.nthreads, nblocks) {
         // Parallel decompression (no delta filter). Match C's static schedule
         // for the common unmasked case; keep dynamic scheduling for maskout.
-        let threads = effective_nthreads(dparams.nthreads, nblocks);
         let next_block = AtomicUsize::new(0);
         let output_addr = output.as_mut_ptr() as usize;
         let first_err = std::sync::Mutex::new(None::<&'static str>);
 
-        with_thread_pool(threads, || {
-            rayon::scope(|scope| {
-                for worker_idx in 0..threads as usize {
-                    let next_block = &next_block;
-                    let first_err = &first_err;
-                    scope.spawn(move |_| {
-                        let run = |scratch1: &mut [u8],
-                                   scratch2: &mut [u8]|
-                         -> Result<(), &'static str> {
+        pool.in_place_scope(|scope| {
+            for worker_idx in 0..threads as usize {
+                let next_block = &next_block;
+                let first_err = &first_err;
+                scope.spawn(move |_| {
+                    let run =
+                        |scratch1: &mut [u8], scratch2: &mut [u8]| -> Result<(), &'static str> {
                             let mut decompress_one = |block_idx: usize| {
                                 let block_start = block_idx * blocksize;
                                 let block_end = (block_start + blocksize).min(nbytes);
@@ -7740,6 +7516,7 @@ fn decompress_chunk_into_with_header(
                                     scratch1,
                                     scratch2,
                                     rayon::current_thread_index().unwrap_or(0) as i32,
+                                    layout.block_limits[block_idx],
                                 )
                             };
 
@@ -7764,23 +7541,22 @@ fn decompress_chunk_into_with_header(
                             }
                             Ok(())
                         };
-                        let result = if filters_are_noop {
-                            let mut scratch1 = [];
-                            let mut scratch2 = [];
-                            run(&mut scratch1, &mut scratch2)
-                        } else {
-                            with_decompress_scratch(blocksize, run)
-                        };
+                    let result = if filters_are_noop {
+                        let mut scratch1 = [];
+                        let mut scratch2 = [];
+                        run(&mut scratch1, &mut scratch2)
+                    } else {
+                        with_decompress_scratch(blocksize, run)
+                    };
 
-                        if let Err(err) = result {
-                            let mut slot = first_err.lock().unwrap();
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
+                    if let Err(err) = result {
+                        let mut slot = first_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(err);
                         }
-                    });
-                }
-            });
+                    }
+                });
+            }
         });
 
         let err = *first_err.lock().unwrap();
@@ -7814,6 +7590,7 @@ fn decompress_chunk_into_with_header(
                     scratch1,
                     scratch2,
                     0,
+                    layout.block_limits[block_idx],
                 )?;
             }
             Ok(())
@@ -7849,10 +7626,21 @@ fn write_special_range(
             if typesize == 0 {
                 return Err("Invalid special value nbytes");
             }
-            if !range_start.is_multiple_of(typesize) || !dest.len().is_multiple_of(typesize) {
+            if !nbytes.is_multiple_of(typesize) {
                 return Err("Invalid special value nbytes");
             }
+            // Blocks can be smaller than an item, and then cut through items.
+            let aligned =
+                range_start.is_multiple_of(typesize) && dest.len().is_multiple_of(typesize);
             match typesize {
+                4 if !aligned => {
+                    fill_repeated_value(&f32::NAN.to_le_bytes(), range_start, dest);
+                    Ok(())
+                }
+                8 if !aligned => {
+                    fill_repeated_value(&f64::NAN.to_le_bytes(), range_start, dest);
+                    Ok(())
+                }
                 4 => {
                     let nan_bytes = f32::NAN.to_le_bytes();
                     for item in dest.chunks_exact_mut(4) {
@@ -7890,23 +7678,9 @@ fn write_special_range(
                 return Err("Invalid special value nbytes");
             }
 
-            let typesize = usize::from(header.typesize).min(stored_value_size);
-            let value_end = payload_start
-                .checked_add(typesize)
-                .ok_or("Invalid special value size")?;
-            if typesize == 0 || value_end > stored_value_end {
-                return Err("Invalid special value size");
-            }
-            if !range_start.is_multiple_of(typesize)
-                || !dest.len().is_multiple_of(typesize)
-                || !nbytes.is_multiple_of(typesize)
-            {
-                return Err("Invalid special value nbytes");
-            }
-            let repeated = &chunk[payload_start..value_end];
-            for item in dest.chunks_exact_mut(typesize) {
-                item.copy_from_slice(repeated);
-            }
+            // Like C `blosc_d`: the header byte cannot hold typesizes above 255,
+            // so the item size is derived from cbytes.
+            fill_repeated_value(&chunk[payload_start..stored_value_end], range_start, dest);
             Ok(())
         }
         _ => Err("Unknown special value type"),
@@ -7914,7 +7688,7 @@ fn write_special_range(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{
         AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering as AtomicOrdering,
@@ -7922,6 +7696,8 @@ mod tests {
 
     static VL_POSTFILTER_OFFSET_SUM: AtomicI32 = AtomicI32::new(0);
     static PREFILTER_TID_MASK: AtomicU64 = AtomicU64::new(0);
+    /// Held by the tests that reset `PREFILTER_TID_MASK`.
+    static PREFILTER_TID_LOCK: Mutex<()> = Mutex::new(());
     static POSTFILTER_TID_MASK: AtomicU64 = AtomicU64::new(0);
     static POSTFILTER_CALLS: AtomicI32 = AtomicI32::new(0);
     static COMPRESSION_BUDGET_PREFILTER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -8768,6 +8544,7 @@ mod tests {
 
     #[test]
     fn test_c_chunk_source_size_errors_match_read_chunk_header() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let data: Vec<u8> = (0..128u32).flat_map(|i| i.to_le_bytes()).collect();
         let chunk = compress(
             &data,
@@ -9152,9 +8929,11 @@ mod tests {
         );
     }
 
-    // Env-var tests mutate the process environment, so they must run serially.
+    // Env-var tests mutate the process environment, so they must run serially, also with
+    // the tests that call functions which read it (the Blosc1 calls, `blosc2_compress`,
+    // `blosc2_decompress`, creating a context and `blosc2_chunk_*` with cparams).
     // We also restore the prior value on exit to avoid cross-test bleed.
-    static BLOSC_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static BLOSC_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct EnvGuard {
         key: &'static str,
@@ -10247,7 +10026,7 @@ mod tests {
     }
 
     #[test]
-    fn test_delta_maskout_masked_block_zero_matches_c_reference_state() {
+    fn test_delta_maskout_masked_block_zero_still_decodes_reference() {
         let data: Vec<u8> = (0..512u32)
             .flat_map(|i| i.wrapping_mul(17).to_le_bytes())
             .collect();
@@ -10271,26 +10050,12 @@ mod tests {
             decompress_into_with_dparams(&chunk, &mut dest, &dparams).unwrap(),
             data.len()
         );
-        let mut expected = vec![0u8; data.len() - 512];
-        for block_idx in 1..4 {
-            let block_start = block_idx * 512;
-            for i in 0..512 {
-                expected[(block_idx - 1) * 512 + i] = data[block_start + i] ^ data[i] ^ 0xA5;
-            }
-        }
         assert_eq!(&dest[..512], &[0xA5; 512]);
-        assert_eq!(&dest[512..], &expected);
+        assert_eq!(&dest[512..], &data[512..]);
 
         let allocated = decompress_with_dparams(&chunk, &dparams).unwrap();
-        let mut allocated_expected = vec![0u8; data.len() - 512];
-        for block_idx in 1..4 {
-            let block_start = block_idx * 512;
-            for i in 0..512 {
-                allocated_expected[(block_idx - 1) * 512 + i] = data[block_start + i] ^ data[i];
-            }
-        }
         assert_eq!(&allocated[..512], &[0; 512]);
-        assert_eq!(&allocated[512..], &allocated_expected);
+        assert_eq!(&allocated[512..], &data[512..]);
     }
 
     #[test]
@@ -11059,12 +10824,14 @@ mod tests {
             compress_block_with_scratch(
                 &data,
                 &data,
+                None,
                 0,
                 data.len(),
                 false,
                 &cparams,
                 true,
                 1,
+                None,
                 &mut buf1,
                 &mut buf2,
                 &mut compress_buf,
@@ -11321,7 +11088,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prefilter_delta_reference_uses_raw_first_block() {
+    fn test_prefilter_delta_roundtrips_with_inverse_postfilter() {
         let data: Vec<u8> = (0..2048u32)
             .flat_map(|i| i.wrapping_mul(17).to_le_bytes())
             .collect();
@@ -11346,6 +11113,248 @@ mod tests {
         assert_eq!(
             decompress_with_dparams(&compressed, &dparams).unwrap(),
             data
+        );
+    }
+
+    fn add_prefilter(params: &mut PrefilterParams<'_>) -> i32 {
+        for (dst, src) in params.output.iter_mut().zip(params.input) {
+            *dst = src.wrapping_add(0x11);
+        }
+        0
+    }
+
+    fn triple_postfilter(params: &mut PostfilterParams<'_>) -> i32 {
+        for (dst, src) in params.output.iter_mut().zip(params.input) {
+            *dst = src.wrapping_mul(3);
+        }
+        0
+    }
+
+    // Blocks after the first one are decoded against block 0 as the filters see it:
+    // after the prefilter and before the postfilter.
+    #[test]
+    fn test_delta_reference_with_prefilter_and_with_postfilter() {
+        let data: Vec<u8> = (0..16384u32)
+            .flat_map(|i| (i / 100 * 0x0102_0305).to_le_bytes())
+            .collect();
+        let added: Vec<u8> = data.iter().map(|byte| byte.wrapping_add(0x11)).collect();
+        let blocksize = 4096;
+        for filters in [
+            [0, 0, 0, 0, BLOSC_DELTA, BLOSC_SHUFFLE],
+            [0, 0, 0, 0, BLOSC_SHUFFLE, BLOSC_DELTA],
+            [0, 0, 0, 0, BLOSC_DELTA, 0],
+        ] {
+            for use_dict in [false, true] {
+                for (prefilter, stored) in [(None, &data), (Some(add_prefilter as _), &added)] {
+                    let mut cparams = CParams {
+                        compcode: BLOSC_ZSTD,
+                        typesize: 4,
+                        blocksize: blocksize as i32,
+                        filters,
+                        use_dict,
+                        prefilter,
+                        ..Default::default()
+                    };
+                    let chunk = compress(&data, &cparams).unwrap();
+                    let header = ChunkHeader::read(&chunk).unwrap();
+                    assert!(!header.memcpyed(), "{filters:?}");
+                    assert_eq!(header.use_dict(), use_dict);
+                    assert!(decompress(&chunk).unwrap() == *stored);
+                    cparams.nthreads = 4;
+                    assert!(compress(&data, &cparams).unwrap() == chunk);
+
+                    let tripled: Vec<u8> = stored.iter().map(|b| b.wrapping_mul(3)).collect();
+                    let mut dparams = DParams {
+                        nthreads: 4,
+                        postfilter: Some(triple_postfilter),
+                        ..Default::default()
+                    };
+                    assert!(decompress_with_dparams(&chunk, &dparams).unwrap() == tripled);
+                    // Items 1000..3000 span blocks 0 to 2, items 9000..9100 are in block 8.
+                    for (start, nitems) in [(1000, 2000), (9000, 100)] {
+                        let items = get_items_with_dparams(&chunk, start, nitems, &dparams);
+                        assert!(items.unwrap() == tripled[start * 4..(start + nitems) * 4]);
+                    }
+                    for masked in [[0, 5], [1, 15]] {
+                        let maskout: Vec<bool> = (0..16).map(|i| masked.contains(&i)).collect();
+                        dparams.block_maskout = Some(maskout.clone());
+                        let mut dest = vec![0xEE; data.len()];
+                        decompress_into_with_dparams(&chunk, &mut dest, &dparams).unwrap();
+                        for (idx, block) in dest.chunks(blocksize).enumerate() {
+                            if maskout[idx] {
+                                assert!(block.iter().all(|&byte| byte == 0xEE));
+                            } else {
+                                assert!(block == &tripled[idx * blocksize..][..blocksize]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static COUNTING_PREFILTER_CALLS: AtomicU8 = AtomicU8::new(0);
+
+    fn counting_prefilter(params: &mut PrefilterParams<'_>) -> i32 {
+        let call = COUNTING_PREFILTER_CALLS.fetch_add(1, AtomicOrdering::SeqCst);
+        for (dst, src) in params.output.iter_mut().zip(params.input) {
+            *dst = src.wrapping_add(call);
+        }
+        0
+    }
+
+    // The delta reference and the stored block 0 come from the same call.
+    #[test]
+    fn test_prefilter_runs_once_per_block_with_delta() {
+        let data: Vec<u8> = (0..16384u32)
+            .flat_map(|i| (i / 100 * 0x0102_0305).to_le_bytes())
+            .collect();
+        for (nthreads, use_dict) in [(1, false), (4, false), (1, true)] {
+            COUNTING_PREFILTER_CALLS.store(0, AtomicOrdering::SeqCst);
+            let cparams = CParams {
+                compcode: BLOSC_ZSTD,
+                typesize: 4,
+                blocksize: 4096,
+                filters: [0, 0, 0, 0, BLOSC_DELTA, BLOSC_SHUFFLE],
+                use_dict,
+                nthreads,
+                prefilter: Some(counting_prefilter),
+                ..Default::default()
+            };
+            let chunk = compress(&data, &cparams).unwrap();
+            let header = ChunkHeader::read(&chunk).unwrap();
+            assert!(!header.memcpyed());
+            assert_eq!(header.use_dict(), use_dict);
+            assert_eq!(COUNTING_PREFILTER_CALLS.load(AtomicOrdering::SeqCst), 16);
+            let decoded = decompress(&chunk).unwrap();
+            for (block, original) in decoded.chunks(4096).zip(data.chunks(4096)) {
+                let call = block[0].wrapping_sub(original[0]);
+                assert!(block
+                    .iter()
+                    .zip(original)
+                    .all(|(a, b)| a.wrapping_sub(*b) == call));
+            }
+        }
+    }
+
+    fn third_block_failing_prefilter(params: &mut PrefilterParams<'_>) -> i32 {
+        params.output.copy_from_slice(params.input);
+        i32::from(params.nblock == 2)
+    }
+
+    // With a dictionary only the discarded blocks become zeros, not the whole chunk.
+    #[test]
+    fn test_discarded_prefilter_block_with_delta_and_dictionary() {
+        let mut data: Vec<u8> = (1..=16384u32)
+            .flat_map(|i| (i / 100 + 1).to_le_bytes())
+            .collect();
+        let cparams = CParams {
+            compcode: BLOSC_ZSTD,
+            typesize: 4,
+            blocksize: 4096,
+            filters: [0, 0, 0, 0, BLOSC_DELTA, BLOSC_SHUFFLE],
+            use_dict: true,
+            prefilter: Some(third_block_failing_prefilter),
+            prefilter_output_is_disposable: true,
+            ..Default::default()
+        };
+        let chunk = compress(&data, &cparams).unwrap();
+        assert!(ChunkHeader::read(&chunk).unwrap().use_dict());
+        data[2 * 4096..3 * 4096].fill(0);
+        assert!(decompress(&chunk).unwrap() == data);
+    }
+
+    #[test]
+    fn test_blocksize_above_the_format_limit_is_rejected() {
+        let limit = BLOSC2_MAXBLOCKSIZE as i32;
+        let cparams = |blocksize, typesize| CParams {
+            blocksize,
+            typesize,
+            ..Default::default()
+        };
+        let error = Err("Blocksize too large");
+        assert_eq!(checked_blocksize(&cparams(limit, 1), i32::MAX), Ok(limit));
+        assert_eq!(checked_blocksize(&cparams(limit + 1, 1), i32::MAX), error);
+        assert_eq!(checked_blocksize(&cparams(i32::MAX, 8), 600_000_000), error);
+        // What counts is the resulting blocksize.
+        assert_eq!(checked_blocksize(&cparams(i32::MAX, 1), 1000), Ok(1000));
+        assert_eq!(
+            checked_blocksize(&cparams(limit + 1, 7), i32::MAX),
+            Ok(limit / 7 * 7)
+        );
+        for typesize in [1, 4, 16, 255] {
+            for clevel in 0..=9 {
+                for compcode in [BLOSC_BLOSCLZ, BLOSC_LZ4HC, BLOSC_ZSTD] {
+                    let auto = CParams {
+                        compcode,
+                        clevel,
+                        ..cparams(0, typesize)
+                    };
+                    assert!(checked_blocksize(&auto, BLOSC2_MAX_BUFFERSIZE).is_ok());
+                }
+            }
+        }
+
+        // Rejected before the (never touched) input is read.
+        let data = vec![0u8; limit as usize + 1];
+        let cparams = cparams(limit + 1, 1);
+        assert_eq!(compress(&data, &cparams), Err("Blocksize too large"));
+        let zeros = special_chunk_with_cparams_no_env;
+        assert_eq!(
+            zeros(BLOSC2_SPECIAL_ZERO, data.len(), &cparams, None),
+            Err("Blocksize too large")
+        );
+        assert_eq!(
+            blosc2_error_code("Blocksize too large"),
+            BLOSC2_ERROR_INVALID_PARAM
+        );
+    }
+
+    #[test]
+    fn test_nan_chunk_with_blocks_smaller_than_an_item() {
+        for (typesize, blocksize) in [(4, 2), (8, 4), (8, 3)] {
+            let cparams = CParams {
+                typesize,
+                blocksize,
+                ..Default::default()
+            };
+            let chunk =
+                special_chunk_with_cparams_no_env(BLOSC2_SPECIAL_NAN, 80, &cparams, None).unwrap();
+            assert_eq!(ChunkHeader::read(&chunk).unwrap().blocksize, blocksize);
+            let expected = if typesize == 4 {
+                f32::NAN.to_le_bytes().repeat(20)
+            } else {
+                f64::NAN.to_le_bytes().repeat(10)
+            };
+            assert_eq!(decompress(&chunk).unwrap(), expected);
+            let item = typesize as usize;
+            assert_eq!(getitem(&chunk, 3, 2).unwrap(), expected[..2 * item]);
+        }
+    }
+
+    fn last_block_failing_prefilter(params: &mut PrefilterParams<'_>) -> i32 {
+        params.output.copy_from_slice(params.input);
+        i32::from(params.nblock as usize == params.user_data)
+    }
+
+    #[test]
+    fn test_memcpy_fallback_reports_prefilter_error() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // The output is full before the last block, so only the fallback gets there.
+        let data = noisy_bytes(1 << 16);
+        let cctx = CContext::new(CParams {
+            compcode: BLOSC_LZ4,
+            typesize: 1,
+            blocksize: 256,
+            filters: [0; BLOSC2_MAX_FILTERS],
+            prefilter: Some(last_block_failing_prefilter),
+            prefilter_user_data: data.len() / 256 - 1,
+            ..Default::default()
+        });
+        let mut dest = vec![0u8; data.len() + BLOSC2_MAX_OVERHEAD];
+        assert_eq!(
+            cctx.compress_into(&data, &mut dest),
+            Err("Execution of prefilter function failed")
         );
     }
 
@@ -11411,65 +11420,186 @@ mod tests {
     }
 
     #[test]
-    fn test_c_source_write_ordinal_matches_c_buffer_rotation() {
-        let mut filters = [BLOSC_NOFILTER; BLOSC2_MAX_FILTERS];
-        filters[0] = BLOSC_SHUFFLE;
-        filters[1] = BLOSC_BITSHUFFLE;
-        filters[2] = BLOSC_TRUNC_PREC;
-        filters[3] = BLOSC_DELTA;
-        let cparams = CParams {
-            filters,
-            ..Default::default()
-        };
-        assert_eq!(c_source_write_active_ordinal(&cparams), Some(3));
-        assert!(c_forward_pipeline_writes_source(&cparams));
+    fn test_delta_with_three_or_more_filters_round_trips() {
+        let mut state = 0x9E37_79B9u32;
+        let noisy: Vec<u8> = (0..32768u32)
+            .flat_map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                state.to_le_bytes()
+            })
+            .collect();
+        let sequential: Vec<u8> = (0..32768u32).flat_map(|i| (i * 3).to_le_bytes()).collect();
+        for filters in [
+            [BLOSC_DELTA, BLOSC_SHUFFLE, BLOSC_BITSHUFFLE, 0, 0, 0],
+            [0, BLOSC_DELTA, BLOSC_SHUFFLE, 0, BLOSC_SHUFFLE, 0],
+            [
+                BLOSC_DELTA,
+                BLOSC_SHUFFLE,
+                BLOSC_BITSHUFFLE,
+                BLOSC_SHUFFLE,
+                0,
+                0,
+            ],
+        ] {
+            for data in [&sequential, &noisy] {
+                for (nthreads, use_dict) in [(1, false), (3, false), (1, true)] {
+                    let cparams = CParams {
+                        compcode: BLOSC_LZ4,
+                        typesize: 4,
+                        blocksize: 4096,
+                        filters,
+                        nthreads,
+                        use_dict,
+                        ..Default::default()
+                    };
+                    let chunk = compress(data, &cparams).unwrap();
+                    assert!(decompress(&chunk).unwrap() == *data, "{filters:?}");
+                    let limit = Some(data.len() + BLOSC2_MAX_OVERHEAD);
+                    let chunk = compress_chunk_with_output_limit(data, &cparams, limit).unwrap();
+                    assert!(decompress(&chunk).unwrap() == *data, "{filters:?}");
+                }
+            }
+        }
+    }
 
-        let cparams = CParams {
-            prefilter: Some(xor_prefilter),
-            ..cparams
-        };
-        assert_eq!(c_source_write_active_ordinal(&cparams), None);
+    fn noisy_bytes(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut data = Vec::with_capacity(len + 8);
+        while data.len() < len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            data.extend_from_slice(&state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes());
+        }
+        data.truncate(len);
+        data
     }
 
     #[test]
-    fn test_dictionary_training_samples_emulate_c_source_alias() {
-        let mut filters = [BLOSC_NOFILTER; BLOSC2_MAX_FILTERS];
-        filters[0] = BLOSC_SHUFFLE;
-        filters[1] = BLOSC_BITSHUFFLE;
-        filters[2] = BLOSC_DELTA;
-        let data: Vec<u8> = (0..4096u32)
-            .flat_map(|i| i.wrapping_mul(37).rotate_left(5).to_le_bytes())
-            .collect();
-        let cparams = CParams {
-            compcode: BLOSC_LZ4,
-            clevel: 5,
+    #[ignore = "needs about 7 GB of memory"]
+    fn test_incompressible_chunk_near_two_gb_falls_back_to_memcpy() {
+        let data = noisy_bytes(BLOSC2_MAX_BUFFERSIZE as usize);
+        for (nthreads, use_dict) in [(8, false), (1, false), (1, true)] {
+            let cparams = CParams {
+                compcode: BLOSC_LZ4,
+                typesize: 4,
+                nthreads,
+                use_dict,
+                ..Default::default()
+            };
+            let chunk = compress(&data, &cparams).unwrap();
+            assert!(ChunkHeader::read(&chunk).unwrap().memcpyed());
+            assert!(decompress(&chunk).unwrap() == data);
+        }
+    }
+
+    #[test]
+    fn test_delta_last_memcpy_fallback_keeps_prefilter_output() {
+        let data = noisy_bytes(1 << 16);
+        let mut cparams = CParams {
             typesize: 4,
-            blocksize: 1024,
-            splitmode: BLOSC_NEVER_SPLIT,
-            filters,
-            use_dict: true,
-            nthreads: 1,
+            filters: [0, 0, 0, 0, BLOSC_SHUFFLE, BLOSC_DELTA],
+            prefilter: Some(xor_prefilter),
             ..Default::default()
         };
-        let blocksize = compute_blocksize(&cparams, data.len() as i32) as usize;
-        let nblocks = data.len().div_ceil(blocksize);
+        let chunk = compress(&data, &cparams).unwrap();
+        // The plain no-filter pipeline is the reference for what the prefilter produces.
+        cparams.filters = [0; BLOSC2_MAX_FILTERS];
+        let reference = compress(&data, &cparams).unwrap();
+        assert!(decompress(&reference).unwrap() != data);
+        assert!(decompress(&chunk).unwrap() == decompress(&reference).unwrap());
+    }
 
-        assert!(c_forward_pipeline_writes_source(&cparams));
-        assert!(
-            filtered_blocks_for_dict(&data, &cparams, blocksize, nblocks, 4, false, true)
-                .unwrap()
-                .len()
-                > 1
-        );
-
-        let safe_cparams = CParams {
-            filters: [0, 0, 0, 0, BLOSC_DELTA, BLOSC_SHUFFLE],
-            ..cparams
+    fn reentrant_roundtrip(nthreads: i16) -> i32 {
+        let data: Vec<u8> = (0..65536u32).flat_map(|i| i.to_le_bytes()).collect();
+        let cparams = CParams {
+            typesize: 4,
+            blocksize: 16384,
+            nthreads,
+            ..Default::default()
         };
-        let compressed = compress(&data, &safe_cparams).unwrap();
-        let header = ChunkHeader::read(&compressed).unwrap();
-        assert!(header.use_dict());
-        assert_eq!(decompress(&compressed).unwrap(), data);
+        let chunk = compress(&data, &cparams).unwrap();
+        let roundtrip = decompress_with_threads(&chunk, nthreads).unwrap();
+        i32::from(roundtrip != data)
+    }
+
+    fn reentrant_prefilter(params: &mut PrefilterParams<'_>) -> i32 {
+        params.output.copy_from_slice(params.input);
+        reentrant_roundtrip(params.user_data as i16)
+    }
+
+    fn reentrant_postfilter(params: &mut PostfilterParams<'_>) -> i32 {
+        params.output.copy_from_slice(params.input);
+        reentrant_roundtrip(params.user_data as i16)
+    }
+
+    #[test]
+    fn test_callbacks_may_reenter_compress_and_decompress() {
+        let data: Vec<u8> = (0..65536u32).flat_map(|i| i.to_le_bytes()).collect();
+        for (nthreads, inner_threads) in [(1, 1), (1, 3), (3, 1), (3, 3), (3, 2)] {
+            let cparams = CParams {
+                typesize: 4,
+                blocksize: 16384,
+                nthreads,
+                prefilter: Some(reentrant_prefilter),
+                prefilter_user_data: inner_threads,
+                ..Default::default()
+            };
+            let chunk = compress(&data, &cparams).unwrap();
+            let dparams = DParams {
+                nthreads,
+                postfilter: Some(reentrant_postfilter),
+                postfilter_user_data: inner_threads,
+                ..Default::default()
+            };
+            assert!(decompress_with_dparams(&chunk, &dparams).unwrap() == data);
+        }
+    }
+
+    #[test]
+    fn test_repeatval_above_255_bytes_uses_whole_value() {
+        let value: Vec<u8> = (0..300u32).map(|i| (i * 7 + 1) as u8).collect();
+        // The second size spans several blocks that are no multiple of the value size.
+        for repeats in [10, 10_000] {
+            let expected = value.repeat(repeats);
+            let chunk = blosc2_chunk_repeatval(expected.len(), &value).unwrap();
+            assert!(decompress(&chunk).unwrap() == expected);
+            // Items are header-typesize (1 byte) units here, as in C.
+            assert_eq!(getitem(&chunk, 5, 700).unwrap(), &expected[5..705]);
+            assert_eq!(getitem(&chunk, 299, 2).unwrap(), &expected[299..301]);
+            let dparams = DParams {
+                postfilter: Some(xor_postfilter),
+                ..Default::default()
+            };
+            let plain = decompress_with_dparams(&chunk, &dparams).unwrap();
+            let items = get_items_with_dparams(&chunk, 5, 700, &dparams).unwrap();
+            assert_eq!(items, &plain[5..705]);
+        }
+    }
+
+    #[test]
+    fn test_special_chunk_rejects_truncating_typesize() {
+        #[cfg(target_pointer_width = "64")]
+        assert!(blosc2_chunk_zeros(16, (1usize << 32) + 8).is_err());
+    }
+
+    #[test]
+    fn test_dict_compression_falls_back_to_memcpy_within_max_overhead() {
+        let data = noisy_bytes(65536);
+        for compcode in [BLOSC_LZ4, BLOSC_LZ4HC, BLOSC_ZSTD] {
+            for len in [2, 40, 1000, 4000, 65536] {
+                let cparams = CParams {
+                    compcode,
+                    typesize: 4,
+                    use_dict: true,
+                    ..Default::default()
+                };
+                let limit = Some(len + BLOSC2_MAX_OVERHEAD);
+                let chunk =
+                    compress_chunk_with_output_limit(&data[..len], &cparams, limit).unwrap();
+                assert!(decompress(&chunk).unwrap() == data[..len]);
+            }
+        }
     }
 
     #[test]
@@ -11713,6 +11843,7 @@ mod tests {
 
     #[test]
     fn test_parallel_prefilter_receives_worker_tid() {
+        let _lock = PREFILTER_TID_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         PREFILTER_TID_MASK.store(0, AtomicOrdering::SeqCst);
         let data: Vec<u8> = (0..32768u32).flat_map(|i| i.to_le_bytes()).collect();
         let cparams = CParams {
@@ -11904,20 +12035,146 @@ mod tests {
 
     #[test]
     fn test_thread_pool_cache_reuses_same_pool_for_same_thread_count() {
-        let pool_a = thread_pool_for(4).expect("expected cached thread pool");
-        let pool_b = thread_pool_for(4).expect("expected cached thread pool");
+        // A private cache, because other tests use the global one at the same time.
+        let cache = Mutex::new(Vec::new());
+        let pool_a = thread_pool_from(&cache, 4).expect("expected cached thread pool");
+        let pool_b = thread_pool_from(&cache, 4).expect("expected cached thread pool");
         assert!(Arc::ptr_eq(&pool_a, &pool_b));
 
-        let pool_c = thread_pool_for(2).expect("expected cached thread pool");
+        let pool_c = thread_pool_from(&cache, 2).expect("expected cached thread pool");
         assert!(!Arc::ptr_eq(&pool_a, &pool_c));
+    }
+
+    // One pool per job count would not fit in the cache and be started over and over.
+    #[test]
+    fn test_varying_job_counts_reuse_cached_thread_pools() {
+        let requested = 20;
+        let usable = usable_nthreads(requested);
+        if usable < 2 {
+            return;
+        }
+        let cache = Mutex::new(Vec::new());
+        let get = |jobs| thread_pool_for_jobs_from(&cache, requested, jobs);
+        let first: Vec<_> = (2..=30).map(|jobs| get(jobs).unwrap()).collect();
+        for (jobs, (pool, threads)) in (2..=30).zip(&first) {
+            assert_eq!(*threads as usize, jobs.min(usable as usize));
+            let size = pool.current_num_threads();
+            assert!((*threads as usize..=usable as usize).contains(&size));
+            assert!(Arc::ptr_eq(pool, &get(jobs).unwrap().0), "{jobs} jobs");
+        }
+        assert!(get(1).is_none());
+        assert!(thread_pool_for_jobs_from(&cache, 1, 20).is_none());
+    }
+
+    #[test]
+    fn test_thread_pool_cache_keeps_the_most_recently_used_pools() {
+        let cache = Mutex::new(Vec::new());
+        for nthreads in 2..=9 {
+            // Used every time, so never evicted.
+            thread_pool_from(&cache, 2).unwrap();
+            thread_pool_from(&cache, nthreads).unwrap();
+        }
+        let counts: Vec<i16> = lock_thread_pools(&cache).iter().map(|p| p.0).collect();
+        assert_eq!(counts, [7, 8, 2, 9]);
+        assert_eq!(counts.len(), MAX_CACHED_THREAD_POOLS);
     }
 
     #[test]
     fn test_free_cached_resources_clears_thread_pool_cache() {
-        let pool_a = thread_pool_for(3).expect("expected cached thread pool");
+        let pool_a = thread_pool_from(&THREAD_POOLS, 3).expect("expected cached thread pool");
         free_cached_resources();
-        let pool_b = thread_pool_for(3).expect("expected fresh thread pool");
+        let pool_b = thread_pool_from(&THREAD_POOLS, 3).expect("expected fresh thread pool");
         assert!(!Arc::ptr_eq(&pool_a, &pool_b));
+    }
+
+    thread_local! {
+        static LOOP_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    static LOOP_MAX_TID: AtomicI32 = AtomicI32::new(0);
+
+    fn loop_prefilter(params: &mut PrefilterParams<'_>) -> i32 {
+        LOOP_MAX_TID.fetch_max(params.tid, AtomicOrdering::SeqCst);
+        params.output.copy_from_slice(params.input);
+        0
+    }
+
+    fn loop_postfilter(params: &mut PostfilterParams<'_>) -> i32 {
+        LOOP_MAX_TID.fetch_max(params.tid, AtomicOrdering::SeqCst);
+        params.output.copy_from_slice(params.input);
+        0
+    }
+
+    // A worker that waits for another pool runs further items of the loop on top of the
+    // current one, which overflowed the stack for long loops.
+    #[test]
+    fn test_calls_from_rayon_loops_do_not_nest() {
+        let data: Vec<u8> = (0..4096u32).flat_map(|i| i.to_le_bytes()).collect();
+        let cparams = CParams {
+            typesize: 4,
+            blocksize: 2048,
+            nthreads: 2,
+            prefilter: Some(loop_prefilter),
+            ..Default::default()
+        };
+        let dparams = DParams {
+            nthreads: 2,
+            postfilter: Some(loop_postfilter),
+            ..Default::default()
+        };
+        let blocks: Vec<&[u8]> = data.chunks(2048).collect();
+        let chunk = compress(&data, &cparams).unwrap();
+        let memcpyed = compress(
+            &data,
+            &CParams {
+                clevel: 0,
+                ..cparams.clone()
+            },
+        )
+        .unwrap();
+        let mut schunk = crate::schunk::Schunk::new(cparams.clone(), dparams.clone());
+        for _ in 0..4 {
+            schunk.append_buffer(&data).unwrap();
+        }
+
+        let compress_one = || assert!(compress(&data, &cparams).unwrap() == chunk);
+        let compress_all = || assert_eq!(compress_many(&blocks, &cparams).unwrap().len(), 8);
+        let compress_vl = || assert!(compress_vl_blocks(&blocks, &cparams).is_ok());
+        let decompress_one = || assert!(decompress_with_dparams(&chunk, &dparams).unwrap() == data);
+        let postfilter_memcpyed =
+            || assert!(decompress_with_dparams(&memcpyed, &dparams).unwrap() == data);
+        let decompress_all = || assert_eq!(schunk.decompress_all().unwrap().len(), 4 * data.len());
+        let calls: [(&str, &(dyn Fn() + Sync)); 6] = [
+            ("compress", &compress_one),
+            ("compress_many", &compress_all),
+            ("compress_vl_blocks", &compress_vl),
+            ("decompress", &decompress_one),
+            ("memcpyed postfilter", &postfilter_memcpyed),
+            ("decompress_all", &decompress_all),
+        ];
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        LOOP_MAX_TID.store(0, AtomicOrdering::SeqCst);
+        for (name, call) in calls {
+            // Few enough items that even full nesting fits on a default stack.
+            let max_depth = pool.install(|| {
+                (0..200)
+                    .into_par_iter()
+                    .map(|_| {
+                        let depth = LOOP_DEPTH.get() + 1;
+                        LOOP_DEPTH.set(depth);
+                        call();
+                        LOOP_DEPTH.set(depth - 1);
+                        depth
+                    })
+                    .max()
+            });
+            assert_eq!(max_depth, Some(1), "{name}");
+        }
+        // The indices of the caller's own pool must not leak into the callbacks.
+        assert_eq!(LOOP_MAX_TID.load(AtomicOrdering::SeqCst), 0);
     }
 
     #[test]
@@ -12810,6 +13067,7 @@ mod tests {
 
     #[test]
     fn test_special_chunk_with_cparams_allows_dict_for_special_chunks() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let cparams = CParams {
             compcode: BLOSC_BLOSCLZ,
             typesize: 1,
@@ -12825,6 +13083,7 @@ mod tests {
 
     #[test]
     fn test_special_chunk_cparams_skip_unused_codec_and_user_filter_execution() {
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut dest = vec![0u8; BLOSC_EXTENDED_HEADER_LENGTH];
         let unsupported_codec = CParams {
             compcode: 250,
@@ -12856,7 +13115,7 @@ mod tests {
     }
 
     #[test]
-    fn test_special_repeatval_with_large_cparams_typesize_uses_header_typesize_like_c() {
+    fn test_special_repeatval_with_large_cparams_typesize_decodes_whole_value_like_c() {
         let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _compressor = EnvGuard::remove("BLOSC_COMPRESSOR");
         let _typesize = EnvGuard::remove("BLOSC_TYPESIZE");
@@ -12877,10 +13136,8 @@ mod tests {
             header.cbytes as usize,
             BLOSC_EXTENDED_HEADER_LENGTH + value.len()
         );
-        assert_eq!(
-            decompress(&repeated).unwrap(),
-            vec![value[0]; value.len() * 2]
-        );
+        // C decodes the whole stored value, although the header typesize is 1.
+        assert_eq!(decompress(&repeated).unwrap(), value.repeat(2));
 
         assert!(
             blosc2_chunk_repeatval_with_cparams(value.len() * 2, &value[..299], &cparams).is_err()
@@ -12926,7 +13183,7 @@ mod tests {
     }
 
     #[test]
-    fn test_getitem_large_special_repeatval_uses_header_typesize_like_c() {
+    fn test_getitem_large_special_repeatval_matches_decompressed_bytes() {
         let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _compressor = EnvGuard::remove("BLOSC_COMPRESSOR");
         let _typesize = EnvGuard::remove("BLOSC_TYPESIZE");
@@ -12940,12 +13197,12 @@ mod tests {
         let repeated = blosc2_chunk_repeatval_with_cparams(value.len() * 2, &value, &cparams)
             .expect("large repeat-value payload should be accepted");
 
-        assert_eq!(
-            decompress(&repeated).unwrap(),
-            vec![value[0]; value.len() * 2]
-        );
-        assert_eq!(getitem(&repeated, 0, 6).unwrap(), vec![value[0]; 6]);
-        assert_eq!(getitem(&repeated, 10, 4).unwrap(), vec![value[0]; 4]);
+        // C decodes the whole stored value, although the header typesize is 1.
+        assert_eq!(decompress(&repeated).unwrap(), value.repeat(2));
+        // Items are 1 byte, as in C. Unlike C's getitem, which then repeats the first byte
+        // of the value, they are the bytes that a full decompression gives.
+        assert_eq!(getitem(&repeated, 0, 6).unwrap(), &value[..6]);
+        assert_eq!(getitem(&repeated, 10, 4).unwrap(), &value[10..14]);
 
         let dctx = DContext::new(DParams {
             postfilter: Some(xor_postfilter),
@@ -12954,14 +13211,14 @@ mod tests {
         });
         assert_eq!(
             dctx.get_items(&repeated, 10, 4).unwrap(),
-            vec![value[0] ^ 0x5a; 4]
+            [10u8, 11, 12, 13].map(|byte| byte ^ 0x5a)
         );
         let mut dest = vec![0u8; 4];
         assert_eq!(
             blosc2_getitem_ctx_c(&dctx, &repeated, repeated.len() as i32, 10, 4, &mut dest, 4,),
             4
         );
-        assert_eq!(dest, vec![value[0] ^ 0x5a; 4]);
+        assert_eq!(dest, [10u8, 11, 12, 13].map(|byte| byte ^ 0x5a));
     }
 
     #[test]
@@ -13519,8 +13776,8 @@ mod tests {
                     encoder: Some(c_abi_sequence_codec_compress),
                     decoder: Some(c_abi_sequence_codec_decompress),
                 };
-                codecs::blosc2_register_codec_abi(&codec as *const codecs::Blosc2CodecAbi)
-                    == BLOSC2_ERROR_SUCCESS
+                let status = unsafe { codecs::blosc2_register_codec_abi(&codec) };
+                status == BLOSC2_ERROR_SUCCESS
             })
             .expect("test needs an available user codec ID")
     }
@@ -13798,8 +14055,8 @@ mod tests {
                     encoder: Some(c_abi_copy_codec_compress),
                     decoder: None,
                 };
-                codecs::blosc2_register_codec_abi(&codec as *const codecs::Blosc2CodecAbi)
-                    == BLOSC2_ERROR_SUCCESS
+                let status = unsafe { codecs::blosc2_register_codec_abi(&codec) };
+                status == BLOSC2_ERROR_SUCCESS
             })
             .expect("test needs an available user codec ID");
 
@@ -14793,6 +15050,7 @@ mod tests {
 
     #[test]
     fn test_parallel_vl_prefilter_receives_worker_tid() {
+        let _lock = PREFILTER_TID_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         PREFILTER_TID_MASK.store(0, AtomicOrdering::SeqCst);
         let blocks: Vec<Vec<u8>> = (0..64)
             .map(|idx| format!("payload-block-{idx:03}-with-padding").into_bytes())

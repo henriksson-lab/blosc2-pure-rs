@@ -250,6 +250,11 @@ assert_eq!(written, data.len());
 assert_eq!(restored, data);
 ```
 
+`nthreads` has no effect when the calling thread is a rayon worker, for example inside a
+`par_iter` loop or a `ThreadPool::install`: the call then runs serially on that thread. In a
+loop this is usually the faster choice too. For a single large buffer, make the call from
+outside the rayon pool to get block-level threading.
+
 ### Chunk metadata and item slicing
 
 ```rust

@@ -246,7 +246,7 @@ fn output_has_space(op: usize, len: usize, op_limit: usize) -> bool {
 /// of [`compress`]: it walks the hash table and accumulates the number of
 /// output bytes that the real encoder would emit (`oc`), then returns
 /// `bytes_read / bytes_written`. Low ratios cause the caller to bail out
-/// and store the block uncompressed.
+/// and store the block uncompressed. `htab` must be zeroed.
 fn get_cratio_with_htab<const USE_SSE2_MATCH: bool>(
     data: &[u8],
     maxlen: usize,
@@ -255,7 +255,6 @@ fn get_cratio_with_htab<const USE_SSE2_MATCH: bool>(
     hash_shift: u32,
     htab: &mut [u32],
 ) -> f64 {
-    htab.fill(0);
     let data_ptr = data.as_ptr();
     let limit = maxlen.min(htab.len()).min(data.len());
     if limit < 13 {
@@ -466,9 +465,10 @@ pub fn compress(clevel: i32, input: &[u8], output: &mut [u8]) -> i32 {
 
 fn compress_impl<const USE_SSE2_MATCH: bool>(clevel: i32, input: &[u8], output: &mut [u8]) -> i32 {
     let length = input.len();
-    let maxout = output.len();
+    let maxout = output.len().min(i32::MAX as usize);
 
-    if length < 16 || maxout < 66 {
+    // C takes and returns `int` sizes.
+    if length < 16 || length > i32::MAX as usize || maxout < 66 {
         return 0;
     }
 
@@ -502,9 +502,13 @@ fn compress_impl<const USE_SSE2_MATCH: bool>(clevel: i32, input: &[u8], output: 
     let hashlen = 1usize << hashlog;
     let hash_shift = 32 - hashlog as u32;
     let mut htab_storage = std::mem::MaybeUninit::<[u32; 1 << HASH_LOG]>::uninit();
-    // SAFETY: We only ever read entries from `htab[..hashlen]` after explicitly
-    // zeroing that prefix, and the compressor never touches the unused suffix.
-    let htab = unsafe { &mut *htab_storage.as_mut_ptr() };
+    // SAFETY: `hashlen <= 1 << HASH_LOG`, so the prefix is inside the storage,
+    // and it is zeroed before the slice is made. The rest is never used.
+    let htab = unsafe {
+        let ptr = htab_storage.as_mut_ptr().cast::<u32>();
+        ptr.write_bytes(0, hashlen);
+        std::slice::from_raw_parts_mut(ptr, hashlen)
+    };
     let shift = length - maxlen;
     let cratio = get_cratio_with_htab::<USE_SSE2_MATCH>(
         &input[shift..],
@@ -512,7 +516,7 @@ fn compress_impl<const USE_SSE2_MATCH: bool>(clevel: i32, input: &[u8], output: 
         minlen,
         ipshift,
         hash_shift,
-        &mut htab[..hashlen],
+        htab,
     );
 
     let cratio_table: [f64; 10] = [0.0, 2.0, 1.5, 1.2, 1.2, 1.2, 1.2, 1.15, 1.1, 1.0];
@@ -520,7 +524,7 @@ fn compress_impl<const USE_SSE2_MATCH: bool>(clevel: i32, input: &[u8], output: 
         return 0;
     }
 
-    htab[..hashlen].fill(0);
+    htab.fill(0);
 
     let ip_bound = length - 1;
     let ip_limit = length - 12;

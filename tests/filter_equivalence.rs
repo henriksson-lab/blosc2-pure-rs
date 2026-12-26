@@ -934,7 +934,7 @@ fn test_public_c_style_filter_registration_rejects_global_ids_like_c() {
             "C accepted global filter id {id}"
         );
         assert_eq!(
-            blosc2_register_filter(&rust_filter),
+            unsafe { blosc2_register_filter(&rust_filter) },
             c_rc,
             "Rust C-style registration must match C for global filter id {id}"
         );
@@ -961,7 +961,10 @@ fn test_public_c_style_filter_registration_rejects_global_ids_like_c() {
         unsafe { ffi::blosc2_register_filter(&mut c_filter) },
         BLOSC2_ERROR_SUCCESS
     );
-    assert_eq!(blosc2_register_filter(&rust_filter), BLOSC2_ERROR_SUCCESS);
+    assert_eq!(
+        unsafe { blosc2_register_filter(&rust_filter) },
+        BLOSC2_ERROR_SUCCESS
+    );
 }
 
 #[test]
@@ -1799,5 +1802,146 @@ fn test_bitshuffle_matches_c() {
                 "C bitunshuffle roundtrip failed for typesize={typesize} blocksize={blocksize}"
             );
         }
+    }
+}
+
+#[test]
+fn test_bytedelta_schunk_typesize_above_255_matches_c() {
+    let _b = init_blosc2();
+    let typesize = 300i32;
+    let data: Vec<u8> = (0..typesize as usize * 100 + 7)
+        .map(|i| (i / 3) as u8)
+        .collect();
+    for filter in [BLOSC_FILTER_BYTEDELTA, BLOSC_FILTER_BYTEDELTA_BUGGY] {
+        for nthreads in [1i16, 3] {
+            let filters = [0, 0, 0, 0, BLOSC_SHUFFLE, filter];
+            let mut schunk = Schunk::new(
+                CParams {
+                    compcode: BLOSC_BLOSCLZ,
+                    typesize,
+                    blocksize: 9000,
+                    nthreads,
+                    filters,
+                    ..Default::default()
+                },
+                DParams::default(),
+            );
+            schunk.append_buffer(&data).unwrap();
+            assert_eq!(schunk.decompress_chunk(0).unwrap(), data);
+            let mut frame = schunk.to_contiguous_frame();
+            let c_frame = unsafe {
+                // Rust frame read by C.
+                let c_schunk =
+                    ffi::blosc2_schunk_from_buffer(frame.as_mut_ptr(), frame.len() as i64, true);
+                assert!(!c_schunk.is_null());
+                let mut out = vec![0u8; data.len()];
+                let rc = ffi::blosc2_schunk_decompress_chunk(
+                    c_schunk,
+                    0,
+                    out.as_mut_ptr().cast(),
+                    out.len() as i32,
+                );
+                assert_eq!(rc, data.len() as i32);
+                // C itself loses the bytes after the last whole element.
+                let whole = data.len() - 7;
+                assert!(out[..whole] == data[..whole], "C read of filter {filter}");
+                ffi::blosc2_schunk_free(c_schunk);
+
+                // C frame read by Rust.
+                let mut cparams: ffi::blosc2_cparams = std::mem::zeroed();
+                cparams.compcode = BLOSC_BLOSCLZ;
+                cparams.clevel = 5;
+                cparams.typesize = typesize;
+                cparams.nthreads = 1;
+                cparams.filters = filters;
+                let mut dparams: ffi::blosc2_dparams = std::mem::zeroed();
+                dparams.nthreads = 1;
+                let mut storage = ffi::blosc2_storage {
+                    contiguous: true,
+                    urlpath: std::ptr::null_mut(),
+                    cparams: &mut cparams,
+                    dparams: &mut dparams,
+                    io: std::ptr::null_mut(),
+                };
+                let c_schunk = ffi::blosc2_schunk_new(&mut storage);
+                assert_eq!(
+                    ffi::blosc2_schunk_append_buffer(c_schunk, data.as_ptr().cast(), whole as i32),
+                    1
+                );
+                let mut ptr: *mut u8 = std::ptr::null_mut();
+                let mut needs_free = false;
+                let len = ffi::blosc2_schunk_to_buffer(c_schunk, &mut ptr, &mut needs_free);
+                assert!(len > 0 && !needs_free);
+                let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+                ffi::blosc2_schunk_free(c_schunk);
+                bytes
+            };
+            let schunk = Schunk::from_contiguous_frame(&c_frame).unwrap();
+            assert!(
+                schunk.decompress_chunk(0).unwrap() == data[..data.len() - 7],
+                "Rust read of filter {filter}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_c_decodes_rust_delta_first_and_filter_tails() {
+    let _b = init_blosc2();
+    let data: Vec<u8> = (0..20003usize).map(|i| (i / 5) as u8).collect();
+    let decode = |chunk: &[u8]| unsafe {
+        let mut dparams: ffi::blosc2_dparams = std::mem::zeroed();
+        dparams.nthreads = 1;
+        let ctx = ffi::blosc2_create_dctx(dparams);
+        let mut out = vec![0u8; data.len()];
+        let rc = ffi::blosc2_decompress_ctx(
+            ctx,
+            chunk.as_ptr().cast(),
+            chunk.len() as i32,
+            out.as_mut_ptr().cast(),
+            out.len() as i32,
+        );
+        ffi::blosc2_free_ctx(ctx);
+        assert_eq!(rc, data.len() as i32);
+        out
+    };
+    for filters in [
+        [0, 0, 0, 0, BLOSC_DELTA, BLOSC_SHUFFLE],
+        [0, 0, 0, BLOSC_DELTA, BLOSC_SHUFFLE, BLOSC_BITSHUFFLE],
+        [
+            0,
+            0,
+            BLOSC_DELTA,
+            BLOSC_SHUFFLE,
+            BLOSC_BITSHUFFLE,
+            BLOSC_SHUFFLE,
+        ],
+    ] {
+        for typesize in [1, 3, 4, 8] {
+            for blocksize in [0, 4096] {
+                let cparams = CParams {
+                    compcode: BLOSC_BLOSCLZ,
+                    typesize,
+                    blocksize,
+                    filters,
+                    ..Default::default()
+                };
+                let chunk = compress(&data, &cparams).unwrap();
+                assert!(decode(&chunk) == data, "{filters:?} {typesize} {blocksize}");
+            }
+        }
+    }
+    // The backward pass of the truncation filters is a no-op or a full copy, so
+    // C returns the trailing bytes too.
+    for (filter, meta) in [(BLOSC_TRUNC_PREC, 20), (BLOSC_FILTER_INT_TRUNC, 0xFE)] {
+        let cparams = CParams {
+            compcode: BLOSC_BLOSCLZ,
+            typesize: 4,
+            filters: [0, 0, 0, 0, 0, filter],
+            filters_meta: [0, 0, 0, 0, 0, meta],
+            ..Default::default()
+        };
+        let chunk = compress(&data, &cparams).unwrap();
+        assert_eq!(decode(&chunk)[20000..], data[20000..], "filter {filter}");
     }
 }

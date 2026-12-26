@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const CLI_DEFAULT_CHUNKSIZE: usize = 1_000_000;
@@ -156,6 +157,14 @@ fn compress_file(input: &Path, output: &Path, options: CompressOptions) -> io::R
     let mut buf = vec![0u8; options.chunksize];
 
     let first_read = read_next_chunk(&mut finput, &mut buf)?;
+
+    // The first chunk is the largest one, so check it before replacing the output.
+    if first_read.min(options.blocksize as usize) > BLOSC2_MAXBLOCKSIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("blocksize must not exceed {BLOSC2_MAXBLOCKSIZE} bytes"),
+        ));
+    }
 
     remove_existing_output_like_c(output);
     if c_frame_storage_output_still_exists(output) {
@@ -357,6 +366,14 @@ fn write_lazy_decompressed_chunks<W: Write>(
 ) -> io::Result<()> {
     let mut data = vec![0u8; schunk.chunksize];
     let mut chunk = Vec::new();
+    // Plugin filters may need the schunk, its typesize and its b2nd metalayer.
+    // The handle is only checked for being non-null by the built-in filters.
+    let mut dparams = schunk.dparams.clone();
+    dparams.schunk = schunk as *const LazySchunk as usize;
+    dparams.typesize = schunk.cparams.typesize;
+    if let Some(layer) = schunk.metalayers.iter().find(|layer| layer.name == "b2nd") {
+        dparams.b2nd_metalayer = Some(layer.content.clone());
+    }
     for i in 0..schunk.nchunks() {
         let chunk = schunk
             .compressed_chunk_bytes_into_with_file(i, &mut chunk, frame_file.as_mut())
@@ -366,9 +383,8 @@ fn write_lazy_decompressed_chunks<W: Write>(
         if chunk_nbytes > data.len() {
             return Err(io::Error::other("Decompression error.  Error code: -6"));
         }
-        let dsize =
-            compress::decompress_chunk_into_with_dparams(&chunk, &mut data, &schunk.dparams)
-                .map_err(|_| io::Error::other("Decompression error.  Error code: -1"))?;
+        let dsize = compress::decompress_chunk_into_with_dparams(&chunk, &mut data, &dparams)
+            .map_err(|_| io::Error::other("Decompression error.  Error code: -1"))?;
         writer.write_all(&data[..dsize])?;
     }
     Ok(())
@@ -534,8 +550,8 @@ fn compression_stats_lines(nbytes: i64, cbytes: i64, elapsed_secs: f64) -> (Stri
 
 fn print_compression_stats(nbytes: i64, cbytes: i64, elapsed_secs: f64) {
     let (ratio_line, time_line) = compression_stats_lines(nbytes, cbytes, elapsed_secs);
-    println!("{ratio_line}");
-    println!("{time_line}");
+    print_line(&ratio_line);
+    print_line(&time_line);
 }
 
 fn decompression_stats_lines(nbytes: i64, cbytes: i64, elapsed_secs: f64) -> (String, String) {
@@ -557,8 +573,8 @@ fn decompression_stats_lines(nbytes: i64, cbytes: i64, elapsed_secs: f64) -> (St
 
 fn print_decompression_stats(nbytes: i64, cbytes: i64, elapsed_secs: f64) {
     let (ratio_line, time_line) = decompression_stats_lines(nbytes, cbytes, elapsed_secs);
-    println!("{ratio_line}");
-    println!("{time_line}");
+    print_line(&ratio_line);
+    print_line(&time_line);
 }
 
 fn version_info_line() -> String {
@@ -569,7 +585,18 @@ fn version_info_line() -> String {
 }
 
 fn print_version_info() {
-    println!("{}", version_info_line());
+    print_line(&version_info_line());
+}
+
+/// Set when a status line could not be written to stdout.
+static STDOUT_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Print a status line. A closed or full stdout must not stop the requested
+/// work, so failures are only recorded and `main` reports them at the end.
+fn print_line(line: &str) {
+    if writeln!(io::stdout(), "{line}").is_err() {
+        STDOUT_FAILED.store(true, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -868,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn compress_empty_input_creates_decompressible_empty_chunk_frame() {
+    fn compress_empty_input_creates_decompressible_empty_frame() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("empty.bin");
         let output = dir.path().join("empty.b2frame");
@@ -878,9 +905,9 @@ mod tests {
         compress_file(&input, &output, default_test_options(CLI_DEFAULT_CHUNKSIZE)).unwrap();
 
         let schunk = Schunk::open_frame_at(&output, 0).unwrap();
-        assert_eq!(schunk.nchunks(), 1);
+        // C also counts no chunks in frames without data.
+        assert_eq!(schunk.nchunks(), 0);
         assert_eq!(schunk.nbytes, 0);
-        assert!(schunk.cbytes > 0);
 
         decompress_file(&output, &restored, Some(1)).unwrap();
         assert_eq!(std::fs::read(restored).unwrap(), b"");
@@ -1145,5 +1172,9 @@ fn main() {
     if let Err(e) = result {
         c_example_print_error(&e);
         std::process::exit(c_example_exit_status(&e));
+    }
+    if STDOUT_FAILED.load(Ordering::Relaxed) {
+        c_example_print_error(&io::Error::other("Cannot write to standard output."));
+        std::process::exit(1);
     }
 }
