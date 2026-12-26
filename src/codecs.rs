@@ -9,6 +9,7 @@
 
 pub mod blosclz;
 
+#[cfg(any(feature = "plugin-ndlz", feature = "plugin-zfp"))]
 use crate::b2nd::B2ndMeta;
 use crate::constants::*;
 use std::cell::RefCell;
@@ -98,6 +99,11 @@ pub struct CodecCallbackContext<'a> {
 }
 
 /// C-ABI compression parameters passed to raw `blosc2_codec` callbacks.
+///
+/// `schunk` is always null, as in C for a chunk without a super-chunk: a
+/// [`Schunk`](crate::schunk::Schunk) does not have the layout of `blosc2_schunk`.
+/// `codec_params` is the caller's own value and may be anything. All other
+/// pointers are null.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Blosc2CParams {
@@ -122,7 +128,7 @@ pub struct Blosc2CParams {
 }
 
 impl Blosc2CParams {
-    fn from_context(ctx: &CodecCParamsContext, schunk: usize) -> Self {
+    fn from_context(ctx: &CodecCParamsContext) -> Self {
         Self {
             compcode: ctx.compcode,
             compcode_meta: ctx.compcode_meta,
@@ -132,7 +138,7 @@ impl Blosc2CParams {
             nthreads: ctx.nthreads,
             blocksize: ctx.blocksize,
             splitmode: ctx.splitmode,
-            schunk: schunk as *mut c_void,
+            schunk: std::ptr::null_mut(),
             filters: ctx.filters,
             filters_meta: ctx.filters_meta,
             prefilter: None,
@@ -156,7 +162,7 @@ impl Blosc2CParams {
                 nthreads: 1,
                 blocksize: 0,
                 splitmode: BLOSC_FORWARD_COMPAT_SPLIT,
-                schunk: ctx.chunk.schunk as *mut c_void,
+                schunk: std::ptr::null_mut(),
                 filters: [
                     BLOSC_NOFILTER,
                     BLOSC_NOFILTER,
@@ -174,12 +180,16 @@ impl Blosc2CParams {
                 codec_params: std::ptr::null_mut(),
                 filter_params: [std::ptr::null_mut(); BLOSC2_MAX_FILTERS],
             },
-            |cparams| Self::from_context(cparams, ctx.chunk.schunk),
+            Self::from_context,
         )
     }
 }
 
 /// C-ABI decompression parameters passed to raw `blosc2_codec` callbacks.
+///
+/// `schunk` is always null, as in C for a chunk without a super-chunk: a
+/// [`Schunk`](crate::schunk::Schunk) does not have the layout of `blosc2_schunk`.
+/// The other pointers are null too.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Blosc2DParams {
@@ -191,10 +201,10 @@ pub struct Blosc2DParams {
 }
 
 impl Blosc2DParams {
-    fn from_context(ctx: &CodecDParamsContext, schunk: usize) -> Self {
+    fn from_context(ctx: &CodecDParamsContext) -> Self {
         Self {
             nthreads: ctx.nthreads,
-            schunk: schunk as *mut c_void,
+            schunk: std::ptr::null_mut(),
             postfilter: None,
             postparams: std::ptr::null_mut(),
             typesize: ctx.typesize,
@@ -205,12 +215,12 @@ impl Blosc2DParams {
         ctx.dparams.map_or_else(
             || Self {
                 nthreads: 1,
-                schunk: ctx.chunk.schunk as *mut c_void,
+                schunk: std::ptr::null_mut(),
                 postfilter: None,
                 postparams: std::ptr::null_mut(),
                 typesize: 8,
             },
-            |dparams| Self::from_context(dparams, ctx.chunk.schunk),
+            Self::from_context,
         )
     }
 }
@@ -315,6 +325,8 @@ impl UserCodecCompress {
                 };
                 let mut cparams = Blosc2CParams::from_pipeline(ctx);
                 let chunk = codec_chunk_arg(src.as_ptr(), ctx);
+                // SAFETY: the contract of the ABI registration functions covers the
+                // callback; the pointers and lengths come from live slices.
                 unsafe {
                     callback(
                         src.as_ptr(),
@@ -364,6 +376,8 @@ impl UserCodecDecompress {
                 };
                 let mut dparams = Blosc2DParams::from_pipeline(ctx);
                 let chunk = codec_chunk_arg(src.as_ptr(), ctx);
+                // SAFETY: the contract of the ABI registration functions covers the
+                // callback; the pointers and lengths come from live slices.
                 unsafe {
                     callback(
                         src.as_ptr(),
@@ -506,6 +520,7 @@ struct Lz4Stream(*mut lz4_pure::sys::LZ4StreamEncode);
 
 impl Drop for Lz4Stream {
     fn drop(&mut self) {
+        // SAFETY: the matching create function returned it, and nothing else frees it.
         unsafe {
             lz4_pure::sys::LZ4_freeStream(self.0);
         }
@@ -516,6 +531,7 @@ struct Lz4hcStream(*mut lz4_pure::sys::LZ4StreamHC);
 
 impl Drop for Lz4hcStream {
     fn drop(&mut self) {
+        // SAFETY: the matching create function returned it, and nothing else frees it.
         unsafe {
             lz4_pure::sys::LZ4_freeStreamHC(self.0);
         }
@@ -528,6 +544,7 @@ thread_local! {
     static ZSTD_CCTX: RefCell<Option<Box<ZSTD_CCtx>>> = const { RefCell::new(None) };
     // Cache one prepared dictionary per worker across blocks of the same chunk.
     static ZSTD_CDICT: RefCell<Option<(Vec<u8>, Box<ZSTD_CDict>)>> = const { RefCell::new(None) };
+    static ZSTD_DDICT: RefCell<Option<Box<ZSTD_DDict>>> = const { RefCell::new(None) };
     static ZSTD_DICT_DCTX: RefCell<Box<ZSTD_DCtx>> = RefCell::new(ZSTD_createDCtx());
     static ZSTD_DCTX: RefCell<Box<ZSTD_DCtx>> = RefCell::new(ZSTD_createDCtx());
 }
@@ -640,6 +657,15 @@ pub fn blosc2_register_codec_c(codec: Option<&Blosc2Codec>) -> i32 {
 /// need to stay valid for the duration of this call. The `encoder` and
 /// `decoder` callbacks must follow the C-Blosc2 callback contract and stay
 /// callable, from any thread, for the rest of the program.
+///
+/// The callbacks may use `input` and `output` up to the given lengths, and may
+/// read the fields of the `cparams` or `dparams` struct during the call. Unlike
+/// in C they may not dereference the other pointers: `schunk` is null (it is
+/// never a C `blosc2_schunk`), and safe code can set `codec_params` and `chunk`
+/// to any value, through [`CParams`](crate::compress::CParams) and
+/// [`CodecChunkContext`]. Those two may only be dereferenced if the whole program
+/// is known to pass valid ones; the crate's own chunk functions pass `chunk` as
+/// the start of the source buffer or compressed chunk.
 ///
 /// Safe code cannot call it:
 ///
@@ -1389,6 +1415,7 @@ fn lz4_compress(clevel: u8, src: &[u8], dest: &mut [u8]) -> i32 {
         return 0;
     };
     let accel = lz4_acceleration(clevel);
+    // SAFETY: the pointers and lengths come from live slices.
     unsafe {
         LZ4_compress_fast(
             src.as_ptr() as *const c_char,
@@ -1422,6 +1449,7 @@ fn lz4hc_compress(clevel: u8, src: &[u8], dest: &mut [u8]) -> i32 {
         return 0;
     };
 
+    // SAFETY: the pointers and lengths come from live slices.
     unsafe {
         LZ4_compress_HC(
             src.as_ptr() as *const c_char,
@@ -1483,9 +1511,12 @@ fn lz4_compress_with_dict(clevel: u8, src: &[u8], dest: &mut [u8], dict: &[u8]) 
         if stream.is_null() {
             return 0;
         }
+        // SAFETY: `stream` is owned by this thread and not freed before it ends; the
+        // other pointers and lengths come from live slices. The dictionary is copied.
         unsafe {
             LZ4_loadDict(stream, dict.as_ptr() as *const c_char, dict_len);
         }
+        // SAFETY: as above.
         let written = unsafe {
             LZ4_compress_fast_continue(
                 stream,
@@ -1536,10 +1567,13 @@ fn lz4hc_compress_with_dict(clevel: u8, src: &[u8], dest: &mut [u8], dict: &[u8]
         if stream.is_null() {
             return 0;
         }
+        // SAFETY: `stream` is owned by this thread and not freed before it ends; the
+        // other pointers and lengths come from live slices. The dictionary is copied.
         unsafe {
             LZ4_resetStreamHC_fast(stream, i32::from(clevel));
             LZ4_loadDictHC(stream, dict.as_ptr() as *const c_char, dict_len);
         }
+        // SAFETY: as above.
         let written = unsafe {
             LZ4_compress_HC_continue(
                 stream,
@@ -1567,6 +1601,7 @@ fn lz4_decompress_with_dict(src: &[u8], dest: &mut [u8], dict: &[u8]) -> i32 {
         return 0;
     };
 
+    // SAFETY: the pointers and lengths come from live slices.
     let written = unsafe {
         LZ4_decompress_safe_usingDict(
             src.as_ptr() as *const c_char,
@@ -1698,16 +1733,33 @@ fn zstd_decompress(src: &[u8], dest: &mut [u8]) -> i32 {
 
 /// Decompress a zstd block that was compressed with the given preset dictionary.
 fn zstd_decompress_with_dict(src: &[u8], dest: &mut [u8], dict: &[u8]) -> i32 {
-    let n = ZSTD_DICT_DCTX
-        .with(|slot| ZSTD_decompress_usingDict(&mut slot.borrow_mut(), dest, src, dict));
-    zstd_normalize_result(Some(n))
+    let n = ZSTD_DDICT.with(|cache| {
+        let mut cached = cache.borrow_mut();
+        // Compare the bytes: another chunk's dictionary may have the same address and length.
+        if !cached
+            .as_ref()
+            .is_some_and(|ddict| ZSTD_DDict_dictContent(ddict) == dict)
+        {
+            *cached = ZSTD_createDDict(dict);
+        }
+        let ddict = cached.as_ref()?;
+        let n = ZSTD_DICT_DCTX
+            .with(|slot| ZSTD_decompress_usingDDict(&mut slot.borrow_mut(), dest, src, ddict));
+        if dict.len() > BLOSC2_MAXDICTSIZE {
+            *cached = None;
+        }
+        Some(n)
+    });
+    zstd_normalize_result(n)
 }
 
+#[cfg(feature = "plugin-ndlz")]
 fn read_u16_le(src: &[u8], pos: usize) -> Option<u16> {
     let bytes: [u8; 2] = src.get(pos..pos + 2)?.try_into().ok()?;
     Some(u16::from_le_bytes(bytes))
 }
 
+#[cfg(feature = "plugin-ndlz")]
 fn read_i32_le(src: &[u8], pos: usize) -> Option<i32> {
     let bytes: [u8; 4] = src.get(pos..pos + 4)?.try_into().ok()?;
     Some(i32::from_le_bytes(bytes))
@@ -1788,6 +1840,7 @@ fn xxh32_seed1(input: &[u8]) -> u32 {
     hash ^ (hash >> 16)
 }
 
+#[cfg(feature = "plugin-ndlz")]
 fn compress_ndlz_plugin_block(
     meta: u8,
     src: &[u8],
@@ -1814,6 +1867,7 @@ fn compress_ndlz_plugin_block(
     )
 }
 
+#[cfg(feature = "plugin-ndlz")]
 fn decompress_ndlz_plugin_block(meta: u8, src: &[u8], dest: &mut [u8]) -> i32 {
     match meta {
         4 | 8 => decompress_ndlz_cell_stream(meta as usize, src, dest),
@@ -2411,6 +2465,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
     op as i32
 }
 
+#[cfg(feature = "plugin-ndlz")]
 fn ndlz_copy_rows_from_stream(
     cell: &mut [u8],
     cell_shape: usize,
@@ -2429,6 +2484,7 @@ fn ndlz_copy_rows_from_stream(
     Some(())
 }
 
+#[cfg(feature = "plugin-ndlz")]
 fn decompress_ndlz_cell_stream(cell_shape: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     if src.len() < 8 {
         return 0;
@@ -2937,6 +2993,34 @@ mod tests {
     }
 
     #[test]
+    fn zstd_dict_cache_tells_dictionaries_at_the_same_address_apart() {
+        let dicts = [b'a', b'k'].map(|first| -> Vec<u8> {
+            (0..512u32)
+                .map(|i| first + (i.wrapping_mul(i).wrapping_mul(7) >> 3) as u8 % 10)
+                .collect()
+        });
+        let blocks = dicts.each_ref().map(|dict| {
+            let data = dict[100..400].to_vec();
+            let mut compressed = vec![0; 1024];
+            let cbytes = zstd_compress_with_dict(&data, &mut compressed, 5, dict);
+            assert!(cbytes > 0 && cbytes < 100);
+            compressed.truncate(cbytes as usize);
+            (data, compressed)
+        });
+        let mut shared = vec![0; 512];
+        for idx in [0, 1, 1, 0] {
+            shared.copy_from_slice(&dicts[idx]);
+            let (data, compressed) = &blocks[idx];
+            let mut decoded = vec![0; data.len()];
+            assert_eq!(
+                zstd_decompress_with_dict(compressed, &mut decoded, &shared),
+                data.len() as i32
+            );
+            assert_eq!(&decoded, data);
+        }
+    }
+
+    #[test]
     fn known_global_codec_metadata_matches_c_registry() {
         for (code, _name) in [
             (BLOSC_CODEC_NDLZ, "ndlz"),
@@ -3072,6 +3156,7 @@ mod tests {
         src.len() as i32
     }
 
+    #[cfg(feature = "plugin-zfp")]
     fn codec_test_context<'a>(b2nd_metalayer: Option<&'a [u8]>) -> CodecCallbackContext<'a> {
         CodecCallbackContext {
             compcode: BLOSC_CODEC_NDLZ,
@@ -3474,7 +3559,8 @@ mod tests {
             C_ABI_COMPRESS_FILTER_LAST.load(Ordering::SeqCst),
             BLOSC_NOFILTER
         );
-        assert_eq!(C_ABI_COMPRESS_SCHUNK.load(Ordering::SeqCst), 0x1234);
+        // A Rust `Schunk` is not a `blosc2_schunk`, so C callbacks get null.
+        assert_eq!(C_ABI_COMPRESS_SCHUNK.load(Ordering::SeqCst), 0);
         assert_eq!(
             C_ABI_COMPRESS_CHUNK.load(Ordering::SeqCst),
             source_chunk.as_ptr() as usize
@@ -3534,7 +3620,7 @@ mod tests {
         );
         assert_eq!(C_ABI_DECOMPRESS_META.load(Ordering::SeqCst), 0x5a);
         assert_eq!(C_ABI_DECOMPRESS_TYPESIZE.load(Ordering::SeqCst), 4);
-        assert_eq!(C_ABI_DECOMPRESS_SCHUNK.load(Ordering::SeqCst), 0x1234);
+        assert_eq!(C_ABI_DECOMPRESS_SCHUNK.load(Ordering::SeqCst), 0);
         assert_eq!(
             C_ABI_DECOMPRESS_CHUNK.load(Ordering::SeqCst),
             compressed_chunk_bytes.as_ptr() as usize

@@ -196,7 +196,7 @@ fn run_seed(seed: u64, dir: &Path) {
                 new[rng.below(2)] = 1 + rng.below(10) as i64;
                 handles[0].0.resize(new.to_vec()).unwrap();
                 for view in &handles[1..] {
-                    // Outdated, or still right if no chunk was added or removed.
+                    // Outdated, or still right if the shape did not change.
                     if let Ok(data) = view.0.to_dense_buffer() {
                         assert_eq!(data, model, "{what}");
                     }

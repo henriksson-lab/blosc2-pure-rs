@@ -1468,7 +1468,7 @@ fn test_raw_c_abi_codec_registration_forwards_codec_params_like_c() {
         RAW_CODEC_LAST_CODEC_PARAMS.load(Ordering::SeqCst),
         0xc0decafe
     );
-    assert_eq!(RAW_CODEC_LAST_CPARAMS_SCHUNK.load(Ordering::SeqCst), 0x1357);
+    assert_eq!(RAW_CODEC_LAST_CPARAMS_SCHUNK.load(Ordering::SeqCst), 0);
     let dparams = DParams {
         postfilter_user_data: 0x5678,
         schunk: 0x2468,
@@ -1505,7 +1505,7 @@ fn test_raw_c_abi_codec_registration_forwards_codec_params_like_c() {
         0,
         "raw C ABI decoder postparams must not be fabricated from Rust postfilter user_data"
     );
-    assert_eq!(RAW_CODEC_LAST_DPARAMS_SCHUNK.load(Ordering::SeqCst), 0x2468);
+    assert_eq!(RAW_CODEC_LAST_DPARAMS_SCHUNK.load(Ordering::SeqCst), 0);
 
     let vl_blocks: Vec<Vec<u8>> = [17usize, 64, 9]
         .iter()
@@ -1587,7 +1587,7 @@ fn test_raw_c_abi_codec_registration_forwards_codec_params_like_c() {
         0,
         "raw C ABI VL decoder postparams must not be fabricated from Rust postfilter user_data"
     );
-    assert_eq!(RAW_CODEC_LAST_DPARAMS_SCHUNK.load(Ordering::SeqCst), 0x8642);
+    assert_eq!(RAW_CODEC_LAST_DPARAMS_SCHUNK.load(Ordering::SeqCst), 0);
     assert_eq!(compress::decompress_vl_blocks(&vlchunk).unwrap(), vl_blocks);
 }
 

@@ -34,13 +34,21 @@ fn hash_function_shift_nonzero(seq: u32, hash_shift: u32) -> u32 {
     seq.wrapping_mul(2654435761) >> hash_shift
 }
 
-/// Unaligned little-endian load of a 32-bit word from `base + pos`.
+/// Unaligned native-endian load of a 32-bit word from `base + pos`.
+///
+/// # Safety
+///
+/// `base + pos .. base + pos + 4` must be readable.
 #[inline(always)]
 unsafe fn readu32_ptr(base: *const u8, pos: usize) -> u32 {
     std::ptr::read_unaligned(base.add(pos).cast::<u32>())
 }
 
 /// Read `htab[idx]` without bounds checking.
+///
+/// # Safety
+///
+/// `idx < htab.len()`.
 #[inline(always)]
 unsafe fn htab_get(htab: &[u32], idx: usize) -> u32 {
     debug_assert!(idx < htab.len());
@@ -48,6 +56,10 @@ unsafe fn htab_get(htab: &[u32], idx: usize) -> u32 {
 }
 
 /// Write `htab[idx] = value` without bounds checking.
+///
+/// # Safety
+///
+/// `idx < htab.len()`.
 #[inline(always)]
 unsafe fn htab_set(htab: &mut [u32], idx: usize, value: u32) {
     debug_assert!(idx < htab.len());
@@ -70,6 +82,8 @@ fn matching_prefix_len(a: u64, b: u64) -> usize {
 /// Extend a "run" — a sequence of bytes equal to `data[ip - 1]` — starting
 /// at `ip`, by reading the source via `refp` and stopping at `ip_bound`.
 /// Returns the position of the first byte that breaks the run.
+///
+/// The raw reads need `ip <= ip_bound <= data.len()` and `refp <= ip`.
 #[inline]
 fn get_run(data: &[u8], mut ip: usize, ip_bound: usize, mut refp: usize) -> usize {
     debug_assert!(ip > 0 && ip <= data.len());
@@ -108,6 +122,10 @@ fn get_match(data: &[u8], ip: usize, ip_bound: usize, refp: usize) -> usize {
 
 /// SSE2-accelerated match scanner that compares 16 bytes at a time
 /// (x86_64 variant).
+///
+/// # Safety
+///
+/// SSE2 must be available, `ip <= ip_bound <= data.len()` and `refp <= ip`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
 unsafe fn get_match_16_x86_64(
@@ -143,6 +161,10 @@ unsafe fn get_match_16_x86_64(
 
 /// SSE2-accelerated match scanner that compares 16 bytes at a time
 /// (32-bit x86 variant).
+///
+/// # Safety
+///
+/// SSE2 must be available, `ip <= ip_bound <= data.len()` and `refp <= ip`.
 #[cfg(target_arch = "x86")]
 #[target_feature(enable = "sse2")]
 unsafe fn get_match_16_x86(data: &[u8], mut ip: usize, ip_bound: usize, mut refp: usize) -> usize {
@@ -174,6 +196,8 @@ unsafe fn get_match_16_x86(data: &[u8], mut ip: usize, ip_bound: usize, mut refp
 /// Portable match scanner: compare 8 bytes at a time using unaligned
 /// 64-bit loads, then a byte-by-byte tail. Returns one past the first
 /// differing byte.
+///
+/// The raw reads need `ip <= ip_bound <= data.len()` and `refp <= ip`.
 #[inline]
 fn get_match_generic(data: &[u8], mut ip: usize, ip_bound: usize, mut refp: usize) -> usize {
     let base = data.as_ptr();

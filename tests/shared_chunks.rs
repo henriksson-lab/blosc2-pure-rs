@@ -677,9 +677,11 @@ fn views_are_outdated_once_the_array_changes_its_chunk_layout() {
         B2ndArray::from_dense_buffer(grid(&[4, 4]).unwrap(), &values, cparams, DParams::default())
             .unwrap()
     };
-    let changes: [fn(&mut B2ndArray); 5] = [
+    let changes: [fn(&mut B2ndArray); 6] = [
         |array| array.resize(vec![4, 6]).unwrap(),
         |array| array.resize(vec![2, 4]).unwrap(),
+        // No chunk comes or goes, but views would still have the old shape.
+        |array| array.resize(vec![4, 3]).unwrap(),
         |array| {
             array.resize(vec![2, 4]).unwrap();
             array.resize(vec![2, 8]).unwrap();
@@ -720,10 +722,10 @@ fn views_are_outdated_once_the_array_changes_its_chunk_layout() {
         }
     }
 
-    // A resize within the last chunks keeps the layout, so the view stays valid.
+    // A resize to the same shape changes nothing, so the view stays valid.
     let mut array = create();
     let view = array.expand_dims_view(&[true, false, false]).unwrap();
-    array.resize(vec![4, 3]).unwrap();
+    array.resize(vec![4, 4]).unwrap();
     assert!(view.to_dense_buffer().is_ok());
 
     // A resized view becomes an array of its own.
@@ -733,6 +735,46 @@ fn views_are_outdated_once_the_array_changes_its_chunk_layout() {
     view.set_slice(&[0, 0, 0], &[1, 1, 1], &[99]).unwrap();
     assert_eq!(view.get_slice(&[0, 0, 0], &[1, 1, 1]).unwrap(), [99]);
     assert_eq!(array.to_dense_buffer().unwrap(), values);
+}
+
+/// A view with the old shape would clear new items as if they were padding.
+#[test]
+fn views_cannot_clear_items_added_within_a_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    for attached in [false, true] {
+        let meta = B2ndMeta::new(vec![3], vec![4], vec![2], "|u1", 0).unwrap();
+        let cparams = CParams {
+            typesize: 1,
+            ..Default::default()
+        };
+        let mut array =
+            B2ndArray::from_dense_buffer(meta, &[1, 2, 3], cparams, DParams::default()).unwrap();
+        if attached {
+            let path = dir.path().join("array");
+            array.save(&path).unwrap();
+            array = B2ndArray::open(&path).unwrap();
+        }
+        let mut view = array.expand_dims_view(&[true, false]).unwrap();
+        array.resize(vec![4]).unwrap();
+        array.set_slice(&[3], &[4], &[99]).unwrap();
+        let result = view.set_slice(&[0, 0], &[1, 3], &[7, 8, 9]);
+        assert!(result.unwrap_err().contains("outdated"));
+        assert_eq!(array.to_dense_buffer().unwrap(), [1, 2, 3, 99]);
+    }
+
+    // The other way round, the view becomes an array of its own.
+    let meta = B2ndMeta::new(vec![3], vec![4], vec![2], "|u1", 0).unwrap();
+    let cparams = CParams {
+        typesize: 1,
+        ..Default::default()
+    };
+    let mut array =
+        B2ndArray::from_dense_buffer(meta, &[1, 2, 3], cparams, DParams::default()).unwrap();
+    let mut view = array.expand_dims_view(&[true, false]).unwrap();
+    view.resize(vec![1, 4]).unwrap();
+    view.set_slice(&[0, 3], &[1, 4], &[99]).unwrap();
+    array.set_slice(&[0], &[3], &[7, 8, 9]).unwrap();
+    assert_eq!(view.to_dense_buffer().unwrap(), [1, 2, 3, 99]);
 }
 
 /// With work proportional to the whole array for every chunk, this takes

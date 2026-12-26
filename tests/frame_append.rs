@@ -1,0 +1,648 @@
+//! Appending to frames on disk, and other writes that must not depend on what
+//! else a super-chunk holds.
+#[cfg(feature = "_ffi")]
+mod common;
+
+use blosc2_pure_rs::b2nd::{B2ndArray, B2ndMeta};
+use blosc2_pure_rs::compress::{self, CParams, DParams};
+use blosc2_pure_rs::constants::*;
+use blosc2_pure_rs::schunk::{frame, Schunk};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const CHUNK: usize = 4096;
+
+fn cparams() -> CParams {
+    CParams {
+        typesize: 4,
+        ..Default::default()
+    }
+}
+
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 24) as u8
+    })
+    .take(len)
+    .collect()
+}
+
+fn chunks_of(schunk: &Schunk) -> Vec<Vec<u8>> {
+    (0..schunk.nchunks())
+        .map(|idx| schunk.decompress_chunk(idx).unwrap())
+        .collect()
+}
+
+#[cfg(feature = "_ffi")]
+fn check_with_c(path: &Path, offset: u64, chunks: &[Vec<u8>]) {
+    use common::ffi;
+    let _blosc2 = common::Blosc2::new();
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    unsafe {
+        let schunk = ffi::blosc2_schunk_open_offset(path.as_ptr(), offset as i64);
+        assert!(!schunk.is_null());
+        assert_eq!((*schunk).nchunks, chunks.len() as i64);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let mut data = vec![0u8; chunk.len() + 1];
+            let len = ffi::blosc2_schunk_decompress_chunk(
+                schunk,
+                idx as i64,
+                data.as_mut_ptr().cast(),
+                chunk.len() as i32,
+            );
+            assert_eq!(len, chunk.len() as i32, "chunk {idx}");
+            assert_eq!(data[..chunk.len()], chunk[..], "chunk {idx}");
+        }
+        ffi::blosc2_schunk_free(schunk);
+    }
+}
+
+/// Compare a handle and its frame with what they should hold.
+fn check(schunk: &Schunk, path: &Path, offset: u64, chunks: &[Vec<u8>]) {
+    let nbytes: usize = chunks.iter().map(Vec::len).sum();
+    let reopened = Schunk::open_frame_at(path, offset).unwrap();
+    for schunk in [schunk, &reopened] {
+        assert_eq!(chunks_of(schunk), chunks);
+        assert_eq!(schunk.nbytes, nbytes as i64);
+    }
+    assert_eq!(reopened.cbytes, schunk.cbytes);
+    assert_eq!(reopened.chunksize, schunk.chunksize);
+    assert_eq!(reopened.metalayers, schunk.metalayers);
+    assert_eq!(reopened.vlmetalayers, schunk.vlmetalayers);
+    assert_eq!(reopened.frame_len(), schunk.frame_len());
+    let lazy = Schunk::open_lazy_frame_at(path, offset).unwrap();
+    assert_eq!(lazy.decompress_all().unwrap(), chunks.concat());
+    #[cfg(feature = "_ffi")]
+    check_with_c(path, offset, chunks);
+}
+
+/// Write a frame with two chunks and open it.
+fn create(path: &Path, sparse: bool) -> (Schunk, Vec<Vec<u8>>) {
+    let chunks = vec![noise(1, CHUNK), vec![0; CHUNK]];
+    let mut schunk = Schunk::new(cparams(), DParams::default());
+    schunk.add_metalayer("fixed", b"0000").unwrap();
+    for chunk in &chunks {
+        schunk.append_buffer(chunk).unwrap();
+    }
+    if sparse {
+        schunk.write_sparse_frame_dir(path).unwrap();
+    } else {
+        schunk.write_contiguous_frame_path(path).unwrap();
+    }
+    (Schunk::open(path.to_str().unwrap()).unwrap(), chunks)
+}
+
+/// Identifies the file or directory, which is a new one after a full rewrite.
+#[cfg(unix)]
+fn inode(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).unwrap().ino()
+}
+
+/// Keeps the inode of a file from being used again.
+#[cfg(unix)]
+fn assert_kept(path: &Path, change: impl FnOnce()) {
+    let _old = std::fs::File::open(path).unwrap();
+    let before = inode(path);
+    change();
+    assert_eq!(inode(path), before, "the whole frame was written again");
+}
+
+#[cfg(unix)]
+#[test]
+fn appends_only_write_what_is_new() {
+    for sparse in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let (mut schunk, mut chunks) = create(&path, sparse);
+        // The first one replaces the frame, to know exactly what is in it.
+        chunks.push(noise(2, CHUNK));
+        schunk.append_buffer(chunks.last().unwrap()).unwrap();
+        check(&schunk, &path, 0, &chunks);
+        for step in 0..40u64 {
+            assert_kept(&path, || match step % 8 {
+                0 => {
+                    chunks.push(vec![0; CHUNK]);
+                    schunk.append_buffer(chunks.last().unwrap()).unwrap();
+                }
+                1 => {
+                    chunks.extend([noise(step, CHUNK), vec![0; CHUNK], vec![7; CHUNK]]);
+                    let new: Vec<_> = chunks[chunks.len() - 3..]
+                        .iter()
+                        .map(Vec::as_slice)
+                        .collect();
+                    schunk.append_buffers(&new).unwrap();
+                }
+                2 => {
+                    chunks.push(noise(step, CHUNK));
+                    let chunk =
+                        compress::compress_chunk(chunks.last().unwrap(), &cparams()).unwrap();
+                    schunk.append_chunk(&chunk).unwrap();
+                }
+                3 => {
+                    let _ = schunk.try_remove_vlmetalayer("vl").unwrap();
+                    schunk
+                        .add_vlmetalayer("vl", &noise(step, 5000 / (step as usize)))
+                        .unwrap();
+                }
+                4 => schunk
+                    .update_metalayer("fixed", &(step as u32).to_le_bytes())
+                    .unwrap(),
+                _ => {
+                    chunks.push(vec![step as u8; CHUNK]);
+                    schunk.append_buffer(chunks.last().unwrap()).unwrap();
+                }
+            });
+            check(&schunk, &path, 0, &chunks);
+        }
+        // Chunks of other sizes: some of these change how all chunks are stored.
+        for (step, len) in [100, 8, 8, CHUNK, 2 * CHUNK, 40].into_iter().enumerate() {
+            chunks.push(if step % 2 == 0 {
+                vec![0; len]
+            } else {
+                noise(9, len)
+            });
+            schunk.append_buffer(chunks.last().unwrap()).unwrap();
+            check(&schunk, &path, 0, &chunks);
+        }
+        assert_kept(&path, || {
+            chunks.push(vec![0; 60]);
+            schunk.append_buffer(chunks.last().unwrap()).unwrap();
+        });
+        check(&schunk, &path, 0, &chunks);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn appended_arrays_and_vl_blocks_are_written_in_place() {
+    for sparse in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("array");
+        let meta = B2ndMeta::new(vec![20, 10], vec![10, 10], vec![5, 5], "<i4", 0).unwrap();
+        let mut data = noise(3, 800);
+        let array =
+            B2ndArray::from_dense_buffer(meta, &data, cparams(), DParams::default()).unwrap();
+        if sparse {
+            array.save_sframe(&path).unwrap();
+        } else {
+            array.save(&path).unwrap();
+        }
+        let mut array = B2ndArray::open(path.to_str().unwrap()).unwrap();
+        for step in 0..10 {
+            let new = noise(step, 400);
+            data.extend_from_slice(&new);
+            let mut append = || array.append(0, &[10, 10], &new).unwrap();
+            if step == 0 {
+                append();
+            } else {
+                assert_kept(&path, append);
+            }
+            let reopened = B2ndArray::open(path.to_str().unwrap()).unwrap();
+            assert_eq!(reopened.shape(), array.shape());
+            assert_eq!(reopened.to_dense_buffer().unwrap(), data);
+            assert_eq!(array.to_dense_buffer().unwrap(), data);
+        }
+
+        let path = dir.path().join("vl");
+        let mut schunk = Schunk::new(cparams(), DParams::default());
+        schunk.append_vlblocks(&[b"one", b"two two"]).unwrap();
+        if sparse {
+            schunk.write_sparse_frame_dir(&path).unwrap();
+        } else {
+            schunk.write_contiguous_frame_path(&path).unwrap();
+        }
+        let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+        let mut chunks = vec![b"onetwo two".to_vec()];
+        for step in 0..6 {
+            chunks.push([b"three".as_slice(), &[step; 90]].concat());
+            let mut append = || {
+                schunk.append_vlblocks(&[b"three", &[step; 90]]).unwrap();
+            };
+            if step == 0 {
+                append();
+            } else {
+                assert_kept(&path, append);
+            }
+            check(&schunk, &path, 0, &chunks);
+        }
+    }
+}
+
+#[test]
+fn appends_save_direct_edits() {
+    for sparse in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let (mut schunk, mut chunks) = create(&path, sparse);
+        for step in 0..6 {
+            if step == 2 {
+                // Same size, one byte of a stored chunk.
+                let last = schunk.chunks[0].len() - 1;
+                schunk.chunks[0][last] ^= 1;
+                chunks[0] = compress::decompress_chunk(&schunk.chunks[0]).unwrap();
+            }
+            if step == 3 {
+                schunk.chunks.pop();
+                chunks.pop();
+            }
+            if step == 4 {
+                schunk.vlmetalayers.push(blosc2_pure_rs::schunk::Metalayer {
+                    name: "direct".into(),
+                    content: b"edit".to_vec(),
+                });
+            }
+            chunks.push(noise(step, CHUNK));
+            schunk.append_buffer(chunks.last().unwrap()).unwrap();
+            check(&schunk, &path, 0, &chunks);
+        }
+
+        // The totals follow direct edits also when only metadata is written.
+        chunks.push(noise(8, 2 * CHUNK));
+        let chunk = compress::compress_chunk(chunks.last().unwrap(), &cparams()).unwrap();
+        schunk.chunks.push(chunk);
+        schunk.add_vlmetalayer("more", b"metadata").unwrap();
+        check(&schunk, &path, 0, &chunks);
+    }
+}
+
+#[test]
+fn frames_around_an_appended_one_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frames");
+    let (mut first, mut first_chunks) = create(&path, false);
+    for step in 0..3 {
+        first_chunks.push(noise(step, CHUNK));
+        first.append_buffer(first_chunks.last().unwrap()).unwrap();
+    }
+    let mut second = Schunk::new(cparams(), DParams::default());
+    second.append_buffer(&noise(50, CHUNK)).unwrap();
+    let mut second_chunks = vec![noise(50, CHUNK)];
+    let offset = second.append_contiguous_frame_file(&path).unwrap();
+    let mut second = Schunk::open_frame_at(&path, offset).unwrap();
+    for step in 0..4 {
+        second_chunks.push(noise(60 + step, CHUNK));
+        second.append_buffer(second_chunks.last().unwrap()).unwrap();
+        check(&first, &path, 0, &first_chunks);
+        check(&second, &path, offset, &second_chunks);
+    }
+    let old_len = first.frame_len().unwrap() as u64;
+    first_chunks.push(noise(70, CHUNK));
+    first.append_buffer(first_chunks.last().unwrap()).unwrap();
+    check(&first, &path, 0, &first_chunks);
+    let offset = offset + first.frame_len().unwrap() as u64 - old_len;
+    let second = Schunk::open_frame_at(&path, offset).unwrap();
+    check(&second, &path, offset, &second_chunks);
+}
+
+#[test]
+fn stale_handles_do_not_damage_the_frame() {
+    for sparse in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let (one, chunks) = create(&path, sparse);
+        let two = Schunk::open(path.to_str().unwrap()).unwrap();
+        let mut handles = [(one, chunks.clone()), (two, chunks)];
+        for step in 0..60u64 {
+            // Several in a row, so that both get to append in place.
+            let (schunk, chunks) = &mut handles[usize::from(step % 7 < 3)];
+            if step % 5 == 4 {
+                // The compressed size stays the same.
+                chunks[0] = noise(step, CHUNK);
+                schunk.update_chunk(0, &chunks[0]).unwrap();
+            } else {
+                chunks.push(noise(step, CHUNK));
+                schunk.append_buffer(chunks.last().unwrap()).unwrap();
+            }
+            // Whoever wrote last wins.
+            check(schunk, &path, 0, chunks);
+        }
+    }
+}
+
+#[test]
+fn frames_can_be_opened_while_two_handles_append() {
+    for sparse in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        drop(create(&path, sparse));
+        let path = path.to_str().unwrap();
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..2u64)
+                .map(|writer| {
+                    scope.spawn(move || {
+                        let mut schunk = Schunk::open(path).unwrap();
+                        for step in 0..60 {
+                            let data = noise(100 * writer + step, CHUNK);
+                            schunk.append_buffer(&data).unwrap();
+                            // Without this they would hardly ever append in place.
+                            if step % 10 == 9 {
+                                std::thread::sleep(Duration::from_millis(3));
+                            }
+                        }
+                        chunks_of(&schunk)
+                    })
+                })
+                .collect();
+            // A sparse frame is briefly missing while its directory is replaced.
+            while !sparse && writers.iter().any(|writer| !writer.is_finished()) {
+                Schunk::open(path).unwrap().decompress_all().unwrap();
+                let lazy = Schunk::open_lazy_frame(path).unwrap();
+                assert!(lazy.nchunks() >= 2);
+            }
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let saved = chunks_of(&Schunk::open(path).unwrap());
+        assert!(results.contains(&saved));
+    }
+}
+
+fn files(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = match std::fs::read_dir(path) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+        Err(_) => vec![path.to_path_buf()],
+    };
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+        .collect()
+}
+
+const LIMITED_DIR: &str = "BLOSC2_TEST_LIMITED_DIR";
+
+/// Runs in a process that cannot write files of more than 128 KiB.
+#[test]
+fn child_failing_appends_are_undone() {
+    let Some(dir) = std::env::var_os(LIMITED_DIR) else {
+        return;
+    };
+    for sparse in [false, true] {
+        let path = Path::new(&dir).join(if sparse { "sparse" } else { "contiguous" });
+        let (mut schunk, mut chunks) = create(&path, sparse);
+        for step in 0..3 {
+            chunks.push(noise(step, CHUNK));
+            schunk.append_buffer(chunks.last().unwrap()).unwrap();
+        }
+        let mut failures = 0;
+        for step in 0..12 {
+            let before = files(&path);
+            let chunk = noise(step, if step % 3 == 2 { 200_000 } else { 30_000 });
+            // Chunks of any size, so that they can be written in place too.
+            if schunk.append_buffer(&chunk).is_ok() {
+                chunks.push(chunk);
+            } else {
+                failures += 1;
+                assert_eq!(files(&path), before, "step {step}");
+            }
+            check(&schunk, &path, 0, &chunks);
+        }
+        assert!(failures > 3 && failures < 12, "{failures} failures");
+        assert!(schunk.add_vlmetalayer("vl", &noise(5, 200_000)).is_err());
+        check(&schunk, &path, 0, &chunks);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failing_appends_are_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        // Blocks of 512 bytes. Without the trap the signal ends the process.
+        .arg("trap '' XFSZ; ulimit -f 256; exec \"$0\" child_failing_appends_are_undone")
+        .arg(std::env::current_exe().unwrap())
+        .env(LIMITED_DIR, dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(dir.path().join("sparse").exists(), "{stdout}");
+}
+
+#[test]
+fn kind_of_directly_edited_chunks_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let vl = compress::compress_vl_blocks(&[b"hello", b"world!!"], &cparams()).unwrap();
+    let regular = compress::compress_chunk(&[7; 400], &cparams()).unwrap();
+    let mut to_vl = Schunk::new(cparams(), DParams::default());
+    to_vl.chunks.push(vl.clone());
+    let mut to_regular = Schunk::new(cparams(), DParams::default());
+    to_regular.append_vlblocks(&[b"hello"]).unwrap();
+    to_regular.chunks[0] = regular.clone();
+    for (idx, (schunk, data)) in [
+        (to_vl, b"helloworld!!".to_vec()),
+        (to_regular, vec![7; 400]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let from_memory = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        assert_eq!(from_memory.decompress_all().unwrap(), data);
+        let file = dir.path().join(format!("file{idx}"));
+        schunk.write_contiguous_frame_path(&file).unwrap();
+        let sparse = dir.path().join(format!("dir{idx}"));
+        schunk.write_sparse_frame_dir(&sparse).unwrap();
+        for path in [file, sparse] {
+            let opened = Schunk::open(path.to_str().unwrap()).unwrap();
+            assert_eq!(opened.decompress_all().unwrap(), data);
+            #[cfg(feature = "_ffi")]
+            check_with_c(&path, 0, std::slice::from_ref(&data));
+        }
+    }
+
+    // A mix is an error, and then nothing is written.
+    let mut mixed = Schunk::new(cparams(), DParams::default());
+    mixed.chunks = vec![regular, vl];
+    let path = dir.path().join("mixed");
+    assert!(mixed.write_contiguous_frame_path(&path).is_err());
+    assert!(mixed.write_sparse_frame_dir(&path).is_err());
+    assert!(frame::write_sframe_dir(&mixed, &path).is_err());
+    assert!(mixed.append_contiguous_frame_file(&path).is_err());
+    assert!(!path.exists());
+    let mut written = Vec::new();
+    assert!(frame::write_frame_to_writer(&mixed, &mut written).is_err());
+    assert!(written.is_empty());
+}
+
+#[test]
+fn masked_blocks_are_not_erased_by_writes() {
+    let data: Vec<u8> = (0..16 * 1024u32)
+        .flat_map(|i| (i / 3).to_le_bytes())
+        .collect();
+    let mut mask = vec![false; 16];
+    mask[3] = true;
+    let mut cparams = CParams {
+        blocksize: 4096,
+        ..cparams()
+    };
+    cparams.filters[4] = BLOSC_DELTA;
+    let mut schunk = Schunk::new(cparams.clone(), DParams::default());
+    schunk.append_buffer(&data).unwrap();
+    schunk.dparams.block_maskout = Some(mask);
+    cparams.clevel = 1;
+    let copy = schunk
+        .copy_schunk_with_params(cparams, DParams::default())
+        .unwrap();
+    assert_eq!(copy.decompress_all().unwrap(), data);
+    let mut expected = data.clone();
+    expected[1..4].copy_from_slice(&[1, 2, 3]);
+    schunk.set_slice(1, &[1, 2, 3]).unwrap();
+    assert_eq!(schunk.clone().delete_chunk_data(0).unwrap(), expected);
+    schunk.dparams.block_maskout = None;
+    assert_eq!(schunk.decompress_all().unwrap(), expected);
+
+    let data = &data[..6400];
+    let array = || {
+        let meta = B2ndMeta::new(vec![1600], vec![800], vec![100], "<i4", 0).unwrap();
+        let mut array =
+            B2ndArray::from_dense_buffer(meta, data, self::cparams(), DParams::default()).unwrap();
+        let mut mask = vec![false; 8];
+        mask[3] = true;
+        array.schunk.dparams.block_maskout = Some(mask);
+        array
+    };
+    let item = 70_000u32.to_le_bytes();
+    let changes: [fn(&mut B2ndArray, &[u8]); 4] = [
+        |array, item| array.set_slice(&[0], &[1], item).unwrap(),
+        |array, item| array.set_orthogonal_selection(&[vec![0]], item).unwrap(),
+        |array, item| {
+            array.resize(vec![1550]).unwrap();
+            array.resize(vec![1600]).unwrap();
+            array.set_slice(&[0], &[1], item).unwrap();
+        },
+        |array, item| {
+            array.set_slice(&[0], &[1], item).unwrap();
+            let both = array.concatenate(array, 0).unwrap();
+            *array = both.slice(&[0], &[1600]).unwrap();
+        },
+    ];
+    for (idx, change) in changes.iter().enumerate() {
+        let mut array = array();
+        change(&mut array, &item);
+        array.schunk.dparams.block_maskout = None;
+        let mut expected = data.to_vec();
+        expected[..4].copy_from_slice(&item);
+        if idx == 2 {
+            expected[4 * 1550..].fill(0);
+        }
+        assert_eq!(array.to_dense_buffer().unwrap(), expected, "change {idx}");
+    }
+}
+
+/// These used to copy all chunks for every call. The time is compared with that of
+/// such copies, which does not depend on the kind of build.
+#[test]
+fn small_changes_in_memory_do_not_copy_all_chunks() {
+    let chunk = compress::compress_chunk(&noise(1, 1 << 18), &cparams()).unwrap();
+    let mut schunk = Schunk::new(cparams(), DParams::default());
+    for _ in 0..400 {
+        schunk.append_chunk(&chunk).unwrap();
+    }
+    let fastest = |run: &mut dyn FnMut()| {
+        (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                run();
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let copy = fastest(&mut || drop(std::hint::black_box(schunk.chunks.clone())));
+    let other = compress::compress_chunk(&[7; 1 << 18], &cparams()).unwrap();
+    let changes: [&mut dyn FnMut(&mut Schunk); 2] = [
+        // Whole chunks, so that hardly any time goes into compression.
+        &mut |schunk| schunk.set_slice(1 << 18, &[7; 1 << 18]).unwrap(),
+        &mut |schunk| {
+            schunk.insert_chunk(1, &other).unwrap();
+            schunk.delete_chunk(1).unwrap();
+        },
+    ];
+    for (idx, change) in changes.into_iter().enumerate() {
+        let time = fastest(&mut || (0..10).for_each(|_| change(&mut schunk)));
+        assert!(
+            time < copy,
+            "change {idx}: {time:?} for 10, {copy:?} for a copy of all chunks"
+        );
+    }
+}
+
+#[test]
+fn failing_changes_in_memory_keep_all_chunks() {
+    let mut schunk = Schunk::new(cparams(), DParams::default());
+    for seed in 0..4 {
+        schunk.append_buffer(&noise(seed, CHUNK)).unwrap();
+    }
+    let chunk = schunk.chunks[0].clone();
+    // A damaged chunk is only found when the totals are added up.
+    schunk.chunks[2].truncate(3);
+    let before = schunk.chunks.clone();
+    assert!(schunk.delete_chunk(0).is_err());
+    assert_eq!(schunk.chunks, before);
+    assert!(schunk.insert_chunk(1, &chunk).is_err());
+    assert!(schunk.insert_buffer(1, &noise(1, CHUNK)).is_err());
+    assert!(schunk.set_slice(3 * CHUNK, &[1]).is_err());
+    assert_eq!(schunk.chunks, before);
+    // It can still be deleted itself.
+    schunk.delete_chunk(2).unwrap();
+    assert_eq!(schunk.nbytes, 3 * CHUNK as i64);
+}
+
+#[test]
+fn outdated_view_is_not_read_by_several_threads_either() {
+    for nthreads in [1, 4] {
+        let meta = B2ndMeta::new(vec![1, 40], vec![1, 10], vec![1, 5], "<i4", 0).unwrap();
+        let dparams = DParams {
+            nthreads,
+            ..Default::default()
+        };
+        let mut array =
+            B2ndArray::from_dense_buffer(meta, &noise(3, 160), cparams(), dparams).unwrap();
+        let view = array.squeeze_view().unwrap();
+        assert!(view.schunk.decompress_all().is_ok());
+        array.schunk.delete_chunk(0).unwrap();
+        let err = view.schunk.decompress_all().unwrap_err();
+        assert!(err.contains("outdated"), "{err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_sparse_frame_can_be_replaced_with_a_trailing_slash() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    drop(create(&real, true));
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut schunk = Schunk::new(cparams(), DParams::default());
+    schunk.append_buffer(&noise(4, CHUNK)).unwrap();
+    schunk
+        .write_sparse_frame_dir(format!("{}/", link.display()))
+        .unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    let opened = Schunk::open(real.to_str().unwrap()).unwrap();
+    assert_eq!(chunks_of(&opened), [noise(4, CHUNK)]);
+}
+
+#[test]
+fn filled_frame_keeps_its_chunksize() {
+    let dir = tempfile::tempdir().unwrap();
+    for sparse in [false, true] {
+        let path = dir.path().join(format!("frame{sparse}"));
+        let empty = Schunk::new(cparams(), DParams::default());
+        if sparse {
+            empty.write_sparse_frame_dir(&path).unwrap();
+        } else {
+            empty.write_contiguous_frame_path(&path).unwrap();
+        }
+        let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+        schunk.fill_special(5, BLOSC2_SPECIAL_ZERO, 400).unwrap();
+        assert_eq!(schunk.chunksize, 400);
+        check(&schunk, &path, 0, &[vec![0; 20]]);
+    }
+}

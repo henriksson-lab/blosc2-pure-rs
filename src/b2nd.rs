@@ -33,6 +33,7 @@ use crate::constants::{
 use crate::schunk::{blosc2_schunk_to_buffer, ChunkSnapshot, FrameStorage, Schunk};
 use crate::utils::normalized_path;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Name of the fixed-size metalayer that carries the b2nd shape descriptor.
@@ -1003,7 +1004,8 @@ fn b2nd_format_i32_dims_c(dims: &[i32]) -> String {
 pub fn b2nd_print_meta_c(array: &B2ndArray) -> i32 {
     match b2nd_meta_from_print_metalayer(array) {
         Ok(meta) => {
-            print!("{}", b2nd_format_meta_c(&meta));
+            // C ignores what printf returns; `print!` would panic if stdout is closed.
+            let _ = std::io::stdout().write_all(b2nd_format_meta_c(&meta).as_bytes());
             BLOSC2_ERROR_SUCCESS
         }
         Err(code) => code,
@@ -1504,7 +1506,7 @@ impl B2ndArray {
         buffersize: usize,
     ) -> Result<(), &'static str> {
         let (coords, extents, _) = validate_orthogonal_selection_c(&self.meta, selection)?;
-        validate_orthogonal_buffershape_c(buffershape, &extents)?;
+        validate_orthogonal_buffershape(buffershape, &extents)?;
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         let selection_nbytes = product_usize(&extents)?
             .checked_mul(typesize)
@@ -1519,7 +1521,7 @@ impl B2ndArray {
         let dest = dest
             .get_mut(..required_len)
             .ok_or("B2ND destination too small")?;
-        self.read_orthogonal_selection_chunks(&coords, &extents, buffershape, dest, typesize)
+        self.read_orthogonal_selection_chunks(&coords, buffershape, dest, typesize)
     }
 }
 
@@ -2082,9 +2084,9 @@ struct B2ndMetaDecode {
 /// `schunk` is intentionally public for compatibility with the crate's
 /// existing Rust API. An array and its metadata-only expand/squeeze views share
 /// an internal chunk backing while preserving the public owned field. Once the
-/// array adds, removes or reorders chunks, its earlier views return errors; a
-/// view that does so becomes an array of its own, or gets an error if the array
-/// is attached to a file. Direct external mutation of `schunk.chunks` is
+/// array changes its shape or adds, removes or reorders chunks, its earlier views
+/// return errors; a view that does so becomes an array of its own, or gets an
+/// error if the array is attached to a file. Direct external mutation of `schunk.chunks` is
 /// synchronized back to the shared backing when that same [`Schunk`] handle next
 /// enters the Schunk or B2ND API. Mutating chunks through [`Schunk`] methods
 /// remains preferred because Rust cannot intercept raw `Vec` edits before any
@@ -2769,7 +2771,7 @@ impl B2ndArray {
         let chunk_nbytes = self.checked_chunk_nbytes()?;
         let chunks = self.schunk.chunk_snapshot(None)?;
         for linear_chunk in 0..chunk_count {
-            let chunk = chunks.decompress(linear_chunk)?;
+            let chunk = chunks.decompress_unmasked(linear_chunk)?;
             if chunk.len() != chunk_nbytes {
                 return Err("B2ND chunk size does not match metadata");
             }
@@ -3031,9 +3033,10 @@ impl B2ndArray {
         cparams.blocksize =
             b2nd_c_context_blocksize(&meta.blockshape, b2nd_cparams_typesize(&cparams)?)?;
         if meta.chunkshape == self.meta.chunkshape && meta.blockshape == self.meta.blockshape {
-            let copied =
+            let mut copied =
                 self.schunk
                     .copy_with_b2nd_metadata(cparams, dparams, Some(meta.serialize()?))?;
+            copied.set_storage(FrameStorage::Sparse);
             return Ok(Self::from_parts(meta, copied));
         }
 
@@ -3177,6 +3180,8 @@ impl B2ndArray {
         }
 
         let mut schunk = Schunk::new(cparams, dparams);
+        schunk.set_storage(FrameStorage::Sparse);
+        schunk.chunksize = self.checked_chunk_nbytes()?;
         schunk.add_metalayer(B2ND_METALAYER_NAME, &meta.serialize()?)?;
         add_fixed_metalayers(&mut schunk, &user_fixed_metalayers(&self.schunk))?;
         for chunk in self.schunk.compressed_chunks() {
@@ -3348,7 +3353,7 @@ impl B2ndArray {
             };
             array.preflight_chunk_count()?;
             let updates = array.chunks_with_slice(&array.meta, &fill, |linear_chunk| {
-                array.schunk.decompress_chunk(linear_chunk as i64)
+                array.schunk.decompress_unmasked(linear_chunk)
             })?;
             array.schunk.replace_chunks(updates)
         })
@@ -3361,7 +3366,8 @@ impl B2ndArray {
     }
 
     /// Return a dense row-major buffer for an orthogonal selection with an
-    /// explicit output buffer shape.
+    /// explicit output buffer shape, filling its leading region with the
+    /// selection and leaving padding zeroed.
     pub fn orthogonal_selection_to_dense_buffer(
         &self,
         selection: &[Vec<i64>],
@@ -3386,7 +3392,7 @@ impl B2ndArray {
         if extents.iter().any(|&extent| extent == 0) {
             return Ok(out);
         }
-        self.read_orthogonal_selection_chunks(coords, extents, buffershape, &mut out, typesize)?;
+        self.read_orthogonal_selection_chunks(coords, buffershape, &mut out, typesize)?;
         Ok(out)
     }
 
@@ -3493,7 +3499,6 @@ impl B2ndArray {
     fn read_orthogonal_selection_chunks(
         &self,
         coords: &[Vec<usize>],
-        extents: &[usize],
         buffershape: &[i64],
         out: &mut [u8],
         typesize: usize,
@@ -3504,40 +3509,15 @@ impl B2ndArray {
         let chunk_nbytes = self.checked_chunk_nbytes()?;
         let nblocks = product_usize(&layout.blocks_in_chunk)?;
         let dst_strides = byte_strides_i64(buffershape, typesize)?;
-        let mut touched_chunks = BTreeMap::new();
-        let mut idx = vec![0usize; coords.len()];
-        collect_orthogonal_chunk_reads(
-            0,
-            coords,
-            extents,
-            &mut idx,
-            &self.meta,
-            &layout,
-            &chunk_grid,
-            nblocks,
-            &dst_strides,
-            &mut touched_chunks,
-        )?;
+        let plan = OrthogonalPlan::new(&self.meta, &layout, &chunk_grid, coords, &dst_strides)?;
 
         let chunks = self.schunk.chunk_snapshot(None)?;
-        for (linear_chunk, read) in touched_chunks {
+        plan.for_each_chunk(&chunk_grid, |linear_chunk, runs| {
+            let maskout = OrthogonalPlan::maskout(runs, nblocks)?;
             let chunk =
-                self.decompress_masked_chunk(&chunks, linear_chunk, read.maskout, chunk_nbytes)?;
-            for item in read.items {
-                let src = item.src_offset;
-                let src_end = src.checked_add(typesize).ok_or("B2ND copy overflow")?;
-                let dst_end = item
-                    .dst_offset
-                    .checked_add(typesize)
-                    .ok_or("B2ND copy overflow")?;
-                let src_item = chunk.get(src..src_end).ok_or("B2ND source too small")?;
-                let dst_item = out
-                    .get_mut(item.dst_offset..dst_end)
-                    .ok_or("B2ND destination too small")?;
-                dst_item.copy_from_slice(src_item);
-            }
-        }
-        Ok(())
+                self.decompress_masked_chunk(&chunks, linear_chunk, maskout, chunk_nbytes)?;
+            plan.for_each_run(runs, |src, dst, len| copy_run(&chunk, src, out, dst, len))
+        })
     }
 
     /// Overwrite an orthogonal selection from a dense row-major source buffer.
@@ -3571,20 +3551,23 @@ impl B2ndArray {
     ) -> Result<(), &'static str> {
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         validate_orthogonal_buffershape(buffershape, extents)?;
-        if extents.iter().any(|&extent| extent == 0) {
-            if !data.is_empty() {
-                return Err(
-                    "B2ND selection buffer size does not match selection shape and typesize",
-                );
-            }
-            return Ok(());
-        }
-        let required_len = dense_region_required_len(buffershape, extents, typesize)?;
-        if data.len() != required_len {
+        let is_empty = extents.contains(&0);
+        // Like in C, the end of the buffer after the last selected item may be missing.
+        let required_len = match is_empty {
+            true => 0,
+            false => dense_region_required_len(buffershape, extents, typesize)?,
+        };
+        let full_len = product_i64(buffershape)?
+            .checked_mul(typesize)
+            .ok_or("B2ND selection too large")?;
+        if data.len() < required_len || data.len() > full_len {
             return Err("B2ND selection buffer size does not match selection shape and typesize");
         }
+        if is_empty {
+            return Ok(());
+        }
         self.atomic_mutation(|array| {
-            array.update_orthogonal_chunks_from_dense(coords, extents, buffershape, data, typesize)
+            array.update_orthogonal_chunks_from_dense(coords, buffershape, data, typesize)
         })
     }
 
@@ -3596,7 +3579,7 @@ impl B2ndArray {
         buffersize: usize,
     ) -> Result<(), &'static str> {
         let (coords, extents, _) = validate_orthogonal_selection_c(&self.meta, selection)?;
-        validate_orthogonal_buffershape_c(buffershape, &extents)?;
+        validate_orthogonal_buffershape(buffershape, &extents)?;
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         let selection_nbytes = product_usize(&extents)?
             .checked_mul(typesize)
@@ -3612,13 +3595,7 @@ impl B2ndArray {
             .get(..required_len)
             .ok_or("B2ND selection buffer size does not match selection shape and typesize")?;
         self.atomic_mutation(|array| {
-            array.update_orthogonal_chunks_from_dense(
-                coords.as_slice(),
-                &extents,
-                buffershape,
-                data,
-                typesize,
-            )
+            array.update_orthogonal_chunks_from_dense(&coords, buffershape, data, typesize)
         })
     }
 
@@ -3678,57 +3655,74 @@ impl B2ndArray {
             .map(|(&old_dim, &new_dim)| old_dim.min(new_dim))
             .collect();
 
-        let mut kept = Vec::new();
+        // Old indexes of the chunks that stay, unless all of them do.
+        let mut kept = None;
         let mut deleted = Vec::new();
         let mut fresh = Vec::new();
         if old_grid == new_grid {
-            kept.extend(0..self.preflight_chunk_count()?);
+            self.preflight_chunk_count()?;
         } else {
             let old_count = product_usize(&old_grid)?;
             if self.schunk.nchunks() as usize != old_count {
                 return Err("B2ND chunk count does not match shape");
             }
             let new_count = checked_new_chunk_count(&new_grid)?;
-            for linear_chunk in 0..old_count {
-                if chunk_origin_in_resize_region(
-                    &unravel_index(linear_chunk, &old_grid),
-                    &self.meta.chunkshape,
-                    resize,
-                    &self.meta.shape,
-                    &shrunk_shape,
-                )? {
-                    deleted.push(linear_chunk);
-                } else {
-                    kept.push(linear_chunk);
+            if new_meta.shape[1..] == self.meta.shape[1..]
+                && new_meta.shape[0] > self.meta.shape[0]
+                && resize.starts[0] == self.meta.shape[0] as usize
+            {
+                // Growth at the end of the first axis only adds chunks at the end.
+                fresh.extend(old_count..new_count);
+            } else {
+                let mut stay = Vec::new();
+                for linear_chunk in 0..old_count {
+                    if chunk_origin_in_resize_region(
+                        &unravel_index(linear_chunk, &old_grid),
+                        &self.meta.chunkshape,
+                        resize,
+                        &self.meta.shape,
+                        &shrunk_shape,
+                    )? {
+                        deleted.push(linear_chunk);
+                    } else {
+                        stay.push(linear_chunk);
+                    }
                 }
-            }
-            for linear_chunk in 0..new_count {
-                if chunk_origin_in_resize_region(
-                    &unravel_index(linear_chunk, &new_grid),
-                    &new_meta.chunkshape,
-                    resize,
-                    &new_meta.shape,
-                    &shrunk_shape,
-                )? {
-                    fresh.push(linear_chunk);
+                for linear_chunk in 0..new_count {
+                    if chunk_origin_in_resize_region(
+                        &unravel_index(linear_chunk, &new_grid),
+                        &new_meta.chunkshape,
+                        resize,
+                        &new_meta.shape,
+                        &shrunk_shape,
+                    )? {
+                        fresh.push(linear_chunk);
+                    }
                 }
+                kept = Some(stay);
             }
-            if kept.len() + fresh.len() != new_count {
+            if old_count - deleted.len() + fresh.len() != new_count {
                 return Err("B2ND resized chunk count does not match shape");
             }
         }
 
         let chunk_nbytes = self.checked_chunk_nbytes()?;
+        // Old index of a chunk in the new grid, or `None` for a new chunk.
+        let old_chunk = |linear_chunk: usize| match fresh.binary_search(&linear_chunk) {
+            Ok(_) => None,
+            Err(before) => Some(match &kept {
+                Some(kept) => kept[linear_chunk - before],
+                None => linear_chunk - before,
+            }),
+        };
         let replaced = match fill {
-            None => self.chunks_with_zeroed_growth(&new_meta, resize, &kept, &fresh)?,
-            Some(fill) => self.chunks_with_slice(&new_meta, &fill, |linear_chunk| {
-                match fresh.binary_search(&linear_chunk) {
-                    Ok(_) => Ok(vec![0; chunk_nbytes]),
-                    Err(before) => self
-                        .schunk
-                        .decompress_chunk(kept[linear_chunk - before] as i64),
-                }
-            })?,
+            None => self.chunks_with_zeroed_growth(&new_meta, resize, old_chunk)?,
+            Some(fill) => {
+                self.chunks_with_slice(&new_meta, &fill, |chunk| match old_chunk(chunk) {
+                    Some(chunk) => self.schunk.decompress_unmasked(chunk),
+                    None => Ok(vec![0; chunk_nbytes]),
+                })?
+            }
         };
         self.commit_chunks_and_meta(&deleted, None, &fresh, chunk_nbytes, replaced, new_meta)
     }
@@ -3754,8 +3748,8 @@ impl B2ndArray {
 
     /// Clear the cells that `resize` adds inside chunks that already hold data;
     /// a chunk cut by an earlier shrink still has the old items in its tail.
-    /// Returns the changed chunks with their index in `new_meta`'s grid, which
-    /// consists of the old chunks `kept` with new ones at `fresh`.
+    /// Returns the changed chunks with their index in `new_meta`'s grid;
+    /// `old_chunk` turns that into the present index, or `None` for new chunks.
     ///
     /// This works on the data as it is stored: the user's prefilter and
     /// postfilter would change the items that stay in a chunk.
@@ -3763,8 +3757,7 @@ impl B2ndArray {
         &self,
         new_meta: &B2ndMeta,
         resize: &B2ndResize,
-        kept: &[usize],
-        fresh: &[usize],
+        old_chunk: impl Fn(usize) -> Option<usize>,
     ) -> Result<Vec<(usize, Vec<u8>)>, &'static str> {
         let ndim = new_meta.ndim();
         let mut replaced = Vec::new();
@@ -3779,42 +3772,65 @@ impl B2ndArray {
                 growth[axis] = Some(start..stop);
             }
         }
-        if kept.is_empty() || growth.iter().all(Option::is_none) {
+        let chunk_grid = chunk_grid(new_meta)?;
+        if self.meta.shape.contains(&0) || chunk_grid.contains(&0) {
             return Ok(replaced);
         }
+        // Chunk indexes that the new cells of an axis touch.
+        let touched: Vec<_> = growth
+            .iter()
+            .zip(&new_meta.chunkshape)
+            .map(|(growth, &chunk)| {
+                growth.as_ref().map(|cells| {
+                    let chunk = chunk as usize;
+                    cells.start / chunk..cells.end.div_ceil(chunk)
+                })
+            })
+            .collect();
 
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         let layout = B2ndLayout::new(new_meta, typesize)?;
-        let chunk_grid = chunk_grid(new_meta)?;
+        let chunk_nbytes = self.checked_chunk_nbytes()?;
         let chunks = self.schunk.chunk_snapshot(None)?;
-        let mut kept = kept.iter();
-        let mut fresh = fresh.iter().peekable();
-        for linear_chunk in 0..product_usize(&chunk_grid)? {
-            if fresh.next_if_eq(&&linear_chunk).is_some() {
+        for (axis, range) in touched.iter().enumerate() {
+            let Some(range) = range else {
                 continue;
-            }
-            let &old_chunk = kept.next().ok_or("Chunk index out of range")?;
-            let chunk_index = unravel_index(linear_chunk, &chunk_grid);
-            if !chunk_intersects_growth_region(new_meta, &chunk_index, &growth)? {
-                continue;
-            }
-            let old_data = chunks.decompress_stored(old_chunk)?;
-            if old_data.len() != self.checked_chunk_nbytes()? {
-                return Err("B2ND chunk size does not match metadata");
-            }
-            let mut data = old_data.clone();
-            zero_growth_cells_in_chunk(
-                new_meta,
-                &layout,
-                &chunk_index,
-                &growth,
-                &mut data,
-                typesize,
-            )?;
-            // Usually the padding is zero already; then leave the chunk as it is.
-            if data != old_data {
-                let chunk = self.schunk.compress_stored_for_chunk(linear_chunk, &data)?;
-                replaced.push((linear_chunk, chunk));
+            };
+            let mut counts = chunk_grid.clone();
+            counts[axis] = range.len();
+            for nth in 0..product_usize(&counts)? {
+                let mut chunk_index = unravel_index(nth, &counts);
+                chunk_index[axis] += range.start;
+                // Done already with an earlier axis.
+                if chunk_index[..axis]
+                    .iter()
+                    .zip(&touched)
+                    .any(|(idx, range)| range.as_ref().is_some_and(|range| range.contains(idx)))
+                {
+                    continue;
+                }
+                let linear_chunk = ravel_index(&chunk_index, &chunk_grid)?;
+                let Some(old_chunk) = old_chunk(linear_chunk) else {
+                    continue;
+                };
+                let old_data = chunks.decompress_stored(old_chunk)?;
+                if old_data.len() != chunk_nbytes {
+                    return Err("B2ND chunk size does not match metadata");
+                }
+                let mut data = old_data.clone();
+                zero_growth_cells_in_chunk(
+                    new_meta,
+                    &layout,
+                    &chunk_index,
+                    &growth,
+                    &mut data,
+                    typesize,
+                )?;
+                // Usually the padding is zero already; then leave the chunk as it is.
+                if data != old_data {
+                    let chunk = self.schunk.compress_stored_for_chunk(linear_chunk, &data)?;
+                    replaced.push((linear_chunk, chunk));
+                }
             }
         }
         Ok(replaced)
@@ -4021,27 +4037,11 @@ impl B2ndArray {
             }
             let new_grid = chunk_grid(&new_meta)?;
             let new_count = checked_new_chunk_count(&new_grid)?;
-            let mut fresh = Vec::new();
-            if nchunks + 1 < new_count {
-                let old_shape = array.meta.shape.clone();
-                let resize = B2ndResize {
-                    starts: old_shape
-                        .iter()
-                        .map(|&dim| usize::try_from(dim).map_err(|_| "Invalid B2ND resize shape"))
-                        .collect::<Result<_, _>>()?,
-                };
-                for linear_chunk in 0..new_count {
-                    if chunk_origin_in_resize_region(
-                        &unravel_index(linear_chunk, &new_grid),
-                        &new_meta.chunkshape,
-                        &resize,
-                        &new_meta.shape,
-                        &old_shape,
-                    )? {
-                        fresh.push(linear_chunk);
-                    }
-                }
-            }
+            // Growth at the end of the first axis only adds chunks at the end.
+            let fresh: Vec<usize> = match nchunks + 1 < new_count {
+                true => (old_count..new_count).collect(),
+                false => Vec::new(),
+            };
             let chunk_nbytes = array.checked_chunk_nbytes()?;
             let chunk = array.schunk.compress_for_chunk(nchunks, data)?;
             array.commit_chunks_and_meta(
@@ -4195,7 +4195,6 @@ impl B2ndArray {
     fn update_orthogonal_chunks_from_dense(
         &mut self,
         coords: &[Vec<usize>],
-        extents: &[usize],
         buffershape: &[i64],
         data: &[u8],
         typesize: usize,
@@ -4212,117 +4211,23 @@ impl B2ndArray {
         let layout = B2ndLayout::new(&self.meta, typesize)?;
         let chunk_nbytes = self.checked_chunk_nbytes()?;
         let src_strides = byte_strides_i64(buffershape, typesize)?;
-        let src_zero = vec![0usize; coords.len()];
-        let mut touched_chunks: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-        let mut idx = vec![0usize; coords.len()];
+        let plan = OrthogonalPlan::new(&self.meta, &layout, &chunk_grid, coords, &src_strides)?;
 
-        self.update_orthogonal_chunks_from_dense_inner(
-            0,
-            extents,
-            &mut idx,
-            coords,
-            data,
-            &src_strides,
-            &src_zero,
-            &layout,
-            chunk_nbytes,
-            &chunk_grid,
-            &mut touched_chunks,
-            typesize,
-        )?;
-
-        let updates = touched_chunks
-            .into_iter()
-            .map(|(linear_chunk, chunk)| {
-                let chunk = self.schunk.compress_for_chunk(linear_chunk, &chunk)?;
-                Ok((linear_chunk, chunk))
-            })
-            .collect::<Result<_, &'static str>>()?;
-        self.schunk.replace_chunks(updates)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn update_orthogonal_chunks_from_dense_inner(
-        &self,
-        dim: usize,
-        extents: &[usize],
-        idx: &mut [usize],
-        coords: &[Vec<usize>],
-        data: &[u8],
-        src_strides: &[usize],
-        src_zero: &[usize],
-        layout: &B2ndLayout,
-        chunk_nbytes: usize,
-        chunk_grid: &[usize],
-        touched_chunks: &mut BTreeMap<usize, Vec<u8>>,
-        typesize: usize,
-    ) -> Result<(), &'static str> {
-        if dim < extents.len() {
-            for value in 0..extents[dim] {
-                idx[dim] = value;
-                self.update_orthogonal_chunks_from_dense_inner(
-                    dim + 1,
-                    extents,
-                    idx,
-                    coords,
-                    data,
-                    src_strides,
-                    src_zero,
-                    layout,
-                    chunk_nbytes,
-                    chunk_grid,
-                    touched_chunks,
-                    typesize,
-                )?;
-            }
-            return Ok(());
-        }
-
-        let ndim = self.meta.ndim();
-        let mut chunk_index = vec![0usize; ndim];
-        let mut local_idx = vec![0usize; ndim];
-        for axis in 0..ndim {
-            let coord = coords[axis][idx[axis]];
-            let chunk = self.meta.chunkshape[axis] as usize;
-            // C adapters accept coord == shape. If that lands beyond the
-            // chunk grid, Rust represents the one-past cell as virtual padding.
-            if coord / chunk >= chunk_grid[axis] {
-                return Ok(());
-            }
-            chunk_index[axis] = coord / chunk;
-            local_idx[axis] = coord % chunk;
-        }
-        let linear_chunk = ravel_index(&chunk_index, chunk_grid)?;
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            touched_chunks.entry(linear_chunk)
-        {
-            let chunk = self.schunk.decompress_chunk(linear_chunk as i64)?;
+        // Every chunk is touched once, so all can be stored together.
+        let mut updates = Vec::new();
+        plan.for_each_chunk(&chunk_grid, |linear_chunk, runs| {
+            let mut chunk = self.schunk.decompress_unmasked(linear_chunk)?;
             if chunk.len() != chunk_nbytes {
                 return Err("B2ND chunk size does not match metadata");
             }
-            entry.insert(chunk);
-        }
-
-        let src = dense_offset(src_zero, idx, src_strides)?;
-        let dst = b2nd_chunk_offset(
-            &local_idx,
-            &layout.extchunkshape,
-            &self.meta.blockshape,
-            &layout.blocks_in_chunk,
-            layout.block_nitems,
-            layout.typesize,
-        )?;
-        let src_end = src.checked_add(typesize).ok_or("B2ND copy overflow")?;
-        let dst_end = dst.checked_add(typesize).ok_or("B2ND copy overflow")?;
-        let src_item = data.get(src..src_end).ok_or("B2ND source too small")?;
-        let chunk = touched_chunks
-            .get_mut(&linear_chunk)
-            .ok_or("B2ND chunk index out of range")?;
-        let dst_item = chunk
-            .get_mut(dst..dst_end)
-            .ok_or("B2ND destination too small")?;
-        dst_item.copy_from_slice(src_item);
-        Ok(())
+            plan.for_each_run(runs, |dst, src, len| {
+                copy_run(data, src, &mut chunk, dst, len)
+            })?;
+            let chunk = self.schunk.compress_for_chunk(linear_chunk, &chunk)?;
+            updates.push((linear_chunk, chunk));
+            Ok(())
+        })?;
+        self.schunk.replace_chunks(updates)
     }
 }
 
@@ -4504,29 +4409,6 @@ fn chunk_origin_in_resize_region(
             .checked_add(delta)
             .ok_or("Invalid B2ND resize shape")?;
         if start <= origin && origin < stop {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn chunk_intersects_growth_region(
-    meta: &B2ndMeta,
-    chunk_index: &[usize],
-    growth: &[Option<std::ops::Range<usize>>],
-) -> Result<bool, &'static str> {
-    for axis in 0..chunk_index.len() {
-        let Some(growth_axis) = &growth[axis] else {
-            continue;
-        };
-        let chunk_start = chunk_index[axis]
-            .checked_mul(meta.chunkshape[axis] as usize)
-            .ok_or("B2ND chunk index overflow")?;
-        let chunk_stop = chunk_start
-            .checked_add(meta.chunkshape[axis] as usize)
-            .ok_or("B2ND chunk index overflow")?
-            .min(meta.shape[axis] as usize);
-        if chunk_start < growth_axis.end && growth_axis.start < chunk_stop {
             return Ok(true);
         }
     }
@@ -4824,25 +4706,8 @@ fn validate_orthogonal_selection_c(
     Ok((coords, extents, shape))
 }
 
+/// Check that the leading region of a buffer can hold the selection.
 fn validate_orthogonal_buffershape(
-    buffershape: &[i64],
-    extents: &[usize],
-) -> Result<(), &'static str> {
-    if buffershape.len() != extents.len() {
-        return Err("B2ND buffer rank does not match selection rank");
-    }
-    for (&buffer_dim, &extent) in buffershape.iter().zip(extents) {
-        if buffer_dim < 0 || buffer_dim < extent as i64 {
-            return Err("B2ND buffer shape is smaller than selection shape");
-        }
-    }
-    if product_i64(buffershape)? > product_usize(extents)? {
-        return Err("B2ND buffer shape is larger than selection shape");
-    }
-    Ok(())
-}
-
-fn validate_orthogonal_buffershape_c(
     buffershape: &[i64],
     extents: &[usize],
 ) -> Result<(), &'static str> {
@@ -4858,88 +4723,166 @@ fn validate_orthogonal_buffershape_c(
     Ok(())
 }
 
-struct OrthogonalChunkRead {
-    maskout: Vec<bool>,
-    items: Vec<OrthogonalReadItem>,
+/// Selected coordinates of one axis that follow each other both in a block and
+/// in the dense buffer. Only the last axis has runs of more than one item.
+///
+/// The byte offset of an item in a chunk or in the dense buffer, and the index of
+/// its block, are the sums of the shares of its coordinates.
+struct OrthogonalRun {
+    chunk_offset: usize,
+    dense_offset: usize,
+    nblock: usize,
+    nbytes: usize,
 }
 
-struct OrthogonalReadItem {
-    src_offset: usize,
-    dst_offset: usize,
+/// An orthogonal selection grouped by the chunks that it touches.
+struct OrthogonalPlan {
+    /// For every axis the touched chunk indexes in ascending order, each with its
+    /// coordinates in the order of the selection.
+    axes: Vec<Vec<(usize, Vec<OrthogonalRun>)>>,
+    typesize: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_orthogonal_chunk_reads(
-    dim: usize,
-    coords: &[Vec<usize>],
-    extents: &[usize],
-    idx: &mut [usize],
-    meta: &B2ndMeta,
-    layout: &B2ndLayout,
-    chunk_grid: &[usize],
-    nblocks: usize,
-    dst_strides: &[usize],
-    touched_chunks: &mut BTreeMap<usize, OrthogonalChunkRead>,
-) -> Result<(), &'static str> {
-    if dim < extents.len() {
-        for value in 0..extents[dim] {
-            idx[dim] = value;
-            collect_orthogonal_chunk_reads(
-                dim + 1,
-                coords,
-                extents,
-                idx,
-                meta,
-                layout,
-                chunk_grid,
-                nblocks,
-                dst_strides,
-                touched_chunks,
-            )?;
+impl OrthogonalPlan {
+    fn new(
+        meta: &B2ndMeta,
+        layout: &B2ndLayout,
+        chunk_grid: &[usize],
+        coords: &[Vec<usize>],
+        dense_strides: &[usize],
+    ) -> Result<Self, &'static str> {
+        let ndim = meta.ndim();
+        // Sizes inside a chunk were checked before, so these do not overflow.
+        let mut block_stride = 1usize;
+        let mut item_stride = layout.typesize;
+        let block_nbytes = layout.block_nitems * layout.typesize;
+        let mut axes = Vec::with_capacity(ndim);
+        for axis in (0..ndim).rev() {
+            let chunk = meta.chunkshape[axis] as usize;
+            let block = meta.blockshape[axis] as usize;
+            let mut chunks: BTreeMap<usize, Vec<OrthogonalRun>> = BTreeMap::new();
+            for (pos, &coord) in coords[axis].iter().enumerate() {
+                // C adapters accept coord == shape. If that lands beyond the
+                // chunk grid, Rust represents the one-past cell as virtual padding.
+                if chunk == 0 || coord / chunk >= chunk_grid[axis] {
+                    continue;
+                }
+                let local = coord % chunk;
+                let nblock = local / block * block_stride;
+                let chunk_offset = nblock * block_nbytes + local % block * item_stride;
+                let dense_offset = pos
+                    .checked_mul(dense_strides[axis])
+                    .ok_or("B2ND dense offset overflow")?;
+                let runs = chunks.entry(coord / chunk).or_default();
+                match runs.last_mut() {
+                    Some(run)
+                        if axis + 1 == ndim
+                            && run.nblock == nblock
+                            && run.chunk_offset + run.nbytes == chunk_offset
+                            && run.dense_offset + run.nbytes == dense_offset =>
+                    {
+                        run.nbytes += layout.typesize;
+                    }
+                    _ => runs.push(OrthogonalRun {
+                        chunk_offset,
+                        dense_offset,
+                        nblock,
+                        nbytes: layout.typesize,
+                    }),
+                }
+            }
+            axes.push(chunks.into_iter().collect());
+            block_stride *= layout.blocks_in_chunk[axis];
+            item_stride *= block;
         }
-        return Ok(());
+        axes.reverse();
+        Ok(Self {
+            axes,
+            typesize: layout.typesize,
+        })
     }
 
-    let ndim = meta.ndim();
-    let mut chunk_index = vec![0usize; ndim];
-    let mut local_idx = vec![0usize; ndim];
-    for axis in 0..ndim {
-        let coord = coords[axis][idx[axis]];
-        let chunk = meta.chunkshape[axis] as usize;
-        // C adapters accept coord == shape. If that lands beyond the chunk
-        // grid, Rust represents the one-past cell as virtual padding.
-        if coord / chunk >= chunk_grid[axis] {
-            return Ok(());
+    /// Call `visit` for every touched chunk, in ascending order, with its index in
+    /// the array and its runs along every axis.
+    fn for_each_chunk(
+        &self,
+        chunk_grid: &[usize],
+        mut visit: impl FnMut(usize, &[&[OrthogonalRun]]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let counts: Vec<usize> = self.axes.iter().map(Vec::len).collect();
+        let mut chunk_index = vec![0usize; counts.len()];
+        let mut runs: Vec<&[OrthogonalRun]> = vec![&[]; counts.len()];
+        for touched in 0..product_usize(&counts)? {
+            for (axis, &idx) in unravel_index(touched, &counts).iter().enumerate() {
+                let (chunk, axis_runs) = &self.axes[axis][idx];
+                chunk_index[axis] = *chunk;
+                runs[axis] = axis_runs;
+            }
+            visit(ravel_index(&chunk_index, chunk_grid)?, &runs)?;
         }
-        chunk_index[axis] = coord / chunk;
-        local_idx[axis] = coord % chunk;
+        Ok(())
     }
-    let linear_chunk = ravel_index(&chunk_index, chunk_grid)?;
-    let block_index = b2nd_block_index(&local_idx, &meta.blockshape, &layout.blocks_in_chunk)?;
-    let src_offset = b2nd_chunk_offset(
-        &local_idx,
-        &layout.extchunkshape,
-        &meta.blockshape,
-        &layout.blocks_in_chunk,
-        layout.block_nitems,
-        layout.typesize,
-    )?;
-    let dst_offset = dense_offset(&vec![0usize; ndim], idx, dst_strides)?;
-    let read = touched_chunks
-        .entry(linear_chunk)
-        .or_insert_with(|| OrthogonalChunkRead {
-            maskout: vec![true; nblocks],
-            items: Vec::new(),
-        });
-    read.maskout[block_index] = false;
-    read.items.push(OrthogonalReadItem {
-        src_offset,
-        dst_offset,
-    });
-    Ok(())
+
+    /// Call `visit` with the byte offsets in the chunk and in the dense buffer and
+    /// the length of every run of items, in the order of the selection.
+    fn for_each_run(
+        &self,
+        runs: &[&[OrthogonalRun]],
+        mut visit: impl FnMut(usize, usize, usize) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let Some((last, outer)) = runs.split_last() else {
+            return visit(0, 0, self.typesize);
+        };
+        let mut idx = vec![0usize; outer.len()];
+        loop {
+            let mut chunk_offset = 0usize;
+            let mut dense_offset = 0usize;
+            for (axis_runs, &idx) in outer.iter().zip(&idx) {
+                chunk_offset += axis_runs[idx].chunk_offset;
+                dense_offset += axis_runs[idx].dense_offset;
+            }
+            for run in *last {
+                visit(
+                    chunk_offset + run.chunk_offset,
+                    dense_offset + run.dense_offset,
+                    run.nbytes,
+                )?;
+            }
+            // Advance to the next row in C order.
+            let Some(axis) = (0..outer.len())
+                .rev()
+                .find(|&axis| idx[axis] + 1 < outer[axis].len())
+            else {
+                return Ok(());
+            };
+            idx[axis] += 1;
+            idx[axis + 1..].fill(0);
+        }
+    }
+
+    /// Mask of the blocks of a chunk that `runs` do not touch.
+    fn maskout(runs: &[&[OrthogonalRun]], nblocks: usize) -> Result<Vec<bool>, &'static str> {
+        let mut touched = vec![0usize];
+        for axis_runs in runs {
+            let mut nblocks: Vec<usize> = axis_runs.iter().map(|run| run.nblock).collect();
+            nblocks.sort_unstable();
+            nblocks.dedup();
+            touched = touched
+                .iter()
+                .flat_map(|&outer| nblocks.iter().map(move |&nblock| outer + nblock))
+                .collect();
+        }
+        let mut maskout = vec![true; nblocks];
+        for nblock in touched {
+            *maskout
+                .get_mut(nblock)
+                .ok_or("B2ND chunk index out of range")? = false;
+        }
+        Ok(maskout)
+    }
 }
 
-/// Consume one byte from `data` at `pos` and check it matches `expected`.
+/// Consume one byte from `data` at `pos`, whatever it is.
 fn skip_byte(data: &[u8], pos: &mut usize) -> Result<(), &'static str> {
     data.get(*pos).ok_or("Truncated B2ND metadata")?;
     *pos += 1;
@@ -10662,9 +10605,13 @@ mod tests {
                 .unwrap(),
             u16_bytes(&[11, 9, 3, 1])
         );
-        assert!(array
-            .orthogonal_selection_to_dense_buffer(&selection, &[2, 3])
-            .is_err());
+        // Like in C, the buffer may be larger than the selection.
+        assert_eq!(
+            array
+                .orthogonal_selection_to_dense_buffer(&selection, &[3, 3])
+                .unwrap(),
+            u16_bytes(&[11, 9, 0, 3, 1, 0, 0, 0, 0])
+        );
 
         array
             .set_orthogonal_selection_from_dense_buffer(
@@ -10686,11 +10633,17 @@ mod tests {
         assert!(array
             .orthogonal_selection_to_dense_buffer(&selection, &[1, 3])
             .is_err());
+        for padded in [&[100, 101, 0, 102, 103, 0][..], &[100, 101, 0, 102, 103]] {
+            array
+                .set_orthogonal_selection_from_dense_buffer(&selection, &[2, 3], &u16_bytes(padded))
+                .unwrap();
+            assert_eq!(array.to_dense_buffer().unwrap(), u16_bytes(&expected));
+        }
         assert!(array
             .set_orthogonal_selection_from_dense_buffer(
                 &selection,
                 &[2, 3],
-                &u16_bytes(&[100, 101, 0, 102, 103, 0]),
+                &u16_bytes(&[100, 101, 0, 102]),
             )
             .is_err());
         assert!(array
@@ -11885,6 +11838,199 @@ mod tests {
             B2ndArray::zeros(meta.unwrap(), array.schunk.cparams, DParams::default()).unwrap();
         assert_eq!(array.resize(vec![1, 1 << 60]), Err("Too many chunks"));
         assert_eq!(b2nd_append(&mut array, &[1; 16], 0), Err("Too many chunks"));
+    }
+
+    #[test]
+    fn test_b2nd_empty_and_joined_arrays_keep_chunksize_and_storage() {
+        let create = |rows: i64| {
+            let meta = B2ndMeta::with_default_dtype(vec![rows, 4], vec![2, 4], vec![2, 2], 1);
+            let cparams = CParams {
+                typesize: 1,
+                ..Default::default()
+            };
+            let data = vec![1; rows as usize * 4];
+            B2ndArray::from_dense_buffer(meta.unwrap(), &data, cparams, DParams::default()).unwrap()
+        };
+        for rows in [0, 3, 4] {
+            let array = create(rows);
+            for new in [
+                array.copy_array().unwrap(),
+                array.concatenate(&array, 0).unwrap(),
+            ] {
+                assert_eq!(new.schunk.chunksize, 8, "{rows}");
+                assert_eq!(new.schunk.storage(), FrameStorage::Sparse, "{rows}");
+                // C uses the size in the frame header to add chunks.
+                let frame = new.to_contiguous_frame();
+                let mut opened = B2ndArray::from_contiguous_frame(&frame).unwrap();
+                assert_eq!(opened.schunk.chunksize, 8, "{rows}");
+                let shape = [2, 4];
+                opened.append(0, &shape, &[7; 8]).unwrap();
+                let end = opened.shape()[0];
+                assert_eq!(opened.get_slice(&[end - 2, 0], &[end, 4]).unwrap(), [7; 8]);
+            }
+        }
+    }
+
+    static ORTHOGONAL_OPEN_CHUNKS: AtomicI64 = AtomicI64::new(0);
+    static ORTHOGONAL_MOST_OPEN_CHUNKS: AtomicI64 = AtomicI64::new(0);
+
+    fn count_opened_chunk(params: &mut PostfilterParams<'_>) -> i32 {
+        params.output.copy_from_slice(params.input);
+        let open = ORTHOGONAL_OPEN_CHUNKS.fetch_add(1, Ordering::SeqCst) + 1;
+        ORTHOGONAL_MOST_OPEN_CHUNKS.fetch_max(open, Ordering::SeqCst);
+        0
+    }
+
+    fn count_closed_chunk(params: &mut PrefilterParams<'_>) -> i32 {
+        params.output.copy_from_slice(params.input);
+        ORTHOGONAL_OPEN_CHUNKS.fetch_sub(1, Ordering::SeqCst);
+        0
+    }
+
+    #[test]
+    fn test_b2nd_orthogonal_set_holds_one_chunk_at_a_time() {
+        let meta = B2ndMeta::with_default_dtype(vec![16, 64], vec![2, 64], vec![2, 64], 1).unwrap();
+        let cparams = CParams {
+            typesize: 1,
+            nthreads: 1,
+            ..Default::default()
+        };
+        let mut array =
+            B2ndArray::from_dense_buffer(meta, &[3; 1024], cparams, DParams::default()).unwrap();
+        array.schunk.dparams.nthreads = 1;
+        array.schunk.dparams.postfilter = Some(count_opened_chunk);
+        array.schunk.cparams.prefilter = Some(count_closed_chunk);
+        let rows: Vec<i64> = (0..16).rev().collect();
+        let data: Vec<u8> = (100..116).collect();
+        array
+            .set_orthogonal_selection(&[rows.clone(), vec![5]], &data)
+            .unwrap();
+        assert_eq!(ORTHOGONAL_MOST_OPEN_CHUNKS.load(Ordering::SeqCst), 1);
+        array.schunk.dparams.postfilter = None;
+        assert_eq!(
+            array.select_orthogonal(&[rows, vec![5]]).unwrap(),
+            data.as_slice()
+        );
+    }
+
+    /// Repeated and unordered coordinates over chunk and block borders, for any
+    /// number of dimensions, against the items picked one by one.
+    #[test]
+    fn test_b2nd_orthogonal_selection_matches_single_items() {
+        let shape = [5i64, 7, 9];
+        for ndim in 0..=3usize {
+            let shape = &shape[3 - ndim..];
+            let nitems = shape.iter().product::<i64>() as usize;
+            let data: Vec<u8> = (0..nitems * 3).map(|i| (i * 7 % 251) as u8).collect();
+            let meta = B2ndMeta::with_default_dtype(
+                shape.to_vec(),
+                vec![5, 5, 4][3 - ndim..].to_vec(),
+                vec![2, 3, 4][3 - ndim..].to_vec(),
+                3,
+            )
+            .unwrap();
+            let cparams = CParams {
+                typesize: 3,
+                ..Default::default()
+            };
+            let mut array =
+                B2ndArray::from_dense_buffer(meta, &data, cparams, DParams::default()).unwrap();
+            let selection: Vec<Vec<i64>> = [
+                vec![4, 0, 4],
+                vec![6, 1, 2, 3, 1],
+                vec![0, 1, 2, 3, 4, 5, 8, 8, 7],
+            ][3 - ndim..]
+                .to_vec();
+
+            // Position of every selected item in the array, in order.
+            let mut items = vec![0usize];
+            for (coords, &dim) in selection.iter().zip(shape) {
+                items = items
+                    .iter()
+                    .flat_map(|&item| {
+                        coords
+                            .iter()
+                            .map(move |&coord| item * dim as usize + coord as usize)
+                    })
+                    .collect();
+            }
+            let expected: Vec<u8> = items
+                .iter()
+                .flat_map(|&item| &data[item * 3..][..3])
+                .copied()
+                .collect();
+            assert_eq!(array.select_orthogonal(&selection).unwrap(), expected);
+
+            let new: Vec<u8> = (0..expected.len()).map(|i| (i % 241) as u8).collect();
+            array.set_orthogonal_selection(&selection, &new).unwrap();
+            let mut dense = data;
+            for (&item, new) in items.iter().zip(new.chunks(3)) {
+                dense[item * 3..][..3].copy_from_slice(new);
+            }
+            assert_eq!(array.to_dense_buffer().unwrap(), dense);
+        }
+    }
+
+    /// Looking at all chunks for every append took hundreds of times as long as
+    /// appending to a plain schunk.
+    #[test]
+    fn test_b2nd_append_costs_as_much_as_the_new_chunk() {
+        const NCHUNKS: usize = 6000;
+        let cparams = CParams {
+            typesize: 1,
+            nthreads: 1,
+            ..Default::default()
+        };
+        let time = |work: &dyn Fn()| {
+            let run = || {
+                let start = std::time::Instant::now();
+                work();
+                start.elapsed()
+            };
+            run().min(run())
+        };
+        let plain = time(&|| {
+            let mut schunk = Schunk::new(cparams.clone(), DParams::default());
+            for _ in 0..NCHUNKS {
+                schunk.append_buffer(&[7; 64]).unwrap();
+            }
+        });
+        // Appends that fill a chunk, half a chunk, and one and a half.
+        for rows in [64usize, 32, 96] {
+            let array = time(&|| {
+                let meta = B2ndMeta::with_default_dtype(vec![0], vec![64], vec![64], 1).unwrap();
+                let mut array =
+                    B2ndArray::zeros(meta, cparams.clone(), DParams::default()).unwrap();
+                let mut appended = 0;
+                while array.schunk.nchunks() < NCHUNKS as i64 {
+                    array.append(0, &[rows as i64], &vec![7; rows]).unwrap();
+                    appended += rows;
+                }
+                assert_eq!(array.shape(), [appended as i64]);
+                assert!(array.to_dense_buffer().unwrap() == vec![7; appended]);
+                let chunks = &array.schunk.chunks;
+                let cbytes: usize = chunks.iter().map(Vec::len).sum();
+                assert_eq!(array.schunk.cbytes, cbytes as i64);
+                assert_eq!(array.schunk.nbytes, chunks.len() as i64 * 64);
+                assert_eq!(array.schunk.chunksize, 64);
+            });
+            assert!(array < plain * 25, "{rows}: {array:?} against {plain:?}");
+        }
+
+        // The same for writing single items to an array with many chunks.
+        let meta = B2ndMeta::with_default_dtype(vec![64 * NCHUNKS as i64], vec![64], vec![64], 1);
+        let array = B2ndArray::zeros(meta.unwrap(), cparams.clone(), DParams::default()).unwrap();
+        let written = time(&|| {
+            let mut array = array.copy_array().unwrap();
+            for item in (5..64 * NCHUNKS as i64).step_by(64) {
+                array.set_slice(&[item], &[item + 1], &[9]).unwrap();
+            }
+            let chunks = &array.schunk.chunks;
+            let cbytes: usize = chunks.iter().map(Vec::len).sum();
+            assert_eq!(array.schunk.cbytes, cbytes as i64);
+            assert_eq!(array.schunk.nbytes, array.shape()[0]);
+        });
+        assert!(written < plain * 25, "{written:?} against {plain:?}");
     }
 
     #[test]

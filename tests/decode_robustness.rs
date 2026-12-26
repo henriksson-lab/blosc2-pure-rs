@@ -315,3 +315,104 @@ fn lazy_schunk_decodes_bytedelta_with_schunk_typesize() {
         assert!(lazy.decompress_chunk(0).unwrap() == data);
     }
 }
+
+/// Extended-header chunk of `nbytes` bytes, made of a special value in blocks of `blocksize`.
+fn special_chunk(special: u8, typesize: u8, nbytes: i32, blocksize: i32, value: &[u8]) -> Vec<u8> {
+    let mut chunk = vec![0u8; BLOSC_EXTENDED_HEADER_LENGTH];
+    chunk.extend_from_slice(value);
+    let cbytes = chunk.len() as i32;
+    chunk[BLOSC2_CHUNK_VERSION] = BLOSC2_VERSION_FORMAT_STABLE;
+    chunk[BLOSC2_CHUNK_VERSIONLZ] = 1;
+    chunk[BLOSC2_CHUNK_FLAGS] = BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE;
+    chunk[BLOSC2_CHUNK_TYPESIZE] = typesize;
+    chunk[4..8].copy_from_slice(&nbytes.to_le_bytes());
+    chunk[8..12].copy_from_slice(&blocksize.to_le_bytes());
+    chunk[12..16].copy_from_slice(&cbytes.to_le_bytes());
+    chunk[BLOSC2_CHUNK_BLOSC2_FLAGS] = special << 4;
+    chunk
+}
+
+#[test]
+fn special_chunks_with_tiny_blocks_do_not_cost_time_per_block() {
+    let elapsed = |special, blocksize| {
+        let value: &[u8] = if special == BLOSC2_SPECIAL_VALUE {
+            &[7]
+        } else {
+            &[]
+        };
+        let chunk = special_chunk(special, 1, 1 << 27, blocksize, value);
+        let mut output = vec![1u8; 1 << 27];
+        let start = std::time::Instant::now();
+        decompress_into(&chunk, &mut output).unwrap();
+        start.elapsed()
+    };
+    for special in [
+        BLOSC2_SPECIAL_ZERO,
+        BLOSC2_SPECIAL_UNINIT,
+        BLOSC2_SPECIAL_VALUE,
+    ] {
+        let whole = elapsed(special, 1 << 20);
+        let tiny = elapsed(special, 1);
+        assert!(
+            tiny < whole * 5 + std::time::Duration::from_millis(200),
+            "special {special}: {tiny:?}, with 1 MiB blocks {whole:?}"
+        );
+    }
+}
+
+#[test]
+fn special_chunks_keep_item_phase_and_masked_blocks() {
+    let value: Vec<u8> = (1..=12).collect();
+    for (special, typesize, item) in [
+        (BLOSC2_SPECIAL_VALUE, 12, value),
+        (BLOSC2_SPECIAL_NAN, 4, f32::NAN.to_le_bytes().to_vec()),
+        (BLOSC2_SPECIAL_NAN, 8, f64::NAN.to_le_bytes().to_vec()),
+        (BLOSC2_SPECIAL_ZERO, 4, vec![0; 4]),
+    ] {
+        let stored: &[u8] = if special == BLOSC2_SPECIAL_VALUE {
+            &item
+        } else {
+            &[]
+        };
+        let expected = item.repeat(120 / item.len());
+        for blocksize in [1usize, 5, 7, 16, 120] {
+            let chunk = special_chunk(special, typesize, 120, blocksize as i32, stored);
+            assert_eq!(decompress(&chunk).unwrap(), expected);
+            for mask in 0..3 {
+                let maskout: Vec<bool> = (0..120usize.div_ceil(blocksize))
+                    .map(|idx| [idx % 3 == 1, idx / 2 % 2 == 0, true][mask])
+                    .collect();
+                let mut output = vec![0xa5; 120];
+                let dparams = DParams {
+                    block_maskout: Some(maskout.clone()),
+                    ..Default::default()
+                };
+                decompress_into_with_dparams(&chunk, &mut output, &dparams).unwrap();
+                for (pos, &byte) in output.iter().enumerate() {
+                    let masked = maskout[pos / blocksize];
+                    assert_eq!(byte, if masked { 0xa5 } else { expected[pos] });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn replace_aligned_blocks_drops_bytes_after_the_chunk() {
+    let cparams = CParams {
+        clevel: 0,
+        typesize: 1,
+        ..Default::default()
+    };
+    let mut data = ramp(1000);
+    let mut chunk = compress(&data, &cparams).unwrap();
+    let cbytes = chunk.len();
+    chunk.extend_from_slice(&[9; 10]);
+    let same = replace_aligned_blocks(&chunk, 0, &[], &cparams).unwrap();
+    assert_eq!(same.unwrap(), &chunk[..cbytes]);
+    let updated = replace_aligned_blocks(&chunk, 3, &[1, 2], &cparams).unwrap();
+    let updated = updated.unwrap();
+    assert_eq!(updated.len(), cbytes);
+    data[3..5].copy_from_slice(&[1, 2]);
+    assert_eq!(decompress(&updated).unwrap(), data);
+}

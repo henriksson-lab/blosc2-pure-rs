@@ -78,7 +78,7 @@ pub struct FilterCParamsContext {
 impl FilterCParamsContext {
     /// Return the associated super-chunk handle from the per-block callback context.
     ///
-    /// C-ABI callbacks receive the same value as `cparams.schunk`.
+    /// The value is an opaque id. C-ABI callbacks receive a null `cparams.schunk`.
     pub fn schunk(self, chunk: FilterChunkContext) -> usize {
         chunk.schunk
     }
@@ -97,7 +97,7 @@ pub struct FilterDParamsContext {
 impl FilterDParamsContext {
     /// Return the associated super-chunk handle from the per-block callback context.
     ///
-    /// C-ABI callbacks receive the same value as `dparams.schunk`.
+    /// The value is an opaque id. C-ABI callbacks receive a null `dparams.schunk`.
     pub fn schunk(self, chunk: FilterChunkContext) -> usize {
         chunk.schunk
     }
@@ -136,6 +136,11 @@ pub type ContextFilterBackwardFn =
     for<'a> fn(&mut FilterCallbackContext<'a>, src: &[u8], dest: &mut [u8]) -> i32;
 
 /// C-ABI compression parameters passed to raw `blosc2_filter` callbacks.
+///
+/// `schunk` is always null, as in C for a chunk without a super-chunk: a
+/// [`Schunk`](crate::schunk::Schunk) does not have the layout of `blosc2_schunk`.
+/// `codec_params` is the caller's own value and may be anything. All other
+/// pointers are null.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Blosc2CParams {
@@ -160,7 +165,7 @@ pub struct Blosc2CParams {
 }
 
 impl Blosc2CParams {
-    fn from_context(ctx: &FilterCParamsContext, schunk: usize) -> Self {
+    fn from_context(ctx: &FilterCParamsContext) -> Self {
         Self {
             compcode: ctx.compcode,
             compcode_meta: ctx.compcode_meta,
@@ -170,7 +175,7 @@ impl Blosc2CParams {
             nthreads: ctx.nthreads,
             blocksize: ctx.blocksize,
             splitmode: ctx.splitmode,
-            schunk: schunk as *mut c_void,
+            schunk: std::ptr::null_mut(),
             filters: ctx.filters,
             filters_meta: ctx.filters_meta,
             // Rust prefilter callbacks and user data are not ABI-compatible with
@@ -201,7 +206,7 @@ impl Blosc2CParams {
                 nthreads: 1,
                 blocksize: i32::try_from(ctx.chunk.blocksize).unwrap_or(i32::MAX),
                 splitmode: 0,
-                schunk: ctx.chunk.schunk as *mut c_void,
+                schunk: std::ptr::null_mut(),
                 filters: *filters,
                 filters_meta: *filters_meta,
                 prefilter: std::ptr::null_mut(),
@@ -212,12 +217,16 @@ impl Blosc2CParams {
                 codec_params: std::ptr::null_mut(),
                 filter_params: [std::ptr::null_mut(); BLOSC2_MAX_FILTERS],
             },
-            |cparams| Self::from_context(cparams, ctx.chunk.schunk),
+            Self::from_context,
         )
     }
 }
 
 /// C-ABI decompression parameters passed to raw `blosc2_filter` callbacks.
+///
+/// `schunk` is always null, as in C for a chunk without a super-chunk: a
+/// [`Schunk`](crate::schunk::Schunk) does not have the layout of `blosc2_schunk`.
+/// The other pointers are null too.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Blosc2DParams {
@@ -229,10 +238,10 @@ pub struct Blosc2DParams {
 }
 
 impl Blosc2DParams {
-    fn from_context(ctx: &FilterDParamsContext, schunk: usize) -> Self {
+    fn from_context(ctx: &FilterDParamsContext) -> Self {
         Self {
             nthreads: ctx.nthreads,
-            schunk: schunk as *mut c_void,
+            schunk: std::ptr::null_mut(),
             // Rust postfilter callbacks and user data are not ABI-compatible with
             // C-Blosc2 postfilter pointers, so expose no raw postfilter state.
             postfilter: std::ptr::null_mut(),
@@ -245,12 +254,12 @@ impl Blosc2DParams {
         ctx.dparams.map_or_else(
             || Self {
                 nthreads: 1,
-                schunk: ctx.chunk.schunk as *mut c_void,
+                schunk: std::ptr::null_mut(),
                 postfilter: std::ptr::null_mut(),
                 postparams: std::ptr::null_mut(),
                 typesize: i32::try_from(typesize).unwrap_or(i32::MAX),
             },
-            |dparams| Self::from_context(dparams, ctx.chunk.schunk),
+            Self::from_context,
         )
     }
 }
@@ -342,6 +351,8 @@ impl UserFilterForward {
                 };
                 let mut cparams =
                     Blosc2CParams::from_pipeline(ctx, typesize, filters, filters_meta);
+                // SAFETY: the contract of the ABI registration functions covers the
+                // callback; the pointers and lengths come from live slices.
                 unsafe {
                     callback(
                         src.as_ptr(),
@@ -402,6 +413,8 @@ impl UserFilterBackward {
                     return 1;
                 };
                 let mut dparams = Blosc2DParams::from_pipeline(ctx, typesize);
+                // SAFETY: the contract of the ABI registration functions covers the
+                // callback; the pointers and lengths come from live slices.
                 unsafe {
                     callback(
                         src.as_ptr(),
@@ -494,12 +507,14 @@ fn unsupported_known_global_filter(
     1
 }
 
+#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
 #[derive(Debug)]
 struct B2ndFilterMeta {
     ndim: usize,
     blockshape: Vec<usize>,
 }
 
+#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
 fn read_b2nd_fixint(data: &[u8], pos: &mut usize) -> Option<u8> {
     let value = *data.get(*pos)?;
     if value > 0x7f {
@@ -509,6 +524,7 @@ fn read_b2nd_fixint(data: &[u8], pos: &mut usize) -> Option<u8> {
     Some(value)
 }
 
+#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
 fn read_b2nd_array_header(data: &[u8], pos: &mut usize) -> Option<usize> {
     let value = *data.get(*pos)?;
     *pos += 1;
@@ -528,6 +544,7 @@ fn read_b2nd_array_header(data: &[u8], pos: &mut usize) -> Option<usize> {
     }
 }
 
+#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
 fn skip_b2nd_i64_array(data: &[u8], pos: &mut usize, len: usize) -> Option<()> {
     if read_b2nd_array_header(data, pos)? != len {
         return None;
@@ -544,6 +561,7 @@ fn skip_b2nd_i64_array(data: &[u8], pos: &mut usize, len: usize) -> Option<()> {
     Some(())
 }
 
+#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
 fn read_b2nd_i32_array(data: &[u8], pos: &mut usize, len: usize) -> Option<Vec<usize>> {
     if read_b2nd_array_header(data, pos)? != len {
         return None;
@@ -565,6 +583,7 @@ fn read_b2nd_i32_array(data: &[u8], pos: &mut usize, len: usize) -> Option<Vec<u
     Some(values)
 }
 
+#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
 fn parse_b2nd_filter_meta(data: &[u8]) -> Option<B2ndFilterMeta> {
     let mut pos = 0usize;
     let fields = read_b2nd_array_header(data, &mut pos)?;
@@ -584,12 +603,14 @@ fn parse_b2nd_filter_meta(data: &[u8]) -> Option<B2ndFilterMeta> {
     Some(B2ndFilterMeta { ndim, blockshape })
 }
 
+#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
 fn product_checked(values: &[usize]) -> Option<usize> {
     values
         .iter()
         .try_fold(1usize, |acc, &value| acc.checked_mul(value))
 }
 
+#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
 fn unidim_to_multidim(mut index: usize, shape: &[usize], dest: &mut [usize]) {
     for dim in (0..shape.len()).rev() {
         let width = shape[dim];
@@ -598,6 +619,7 @@ fn unidim_to_multidim(mut index: usize, shape: &[usize], dest: &mut [usize]) {
     }
 }
 
+#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
 fn ndcell_layout(
     meta: u8,
     typesize: usize,
@@ -637,6 +659,7 @@ fn ndcell_layout(
     Some((b2nd, cellshape, index_shape))
 }
 
+#[cfg(any(test, feature = "plugin-ndcell"))]
 fn ndcell_copy_forward(
     src: &[u8],
     dest: &mut [u8],
@@ -688,6 +711,7 @@ fn ndcell_copy_forward(
     (op == src.len()).then_some(())
 }
 
+#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
 fn ndcell_copy_backward(
     src: &[u8],
     dest: &mut [u8],
@@ -743,6 +767,7 @@ fn ndcell_copy_backward(
     (ip == src.len() && final_ind + final_last_dim == src.len() / typesize).then_some(())
 }
 
+#[cfg(any(test, feature = "plugin-ndcell"))]
 fn apply_ndcell_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mut [u8]) -> i32 {
     let Some((b2nd, cellshape, index_shape)) =
         ndcell_layout(ctx.meta, ctx.typesize, src.len(), ctx.b2nd_metalayer, false)
@@ -754,6 +779,7 @@ fn apply_ndcell_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &m
         .unwrap_or(BLOSC2_ERROR_FAILURE)
 }
 
+#[cfg(any(test, feature = "plugin-ndcell"))]
 fn undo_ndcell_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mut [u8]) -> i32 {
     let Some((b2nd, cellshape, index_shape)) =
         ndcell_layout(ctx.meta, ctx.typesize, src.len(), ctx.b2nd_metalayer, false)
@@ -765,6 +791,7 @@ fn undo_ndcell_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mu
         .unwrap_or(BLOSC2_ERROR_FAILURE)
 }
 
+#[cfg(any(test, feature = "plugin-ndmean"))]
 fn apply_ndmean_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mut [u8]) -> i32 {
     if !matches!(ctx.typesize, 4 | 8) {
         return BLOSC2_ERROR_FAILURE;
@@ -895,6 +922,7 @@ fn apply_ndmean_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &m
     }
 }
 
+#[cfg(any(test, feature = "plugin-ndmean"))]
 fn undo_ndmean_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mut [u8]) -> i32 {
     let Some((b2nd, cellshape, index_shape)) =
         ndcell_layout(ctx.meta, ctx.typesize, src.len(), ctx.b2nd_metalayer, true)
@@ -906,6 +934,7 @@ fn undo_ndmean_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mu
         .unwrap_or(BLOSC2_ERROR_FAILURE)
 }
 
+#[cfg(feature = "plugin-bytedelta")]
 fn bytedelta_typesize(meta: u8) -> Option<usize> {
     let typesize = usize::from(meta);
     (1..=BLOSC2_MAXTYPESIZE)
@@ -913,6 +942,7 @@ fn bytedelta_typesize(meta: u8) -> Option<usize> {
         .then_some(typesize)
 }
 
+#[cfg(feature = "plugin-bytedelta")]
 fn bytedelta_context_typesize(ctx: &FilterCallbackContext<'_>) -> Option<usize> {
     if ctx.meta == 0 {
         if ctx.chunk.schunk == 0 {
@@ -926,6 +956,7 @@ fn bytedelta_context_typesize(ctx: &FilterCallbackContext<'_>) -> Option<usize> 
     }
 }
 
+#[cfg(any(test, feature = "plugin-bytedelta"))]
 fn bytedelta_forward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     if dest.len() < src.len() || !(1..=BLOSC2_MAXTYPESIZE).contains(&typesize) {
         return 1;
@@ -948,6 +979,7 @@ fn bytedelta_forward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     0
 }
 
+#[cfg(any(test, feature = "plugin-bytedelta"))]
 fn bytedelta_backward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     if dest.len() < src.len() || !(1..=BLOSC2_MAXTYPESIZE).contains(&typesize) {
         return 1;
@@ -970,6 +1002,7 @@ fn bytedelta_backward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 
     0
 }
 
+#[cfg(feature = "plugin-bytedelta")]
 fn apply_bytedelta_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mut [u8]) -> i32 {
     let Some(typesize) = bytedelta_context_typesize(ctx) else {
         return BLOSC2_ERROR_FAILURE;
@@ -977,6 +1010,7 @@ fn apply_bytedelta_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest:
     bytedelta_forward_core(typesize, src, dest)
 }
 
+#[cfg(feature = "plugin-bytedelta")]
 fn undo_bytedelta_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mut [u8]) -> i32 {
     let Some(typesize) = bytedelta_context_typesize(ctx) else {
         return BLOSC2_ERROR_FAILURE;
@@ -984,6 +1018,7 @@ fn undo_bytedelta_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: 
     bytedelta_backward_core(typesize, src, dest)
 }
 
+#[cfg(any(test, feature = "plugin-bytedelta"))]
 fn bytedelta_buggy_forward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     bytedelta_buggy_forward_core_with_simd(
         typesize,
@@ -993,6 +1028,7 @@ fn bytedelta_buggy_forward_core(typesize: usize, src: &[u8], dest: &mut [u8]) ->
     )
 }
 
+#[cfg(any(test, feature = "plugin-bytedelta"))]
 fn bytedelta_buggy_forward_core_with_simd(
     typesize: usize,
     src: &[u8],
@@ -1033,6 +1069,7 @@ fn bytedelta_buggy_forward_core_with_simd(
     0
 }
 
+#[cfg(any(test, feature = "plugin-bytedelta"))]
 fn bytedelta_buggy_backward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     bytedelta_buggy_backward_core_with_simd(
         typesize,
@@ -1042,6 +1079,7 @@ fn bytedelta_buggy_backward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -
     )
 }
 
+#[cfg(any(test, feature = "plugin-bytedelta"))]
 fn bytedelta_buggy_backward_core_with_simd(
     typesize: usize,
     src: &[u8],
@@ -1082,6 +1120,7 @@ fn bytedelta_buggy_backward_core_with_simd(
     0
 }
 
+#[cfg(any(test, feature = "plugin-bytedelta"))]
 fn bytedelta_buggy_simd_path_available() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
@@ -1097,6 +1136,7 @@ fn bytedelta_buggy_simd_path_available() -> bool {
     }
 }
 
+#[cfg(feature = "plugin-bytedelta")]
 fn bytedelta_buggy_forward_impl(
     ctx: &mut FilterCallbackContext<'_>,
     src: &[u8],
@@ -1108,6 +1148,7 @@ fn bytedelta_buggy_forward_impl(
     bytedelta_buggy_forward_core(typesize, src, dest)
 }
 
+#[cfg(feature = "plugin-bytedelta")]
 fn bytedelta_buggy_backward_impl(
     ctx: &mut FilterCallbackContext<'_>,
     src: &[u8],
@@ -1119,6 +1160,7 @@ fn bytedelta_buggy_backward_impl(
     bytedelta_buggy_backward_core(typesize, src, dest)
 }
 
+#[cfg(feature = "plugin-int-trunc")]
 fn int_trunc_forward_core(meta: u8, typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     if dest.len() < src.len() || !matches!(typesize, 1 | 2 | 4 | 8) {
         return 1;
@@ -1177,6 +1219,7 @@ fn int_trunc_forward_core(meta: u8, typesize: usize, src: &[u8], dest: &mut [u8]
     0
 }
 
+#[cfg(feature = "plugin-int-trunc")]
 fn apply_int_trunc_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mut [u8]) -> i32 {
     let typesize = ctx
         .cparams
@@ -1188,6 +1231,7 @@ fn apply_int_trunc_filter(ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest:
     }
 }
 
+#[cfg(feature = "plugin-int-trunc")]
 fn undo_int_trunc_filter(_ctx: &mut FilterCallbackContext<'_>, src: &[u8], dest: &mut [u8]) -> i32 {
     if dest.len() < src.len() {
         return BLOSC2_ERROR_FAILURE;
@@ -1393,7 +1437,11 @@ pub fn register_blosc2_filter_c(filter: Option<&Blosc2Filter>) -> i32 {
 /// for the duration of this call. The callbacks, when present, must have the
 /// declared signatures, stay callable for the rest of the process, be callable
 /// from any thread, and read and write no more than `length` bytes of the
-/// buffers they are given.
+/// buffers they are given. They may read the fields of the `cparams` or `dparams`
+/// struct during the call, but may not dereference the pointers in it:
+/// `schunk` is null (it is never a C `blosc2_schunk`), and `codec_params` can be
+/// set to any value by safe code, so it may only be dereferenced if the whole
+/// program is known to set it to a valid pointer.
 ///
 /// Safe code cannot call it:
 ///
@@ -2157,6 +2205,8 @@ mod simd {
             return false;
         }
 
+        // SAFETY: The wrapper checks destination length, supported element
+        // widths, full-element input, and AVX2 availability.
         unsafe {
             shuffle_avx2(typesize, src, dest);
         }
@@ -2204,6 +2254,10 @@ mod simd {
     }
 
     /// AVX2 byte-unshuffle dispatcher for the C-optimized widths.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available and `dest.len() >= src.len()`.
     #[target_feature(enable = "avx2")]
     unsafe fn unshuffle_avx2(typesize: usize, src: &[u8], dest: &mut [u8]) {
         match typesize {
@@ -2215,6 +2269,10 @@ mod simd {
     }
 
     /// AVX2 byte-shuffle dispatcher for the C-optimized widths.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available and `dest.len() >= src.len()`.
     #[target_feature(enable = "avx2")]
     unsafe fn shuffle_avx2(typesize: usize, src: &[u8], dest: &mut [u8]) {
         match typesize {
@@ -2226,6 +2284,10 @@ mod simd {
     }
 
     /// AVX2 shuffle kernel for 2-byte elements.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available and `dest.len() >= src.len()`.
     #[target_feature(enable = "avx2")]
     unsafe fn shuffle2_avx2(src: &[u8], dest: &mut [u8]) {
         const BYTESOFTYPE: usize = 2;
@@ -2290,6 +2352,10 @@ mod simd {
     /// Loads four 256-bit vectors at a time, interleaves with `shuffle_epi32`
     /// and `unpack` instructions to assemble four byte planes, and uses
     /// `permutevar8x32_epi32` to restore sequential lane order.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available and `dest.len() >= src.len()`.
     #[target_feature(enable = "avx2")]
     unsafe fn shuffle4_avx2(src: &[u8], dest: &mut [u8]) {
         const BYTESOFTYPE: usize = 4;
@@ -2355,6 +2421,10 @@ mod simd {
     }
 
     /// AVX2 shuffle kernel for 8-byte elements.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available and `dest.len() >= src.len()`.
     #[target_feature(enable = "avx2")]
     unsafe fn shuffle8_avx2(src: &[u8], dest: &mut [u8]) {
         const BYTESOFTYPE: usize = 8;
@@ -2422,6 +2492,10 @@ mod simd {
     }
 
     /// AVX2 unshuffle kernel for 2-byte elements.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available and `dest.len() >= src.len()`.
     #[target_feature(enable = "avx2")]
     unsafe fn unshuffle2_avx2(src: &[u8], dest: &mut [u8]) {
         const BYTESOFTYPE: usize = 2;
@@ -2470,6 +2544,10 @@ mod simd {
     /// Loads 32 bytes from each of the four byte planes, interleaves them with
     /// `unpacklo/unpackhi_epi8` and `_epi16`, then permutes 128-bit lanes to
     /// produce 128 bytes of element-ordered output per iteration.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available and `dest.len() >= src.len()`.
     #[target_feature(enable = "avx2")]
     unsafe fn unshuffle4_avx2(src: &[u8], dest: &mut [u8]) {
         const BYTESOFTYPE: usize = 4;
@@ -2568,6 +2646,10 @@ mod simd {
     }
 
     /// AVX2 unshuffle kernel for 8-byte elements.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available and `dest.len() >= src.len()`.
     #[target_feature(enable = "avx2")]
     unsafe fn unshuffle8_avx2(src: &[u8], dest: &mut [u8]) {
         const BYTESOFTYPE: usize = 8;
@@ -2630,6 +2712,10 @@ mod simd {
 
     /// SSE2 shuffle kernel for 4-byte elements, processing 16 input bytes
     /// (4 elements) per iteration and scattering them across 4 byte planes.
+    ///
+    /// # Safety
+    ///
+    /// SSE2 must be available and `dest.len() >= src.len()`.
     #[target_feature(enable = "sse2")]
     pub(super) unsafe fn shuffle4_sse2(src: &[u8], dest: &mut [u8]) {
         let blocksize = src.len();
@@ -2671,6 +2757,10 @@ mod simd {
     /// SSE2 unshuffle kernel for 4-byte elements, gathering one byte from
     /// each of the 4 planes into 16-byte vectors and storing them back as
     /// element-ordered output.
+    ///
+    /// # Safety
+    ///
+    /// SSE2 must be available and `dest.len() >= src.len()`.
     #[target_feature(enable = "sse2")]
     pub(super) unsafe fn unshuffle4_sse2(src: &[u8], dest: &mut [u8]) {
         let blocksize = src.len();
@@ -3058,6 +3148,10 @@ mod bitshuffle_simd {
 
     /// SSE2-accelerated equivalent of `trans_bit_byte`: transpose bits within
     /// each byte using 64-bit loads and the `trans_bit_8x8` matrix kernel.
+    ///
+    /// # Safety
+    ///
+    /// SSE2 must be available and `src.len() >= nbyte`.
     #[target_feature(enable = "sse2")]
     unsafe fn trans_bit_byte_sse2(src: &[u8], dest: &mut [u8], nbyte: usize) {
         let nbyte_bitrow = nbyte / 8;
@@ -3073,6 +3167,10 @@ mod bitshuffle_simd {
 
     /// SSE2-accelerated equivalent of `shuffle_bit_eightelem`: undo the bit
     /// transpose within each eight-element group using 64-bit loads.
+    ///
+    /// # Safety
+    ///
+    /// SSE2 must be available and `src.len() >= size * elem_size`.
     #[target_feature(enable = "sse2")]
     unsafe fn shuffle_bit_eightelem_sse2(
         src: &[u8],
@@ -3097,6 +3195,9 @@ mod bitshuffle_simd {
         }
     }
 
+    /// # Safety
+    ///
+    /// SSE2 must be available and `ptr .. ptr + 8` readable.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse2")]
     unsafe fn load_u64_sse2(ptr: *const u8) -> u64 {
@@ -3104,6 +3205,9 @@ mod bitshuffle_simd {
         arch::_mm_cvtsi128_si64(vec) as u64
     }
 
+    /// # Safety
+    ///
+    /// SSE2 must be available and `ptr .. ptr + 8` readable.
     #[cfg(target_arch = "x86")]
     #[target_feature(enable = "sse2")]
     unsafe fn load_u64_sse2(ptr: *const u8) -> u64 {
@@ -3315,6 +3419,16 @@ pub fn delta_encode(
     }
 }
 
+/// Number of leading bytes of a block that the delta filter works on, and so
+/// the length its reference must have.
+fn delta_main_len(nbytes: usize, typesize: usize) -> usize {
+    match typesize {
+        2 | 4 | 8 => nbytes - (nbytes % typesize),
+        n if n != 0 && n % 8 == 0 => nbytes - (nbytes % 8),
+        _ => nbytes,
+    }
+}
+
 /// Reverse the delta filter in place over `dest`.
 ///
 /// For `offset == 0` (the reference block), each element XORs against the
@@ -3369,6 +3483,16 @@ pub fn delta_decode(
     }
 }
 
+/// Plugin context for one block, passed on to the filter callbacks.
+#[derive(Debug, Clone, Copy)]
+pub struct FilterPipelineContext<'a> {
+    pub cparams: Option<&'a FilterCParamsContext>,
+    pub dparams: Option<&'a FilterDParamsContext>,
+    pub chunk: FilterChunkContext,
+    pub b2nd_metalayer: Option<&'a [u8]>,
+    pub user_data: usize,
+}
+
 /// Apply the configured filter pipeline to one block in encode order.
 ///
 /// The caller provides two working buffers `buf1` and `buf2`; filters are
@@ -3381,16 +3505,8 @@ pub fn delta_decode(
 /// reference block used by the delta filter (defaulting to `src`).
 ///
 /// Returns the index (1 or 2) of the buffer holding the final output, or 1
-/// after a no-op copy when no filters are active.
-#[derive(Debug, Clone, Copy)]
-pub struct FilterPipelineContext<'a> {
-    pub cparams: Option<&'a FilterCParamsContext>,
-    pub dparams: Option<&'a FilterDParamsContext>,
-    pub chunk: FilterChunkContext,
-    pub b2nd_metalayer: Option<&'a [u8]>,
-    pub user_data: usize,
-}
-
+/// after a no-op copy when no filters are active. Returns 0 on failure, such as
+/// buffers or a delta reference that are too short.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_filter_pipeline_for_compression(
     src: &[u8],
@@ -3533,7 +3649,9 @@ pub(crate) fn apply_filter_pipeline_for_compression_with_schunk_typesize(
                 let Ok(bsize_i32) = i32::try_from(bsize) else {
                     return 0;
                 };
-                let _ = blosc2_shuffle(ts_i32, bsize_i32, inp, out);
+                if blosc2_shuffle(ts_i32, bsize_i32, inp, out) < 0 {
+                    return 0;
+                }
             }
             BLOSC_BITSHUFFLE => {
                 let Ok(typesize_i32) = i32::try_from(typesize) else {
@@ -3555,6 +3673,9 @@ pub(crate) fn apply_filter_pipeline_for_compression_with_schunk_typesize(
                 } else {
                     dref.unwrap_or(src)
                 };
+                if typesize == 0 || actual_dref.len() < delta_main_len(bsize, typesize) {
+                    return 0;
+                }
                 delta_encode(actual_dref, block_offset, bsize, typesize, inp, out);
                 let effective_typesize = match typesize {
                     1 | 2 | 4 | 8 => typesize,
@@ -3638,7 +3759,8 @@ pub(crate) fn apply_filter_pipeline_for_compression_with_schunk_typesize(
 /// Blosc 1 compatibility, and `dref` provides the reference block for the
 /// delta filter.
 ///
-/// Returns the index (1 or 2) of the buffer holding the decoded output.
+/// Returns the index (1 or 2) of the buffer holding the decoded output, or 0
+/// on failure, such as a missing or too short delta reference.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_filter_pipeline_for_decompression(
     buf1: &mut [u8],
@@ -3763,7 +3885,9 @@ pub(crate) fn apply_filter_pipeline_for_decompression_with_schunk_typesize(
                 let Ok(bsize_i32) = i32::try_from(bsize) else {
                     return 0;
                 };
-                let _ = blosc2_unshuffle(ts_i32, bsize_i32, inp, out);
+                if blosc2_unshuffle(ts_i32, bsize_i32, inp, out) < 0 {
+                    return 0;
+                }
             }
             BLOSC_BITSHUFFLE => {
                 let ok = if format_version == BLOSC2_VERSION_FORMAT {
@@ -3783,6 +3907,12 @@ pub(crate) fn apply_filter_pipeline_for_decompression_with_schunk_typesize(
                 }
             }
             BLOSC_DELTA => {
+                if typesize == 0
+                    || block_offset != 0
+                        && dref.map_or(0, <[u8]>::len) < delta_main_len(bsize, typesize)
+                {
+                    return 0;
+                }
                 // Delta decode: copy data to output, then decode in-place
                 out.copy_from_slice(inp);
                 let actual_dref = if block_offset == 0 { None } else { dref };
@@ -3845,6 +3975,9 @@ pub(crate) fn apply_filter_pipeline_for_decompression_with_schunk_typesize(
     }
 }
 
+const BITS_MANTISSA_F32: i32 = 23;
+const BITS_MANTISSA_F64: i32 = 52;
+
 /// Truncate precision: zero out least-significant bits of IEEE-754 floats.
 ///
 /// Sign and exponent are preserved; only mantissa bits are cleared, so NaN
@@ -3859,9 +3992,6 @@ pub(crate) fn apply_filter_pipeline_for_decompression_with_schunk_typesize(
 ///
 /// Returns `false` when C would reject the filter (unsupported typesize,
 /// invalid precision, or clearing the whole mantissa).
-const BITS_MANTISSA_F32: i32 = 23;
-const BITS_MANTISSA_F64: i32 = 52;
-
 fn trunc_prec_forward(src: &[u8], dest: &mut [u8], typesize: usize, prec_bits: i8) -> bool {
     let len = src.len();
     if dest.len() < len {
@@ -4382,8 +4512,8 @@ mod tests {
 
         C_ABI_FORWARD_ID.store(0, Ordering::SeqCst);
         C_ABI_BACKWARD_ID.store(0, Ordering::SeqCst);
-        C_ABI_FORWARD_SCHUNK.store(0, Ordering::SeqCst);
-        C_ABI_BACKWARD_SCHUNK.store(0, Ordering::SeqCst);
+        C_ABI_FORWARD_SCHUNK.store(usize::MAX, Ordering::SeqCst);
+        C_ABI_BACKWARD_SCHUNK.store(usize::MAX, Ordering::SeqCst);
         C_ABI_FORWARD_USE_DICT.store(0, Ordering::SeqCst);
         C_ABI_FORWARD_PREFILTER.store(usize::MAX, Ordering::SeqCst);
         C_ABI_FORWARD_PREPARAMS.store(0, Ordering::SeqCst);
@@ -4490,8 +4620,9 @@ mod tests {
         assert_eq!(C_ABI_BACKWARD_META.load(Ordering::SeqCst), 0x6d);
         assert_eq!(C_ABI_FORWARD_TYPESIZE.load(Ordering::SeqCst), 4);
         assert_eq!(C_ABI_BACKWARD_TYPESIZE.load(Ordering::SeqCst), 4);
-        assert_eq!(C_ABI_FORWARD_SCHUNK.load(Ordering::SeqCst), 0x1234);
-        assert_eq!(C_ABI_BACKWARD_SCHUNK.load(Ordering::SeqCst), 0x1234);
+        // A Rust `Schunk` is not a `blosc2_schunk`, so C callbacks get null.
+        assert_eq!(C_ABI_FORWARD_SCHUNK.load(Ordering::SeqCst), 0);
+        assert_eq!(C_ABI_BACKWARD_SCHUNK.load(Ordering::SeqCst), 0);
         assert_eq!(C_ABI_FORWARD_USE_DICT.load(Ordering::SeqCst), 1);
         assert_eq!(C_ABI_FORWARD_PREFILTER.load(Ordering::SeqCst), 0);
         assert_eq!(C_ABI_FORWARD_PREPARAMS.load(Ordering::SeqCst), 0);
@@ -5695,7 +5826,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pipeline_shuffle_uses_raw_c_invalid_typesize_noop() {
+    fn test_pipeline_shuffle_fails_on_invalid_typesize_without_writing() {
         let src = vec![1u8; 1024];
         let mut buf1 = vec![0xA5; src.len()];
         let mut buf2 = vec![0x5A; src.len()];
@@ -5703,6 +5834,8 @@ mod tests {
         let filters_meta = [0u8; BLOSC2_MAX_FILTERS];
         filters[BLOSC2_MAX_FILTERS - 1] = BLOSC_SHUFFLE;
 
+        // C ignores the error of its shuffle here and goes on with the unwritten
+        // buffer. Its own chunk functions never pass such a typesize.
         assert_eq!(
             apply_filter_pipeline_for_compression(
                 &src,
@@ -5714,7 +5847,7 @@ mod tests {
                 0,
                 None
             ),
-            1
+            0
         );
         assert_eq!(buf1, vec![0xA5; src.len()]);
 
@@ -5731,7 +5864,7 @@ mod tests {
                 None,
                 1,
             ),
-            2
+            0
         );
         assert_eq!(buf2, vec![0x5A; src.len()]);
     }
@@ -6854,5 +6987,100 @@ mod tests {
             let ts = typesize as usize;
             assert!(slice == data[9 * ts..15 * ts], "typesize {typesize}");
         }
+    }
+
+    // As C's `bytedelta` with meta 0: needs a super-chunk, and checks for null.
+    unsafe extern "C" fn schunk_reading_forward(
+        input: *const u8,
+        output: *mut u8,
+        length: i32,
+        meta: u8,
+        cparams: *mut Blosc2CParams,
+        _id: u8,
+    ) -> i32 {
+        if meta == 0 && unsafe { (*cparams).schunk.is_null() } {
+            return BLOSC2_ERROR_FAILURE;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(input, output, length as usize) };
+        // Reading a non-null handle as a `blosc2_schunk` would be undefined.
+        i32::from(unsafe { !(*cparams).schunk.is_null() })
+    }
+
+    unsafe extern "C" fn schunk_reading_backward(
+        input: *const u8,
+        output: *mut u8,
+        length: i32,
+        _meta: u8,
+        dparams: *mut Blosc2DParams,
+        _id: u8,
+    ) -> i32 {
+        unsafe { std::ptr::copy_nonoverlapping(input, output, length as usize) };
+        i32::from(unsafe { !(*dparams).schunk.is_null() })
+    }
+
+    #[test]
+    fn test_c_abi_filter_in_schunk_gets_null_schunk() {
+        use crate::compress::{CParams, DParams};
+        use crate::schunk::Schunk;
+        const ID: u8 = 241;
+        let filter = Blosc2FilterAbi {
+            id: ID,
+            name: c"schunk-reading".as_ptr(),
+            version: 1,
+            forward: Some(schunk_reading_forward),
+            backward: Some(schunk_reading_backward),
+        };
+        assert_eq!(unsafe { blosc2_register_filter(&filter) }, 0);
+        let data = ramp_bytes(4000);
+        for meta in [0, 1] {
+            let cparams = CParams {
+                typesize: 4,
+                filters: [0, 0, 0, 0, 0, ID],
+                filters_meta: [0, 0, 0, 0, 0, meta],
+                ..Default::default()
+            };
+            let mut schunk = Schunk::new(cparams, DParams::default());
+            let appended = schunk.append_buffer(&data);
+            if meta == 0 {
+                assert!(appended.is_err());
+            } else {
+                assert_eq!(appended, Ok(1));
+                assert_eq!(schunk.decompress_chunk(0).unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
+    fn test_pipelines_fail_instead_of_leaving_stale_output() {
+        let src = ramp_bytes(1024);
+        let delta = [0, 0, 0, 0, 0, BLOSC_DELTA];
+        let shuffle = [0, 0, 0, 0, 0, BLOSC_SHUFFLE];
+        let run = |filters, typesize, offset, dref: Option<&[u8]>| {
+            let (mut a, mut b) = (vec![0; 1024], vec![0; 1024]);
+            let encoded = apply_filter_pipeline_for_compression(
+                &src, &mut a, &mut b, filters, &[0; 6], typesize, offset, dref,
+            );
+            let decoded = apply_filter_pipeline_for_decompression(
+                &mut a,
+                &mut b,
+                1024,
+                filters,
+                &[0; 6],
+                BLOSC2_VERSION_FORMAT,
+                typesize,
+                offset,
+                dref,
+                1,
+            );
+            (encoded != 0, decoded != 0)
+        };
+        assert_eq!(run(&delta, 4, 1024, Some(&src)), (true, true));
+        assert_eq!(run(&delta, 4, 1024, Some(&src[..1023])), (false, false));
+        // Without a reference the encoder uses `src`, which the decoder lacks.
+        assert_eq!(run(&delta, 4, 1024, None), (true, false));
+        assert_eq!(run(&delta, 4, 0, None), (true, true));
+        assert_eq!(run(&delta, 0, 0, None), (false, false));
+        assert_eq!(run(&shuffle, 256, 0, None), (true, true));
+        assert_eq!(run(&shuffle, 257, 0, None), (false, false));
     }
 }

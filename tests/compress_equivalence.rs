@@ -3438,3 +3438,131 @@ fn test_c_sframe_rust_reads() {
     let lazy = Schunk::open_lazy_sparse_frame(&path).unwrap();
     assert_eq!(lazy.decompress_chunk(1).unwrap(), chunks[1]);
 }
+
+/// Items above 255 bytes, blocks smaller than an item, and DELTA alone in the last slot.
+#[test]
+fn test_c_reads_chunks_with_unusual_blocks_and_delta() {
+    let _b = init_blosc2();
+    let data: Vec<u8> = (0..600_000u32)
+        .map(|i| (i % 300 / 3 + i / 4000) as u8)
+        .collect();
+    let delta = [0, 0, 0, 0, 0, BLOSC_DELTA];
+    let shuffle = [0, 0, 0, 0, 0, BLOSC_SHUFFLE];
+    // Typesize, blocksize, splitmode, filters, and whether C writes the same bytes.
+    let cases = [
+        (300, 0, BLOSC_FORWARD_COMPAT_SPLIT, shuffle, true),
+        (300, 0, BLOSC_FORWARD_COMPAT_SPLIT, delta, true),
+        (300, 1000, BLOSC_FORWARD_COMPAT_SPLIT, shuffle, false),
+        (300, 900, BLOSC_ALWAYS_SPLIT, shuffle, true),
+        (240, 100, BLOSC_ALWAYS_SPLIT, shuffle, false),
+        (2, 0, BLOSC_FORWARD_COMPAT_SPLIT, delta, true),
+        (4, 0, BLOSC_FORWARD_COMPAT_SPLIT, delta, true),
+        (8, 4096, BLOSC_FORWARD_COMPAT_SPLIT, delta, true),
+    ];
+    for compcode in [BLOSC_BLOSCLZ, BLOSC_LZ4, BLOSC_ZSTD] {
+        for (typesize, blocksize, splitmode, filters, same_bytes) in cases {
+            let cparams = CParams {
+                compcode,
+                typesize,
+                blocksize,
+                splitmode,
+                filters,
+                ..Default::default()
+            };
+            let chunk = compress(&data, &cparams).unwrap();
+            assert_eq!(decompress(&chunk).unwrap(), data);
+            let mut restored = vec![0u8; data.len()];
+            let mut c_chunk = vec![0u8; 2 * data.len()];
+            unsafe {
+                for nthreads in [1, 4] {
+                    restored.fill(0);
+                    let mut c_dparams = ffi::blosc2_get_blosc2_dparams_defaults();
+                    c_dparams.nthreads = nthreads;
+                    let dctx = ffi::blosc2_create_dctx(c_dparams);
+                    let rc = ffi::blosc2_decompress_ctx(
+                        dctx,
+                        chunk.as_ptr().cast(),
+                        chunk.len() as i32,
+                        restored.as_mut_ptr().cast(),
+                        restored.len() as i32,
+                    );
+                    ffi::blosc2_free_ctx(dctx);
+                    assert_eq!(rc, data.len() as i32, "typesize {typesize}");
+                    assert!(restored == data, "typesize {typesize}");
+                }
+
+                let mut c_cparams = ffi::blosc2_get_blosc2_cparams_defaults();
+                c_cparams.compcode = compcode;
+                c_cparams.typesize = typesize;
+                c_cparams.blocksize = blocksize;
+                c_cparams.splitmode = splitmode;
+                c_cparams.filters = filters;
+                let cctx = ffi::blosc2_create_cctx(c_cparams);
+                let rc = ffi::blosc2_compress_ctx(
+                    cctx,
+                    data.as_ptr().cast(),
+                    data.len() as i32,
+                    c_chunk.as_mut_ptr().cast(),
+                    c_chunk.len() as i32,
+                );
+                ffi::blosc2_free_ctx(cctx);
+                if same_bytes {
+                    assert!(
+                        c_chunk[..rc as usize] == chunk[..],
+                        "codec {compcode} typesize {typesize} blocksize {blocksize}: {rc} {}",
+                        chunk.len()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// C reads a frame whose items are above 255 bytes, with ordinary, raw and special chunks.
+#[test]
+fn test_c_reads_frame_with_items_above_255_bytes() {
+    let _b = init_blosc2();
+    let mut state = 1u32;
+    let noise: Vec<u8> = (0..300_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let chunks = [vec![3u8; 300_000], noise, vec![0u8; 300_000]];
+    for blocksize in [0, 900] {
+        let cparams = CParams {
+            compcode: BLOSC_LZ4,
+            typesize: 300,
+            blocksize,
+            ..Default::default()
+        };
+        let mut schunk = Schunk::new(cparams, DParams::default());
+        for chunk in &chunks {
+            schunk.append_buffer(chunk).unwrap();
+        }
+        assert_eq!(schunk.chunks[1].len(), 300_032);
+        let mut frame = schunk.to_contiguous_frame();
+        unsafe {
+            let c_schunk =
+                ffi::blosc2_schunk_from_buffer(frame.as_mut_ptr(), frame.len() as i64, true);
+            assert!(!c_schunk.is_null());
+            for (idx, expected) in chunks.iter().enumerate() {
+                let mut restored = vec![1u8; expected.len()];
+                let rc = ffi::blosc2_schunk_decompress_chunk(
+                    c_schunk,
+                    idx as i64,
+                    restored.as_mut_ptr().cast(),
+                    restored.len() as i32,
+                );
+                assert_eq!(rc, expected.len() as i32);
+                assert!(restored == *expected);
+            }
+            ffi::blosc2_schunk_free(c_schunk);
+        }
+        let reopened = Schunk::from_contiguous_frame(&frame).unwrap();
+        for (idx, expected) in chunks.iter().enumerate() {
+            assert_eq!(&reopened.decompress_chunk(idx as i64).unwrap(), expected);
+        }
+    }
+}
