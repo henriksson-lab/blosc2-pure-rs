@@ -489,6 +489,20 @@ fn unusable_parameters_leave_the_old_output_alone() {
         );
         assert_eq!(fs::read(&output).unwrap(), b"old output", "{flags:?}");
     }
+
+    // Without any input too.
+    fs::write(&input, b"").unwrap();
+    assert_failure_code_stderr_contains(
+        run([
+            OsStr::new("compress"),
+            input.as_os_str(),
+            output.as_os_str(),
+            OsStr::new("--use-dict"),
+        ]),
+        -1,
+        "Error in appending data to destination file: ",
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"old output");
 }
 
 #[test]

@@ -3944,12 +3944,50 @@ struct FilteredBlocks {
 }
 
 impl FilteredBlocks {
-    fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        let mut start = 0;
-        self.ends.iter().map(move |&end| {
-            let block = &self.data[start..end];
-            start = end;
-            block
+    fn get(&self, idx: usize) -> &[u8] {
+        let start = match idx {
+            0 => 0,
+            _ => self.ends[idx - 1],
+        };
+        &self.data[start..self.ends[idx]]
+    }
+}
+
+/// Blocks that one worker encoded, stored back to back.
+#[derive(Default)]
+struct EncodedBlocks {
+    data: Vec<u8>,
+    /// Length of each block in `data`; the first error ends the list.
+    lens: Vec<Result<usize, &'static str>>,
+}
+
+impl EncodedBlocks {
+    fn encode(
+        &mut self,
+        blocks: std::ops::Range<usize>,
+        encode_block: impl Fn(usize, &mut Vec<u8>, Option<usize>) -> Result<usize, &'static str>,
+    ) {
+        let mut scratch = Vec::new();
+        for block_idx in blocks {
+            let len = encode_block(block_idx, &mut scratch, None);
+            self.lens.push(len);
+            match len {
+                Ok(len) => self.data.extend_from_slice(&scratch[..len]),
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// The block of length `len` at `pos`, which moves on to the next one.
+    fn block(
+        &self,
+        pos: &mut usize,
+        len: Result<usize, &'static str>,
+    ) -> Result<&[u8], &'static str> {
+        len.map(|len| {
+            let start = *pos;
+            *pos += len;
+            &self.data[start..*pos]
         })
     }
 }
@@ -4406,43 +4444,74 @@ fn compress_chunk_impl(
             output_pos += dict.len();
 
             let codec_dict = codecs::CodecDict::new(&dict);
-            let mut compress_scratch: Vec<u8> = Vec::new();
-            for (block_idx, filtered) in filtered_blocks.iter().enumerate() {
+            // Only codecs of this crate support dictionaries, so no callback runs in here.
+            let encode_block = |block_idx: usize, scratch: &mut Vec<u8>, limit| {
                 let block_start = block_idx * blocksize;
                 let block_end = (block_start + blocksize).min(nbytes as usize);
                 let bsize = block_end - block_start;
-                let is_leftover = block_idx == nblocks - 1 && bsize < blocksize;
+                compress_pre_filtered_block_with_scratch(
+                    filtered_blocks.get(block_idx),
+                    src.as_ptr(),
+                    cparams,
+                    dont_split,
+                    typesize,
+                    block_idx == nblocks - 1 && bsize < blocksize,
+                    Some(codec_dict),
+                    block_start,
+                    blocksize,
+                    block_idx as i32,
+                    scratch,
+                    limit,
+                )
+                .map(|(block_len, _all_zero, _has_literal)| block_len)
+            };
 
+            // Each worker encodes a range of blocks. They are put together below, block by
+            // block, so that the outcome is that of the serial path.
+            let mut parts: Vec<EncodedBlocks> = Vec::new();
+            if let Some((pool, threads)) = thread_pool_for_jobs(cparams.nthreads, nblocks) {
+                let threads = threads as usize;
+                parts.resize_with(threads, EncodedBlocks::default);
+                pool.in_place_scope(|scope| {
+                    for (worker_idx, part) in parts.iter_mut().enumerate() {
+                        let encode_block = &encode_block;
+                        let start = nblocks * worker_idx / threads;
+                        let end = nblocks * (worker_idx + 1) / threads;
+                        scope.spawn(move |_| part.encode(start..end, encode_block));
+                    }
+                });
+            }
+            let mut encoded = parts.iter().flat_map(|part| {
+                let mut pos = 0;
+                part.lens.iter().map(move |&len| part.block(&mut pos, len))
+            });
+
+            let mut compress_scratch: Vec<u8> = Vec::new();
+            for block_idx in 0..nblocks {
                 let bstart_offset = header_len + block_idx * 4;
                 output[bstart_offset..bstart_offset + 4]
                     .copy_from_slice(&(output_pos as i32).to_le_bytes());
 
-                let (block_len, _block_all_zero, _any_literal_stream) =
-                    match compress_pre_filtered_block_with_scratch(
-                        filtered,
-                        src.as_ptr(),
-                        cparams,
-                        dont_split,
-                        typesize,
-                        is_leftover,
-                        Some(codec_dict),
-                        block_start,
-                        blocksize,
-                        block_idx as i32,
-                        &mut compress_scratch,
-                        output_limit.map(|limit| limit.saturating_sub(output_pos)),
-                    ) {
-                        Ok(block) => block,
-                        Err("Destination too small") => return memcpy_fallback(),
-                        Err(err) => return raw_or_error(err),
-                    };
+                let block = match encoded.next() {
+                    Some(block) => block,
+                    None => {
+                        let limit = output_limit.map(|limit| limit.saturating_sub(output_pos));
+                        encode_block(block_idx, &mut compress_scratch, limit)
+                            .map(|len| &compress_scratch[..len])
+                    }
+                };
+                let block = match block {
+                    Ok(block) => block,
+                    Err("Destination too small") => return memcpy_fallback(),
+                    Err(err) => return raw_or_error(err),
+                };
+                let block_len = block.len();
                 if ensure_len_with_budget(&mut output, output_pos + block_len, output_limit)
                     .is_err()
                 {
                     return memcpy_fallback();
                 }
-                output[output_pos..output_pos + block_len]
-                    .copy_from_slice(&compress_scratch[..block_len]);
+                output[output_pos..output_pos + block_len].copy_from_slice(block);
                 output_pos += block_len;
             }
 
@@ -14925,6 +14994,74 @@ pub(crate) mod tests {
 
         let decompressed = decompress_with_threads(&compressed, 4).unwrap();
         assert_eq!(data, decompressed);
+    }
+
+    #[test]
+    fn test_dictionary_chunks_are_the_same_with_threads() {
+        // Creating a context reads the environment.
+        let _lock = BLOSC_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = 1u32;
+        let mut data: Vec<u8> = (0..15_001u32)
+            .flat_map(|i| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (i / 3 + (state >> 28)).to_le_bytes()
+            })
+            .collect();
+        data[10_000..15_000].fill(0);
+        for byte in &mut data[20_000..30_000] {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        data.truncate(60_002);
+        let mut used_dict = 0;
+        for (compcode, splitmode, filter, blocksize, prefilter) in [
+            (BLOSC_LZ4, BLOSC_NEVER_SPLIT, BLOSC_SHUFFLE, 1024, false),
+            (BLOSC_LZ4, BLOSC_ALWAYS_SPLIT, BLOSC_SHUFFLE, 2048, true),
+            (BLOSC_LZ4HC, BLOSC_ALWAYS_SPLIT, BLOSC_DELTA, 4096, false),
+            (BLOSC_LZ4HC, BLOSC_NEVER_SPLIT, BLOSC_SHUFFLE, 512, false),
+            (BLOSC_ZSTD, BLOSC_NEVER_SPLIT, BLOSC_BITSHUFFLE, 2048, false),
+            (BLOSC_ZSTD, BLOSC_ALWAYS_SPLIT, BLOSC_DELTA, 4096, true),
+        ] {
+            let context = |nthreads| {
+                CContext::new(CParams {
+                    compcode,
+                    clevel: 5,
+                    typesize: 4,
+                    splitmode,
+                    blocksize,
+                    filters: [0, 0, 0, 0, 0, filter],
+                    use_dict: true,
+                    nthreads,
+                    prefilter: prefilter.then_some(xor_prefilter as PrefilterFn),
+                    ..Default::default()
+                })
+            };
+            let serial = context(1).compress(&data).unwrap();
+            let is_dict = ChunkHeader::read(&serial).unwrap().use_dict();
+            used_dict += usize::from(is_dict);
+            // Around the sizes where the chunk stops to fit, and where it is stored raw.
+            let raw = data.len() + BLOSC2_MAX_OVERHEAD;
+            let len = serial.len();
+            let limits = [100, len / 2, len - 1, len, raw - 1, raw, raw + 9_999];
+            let into = |nthreads, limit| {
+                let mut dest = vec![0; limit];
+                let written = context(nthreads).compress_chunk_into(&data, &mut dest)?;
+                dest.truncate(written);
+                Ok::<_, &'static str>(dest)
+            };
+            let expected = limits.map(|limit| into(1, limit));
+            assert!(expected[0].is_err() && expected[5].is_ok());
+            for nthreads in [2, 7] {
+                assert!(context(nthreads).compress(&data).unwrap() == serial);
+                for (limit, expected) in limits.iter().zip(&expected) {
+                    assert!(into(nthreads, *limit) == *expected, "{compcode} {limit}");
+                }
+            }
+            if !prefilter {
+                assert!(decompress(&serial).unwrap() == data);
+            }
+        }
+        assert!(used_dict >= 5);
     }
 
     #[test]

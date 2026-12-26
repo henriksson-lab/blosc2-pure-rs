@@ -563,6 +563,8 @@ fn user_codec_order() -> &'static RwLock<Vec<u8>> {
     USER_CODEC_ORDER.get_or_init(|| RwLock::new(Vec::new()))
 }
 
+/// Call this with the write lock of [`user_codecs`] still held, so that nobody sees a codec
+/// that cannot be found by its name yet. Readers take the two locks in the same order.
 fn remember_codec_order(compcode: u8) -> Result<(), &'static str> {
     let mut order = user_codec_order()
         .write()
@@ -716,7 +718,6 @@ fn register_blosc2_codec_impl(codec: &Blosc2Codec) -> Result<(), &'static str> {
         return Err("User-defined codec ID already registered");
     }
     codecs.insert(codec.compcode, registered);
-    drop(codecs);
     remember_codec_order(codec.compcode)?;
     Ok(())
 }
@@ -766,7 +767,6 @@ unsafe fn register_blosc2_codec_abi_impl(codec: &Blosc2CodecAbi) -> Result<(), &
         decompress: UserCodecDecompress::CAbi(codec.decoder),
     };
     codecs.insert(codec.compcode, registered);
-    drop(codecs);
     remember_codec_order(codec.compcode)?;
     Ok(())
 }
@@ -808,7 +808,6 @@ fn register_codec_impl(
         };
     }
     codecs.insert(compcode, codec);
-    drop(codecs);
     remember_codec_order(compcode)?;
     Ok(())
 }
@@ -1012,7 +1011,6 @@ fn register_global_codec_impl(
         return Err("Global plugin codec ID already registered");
     }
     codecs.insert(compcode, codec);
-    drop(codecs);
     remember_codec_order(compcode)?;
     Ok(())
 }
@@ -1048,7 +1046,6 @@ fn register_private_codec_impl(
         return Err("Private codec ID already registered");
     }
     codecs.insert(compcode, codec);
-    drop(codecs);
     remember_codec_order(compcode)?;
     Ok(())
 }
@@ -1088,7 +1085,6 @@ fn register_context_codec_impl(
         return Err(duplicate_error);
     }
     codecs.insert(compcode, codec);
-    drop(codecs);
     remember_codec_order(compcode)?;
     Ok(())
 }
@@ -4118,6 +4114,35 @@ mod tests {
             registered_codec_complib_info("lz4-backed-plugin"),
             Some((BLOSC_LZ4_LIB, BLOSC_LZ4_LIBNAME, "1.10.0"))
         );
+    }
+
+    #[test]
+    fn codecs_are_not_seen_before_they_have_a_place_in_the_order() {
+        fn compress(_: u8, _: u8, _: &[u8], _: &mut [u8]) -> i32 {
+            0
+        }
+        fn decompress(_: u8, _: &[u8], _: &mut [u8]) -> i32 {
+            -1
+        }
+        let id = 236;
+        let order = user_codec_order().write().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| register_named_codec(id, "late-order", compress, decompress).unwrap());
+            // Until the registration waits for `order`, holding the other lock all the time.
+            let mut times_locked = 0;
+            while times_locked < 20 {
+                match user_codecs().try_read() {
+                    Ok(codecs) => {
+                        assert!(!codecs.contains_key(&id));
+                        times_locked = 0;
+                    }
+                    Err(_) => times_locked += 1,
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            drop(order);
+        });
+        assert_eq!(registered_codec_code("late-order"), Some(id));
     }
 
     #[cfg(feature = "plugin-ndlz")]

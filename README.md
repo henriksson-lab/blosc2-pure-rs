@@ -48,6 +48,7 @@ Blosc2 is a block-oriented compressor optimized for binary data such as numerica
 - As in C-Blosc2, writing gives an error for NDCELL with elements over 255 bytes, and for NDMEAN with elements that are not 4 or 8 bytes.
 - Views with added dimensions change the block shape that plugins see. Such views of ZFP arrays, and of some NDCELL and NDMEAN arrays, give errors when read; those of NDLZ arrays can be read but usually not written. C-Blosc2 gives wrong data for some ZFP views.
 - C-Blosc2 can write a wrong blocksize into a chunk if it is given a blocksize of at least the data size, and that size is not a multiple of the typesize. Such chunks are usually errors here with "Invalid block stream length". C-Blosc2 reads them correctly if all bytes are the same, and otherwise often wrongly.
+- As in C-Blosc2, NDLZ needs two-dimensional arrays with elements of one byte, unless each block is split into one stream per byte of the element (`BLOSC_ALWAYS_SPLIT`). Otherwise writing fails with "Codec compression failed".
 - NDLZ with blocks of a few bytes can fail with "Codec compression failed" for a chunk that C-Blosc2 stores uncompressed.
 - Dynamic plugin loading is not a current goal. In-process Rust codec/filter registration is supported, and the built-in global plugin paths for NDLZ, ZFP, BYTEDELTA, INT_TRUNC, NDCELL, and NDMEAN are implemented via lower-level APIs/constants rather than the high-level `Codec`/`Filter` CLI enum. Other C global plugins are not implemented.
 

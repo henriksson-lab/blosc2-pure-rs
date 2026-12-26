@@ -167,10 +167,7 @@ fn compress_file(input: &Path, output: &Path, options: CompressOptions) -> io::R
         ));
     }
 
-    let first_chunk = match first_read {
-        0 => Vec::new(),
-        _ => compress_input_chunk(&schunk, &buf[..first_read], 0)?,
-    };
+    let first_chunk = compress_input_chunk(&schunk, &buf[..first_read], 0)?;
 
     remove_existing_output_like_c(output);
     if c_frame_storage_output_still_exists(output) {

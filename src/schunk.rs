@@ -795,9 +795,12 @@ fn chunk_fingerprint(chunk: &[u8]) -> u64 {
     let mut lanes = [1u64, 2, 3, 4];
     let mut blocks = chunk.chunks_exact(32);
     for block in &mut blocks {
-        for (lane, word) in lanes.iter_mut().zip(block.chunks_exact(8)) {
-            *lane = mix(*lane, word.try_into().unwrap());
-        }
+        // Without `zip`, which is not inlined in builds without LTO (6 times slower).
+        let word = |at: usize| block[at..at + 8].try_into().unwrap();
+        lanes[0] = mix(lanes[0], word(0));
+        lanes[1] = mix(lanes[1], word(8));
+        lanes[2] = mix(lanes[2], word(16));
+        lanes[3] = mix(lanes[3], word(24));
     }
     let mut hash = chunk.len() as u64;
     for word in blocks.remainder().chunks(8) {
@@ -930,16 +933,26 @@ fn is_sframe_being_replaced(path: &Path, err: &std::io::Error) -> bool {
         return false;
     }
     let path = resolve_sframe_dir(path);
-    let backup = staging_name(&path, "sframe", "old", 0);
-    // Without the process ID and the number.
-    let backup = &backup[..backup.len() - format!("{}.0", std::process::id()).len()];
-    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-    let has_backup = std::fs::read_dir(parent.unwrap_or(Path::new("."))).is_ok_and(|dir| {
-        let mut names = dir.flatten().map(|entry| entry.file_name());
-        names.any(|name| name.as_encoded_bytes().starts_with(backup.as_bytes()))
-    });
-    // Without the old version, the new one may have been put in place just now.
-    has_backup || path.exists()
+    let has_backup = |attempt| {
+        #[cfg(test)]
+        SFRAME_BACKUP_LOOKUPS.set(SFRAME_BACKUP_LOOKUPS.get() + 1);
+        let backup = sframe_backup_path(&path, attempt);
+        backup.join("chunks.b2frame").exists()
+    };
+    // Without the old version, the new one may have been put in place just now, and
+    // even be replaced already.
+    (0..SFRAME_BACKUP_LOOKUP_NAMES).any(has_backup) || path.exists() || has_backup(0)
+}
+
+/// How many names of old versions are looked for. Writers take the first free one, so
+/// they only use another one if all of these are taken.
+const SFRAME_BACKUP_LOOKUP_NAMES: u32 = 8;
+
+/// Where the old version of the sparse frame directory `target` is kept while it is
+/// being replaced. The names are the same in all processes, so that finding one takes
+/// no listing of the directory around it, which may hold very many files.
+fn sframe_backup_path(target: &Path, attempt: u32) -> PathBuf {
+    target.with_file_name(hidden_name(target, "sframe", &format!("old.{attempt}")))
 }
 
 /// Wait a moment for a directory that [`is_sframe_being_replaced`]. Returns whether
@@ -960,6 +973,8 @@ fn wait_for_sframe_dir(path: &Path, err: &std::io::Error) -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// Counts how often this thread looked for the old version of a sparse frame.
+    static SFRAME_BACKUP_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Called before this thread opens a chunk file of a sparse frame.
     static BEFORE_SFRAME_CHUNK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
@@ -1077,6 +1092,12 @@ fn resolve_sframe_dir(path: &Path) -> PathBuf {
 /// Long names are cut, since the suffix must still fit the usual limit of 255
 /// bytes. Callers skip names that are taken, so cut names cannot clash.
 fn staging_name(target: &Path, fallback: &str, kind: &str, attempt: u32) -> String {
+    let pid = std::process::id();
+    hidden_name(target, fallback, &format!("{kind}.{pid}.{attempt}"))
+}
+
+/// The start of the name of `target` as a hidden name with `suffix`.
+fn hidden_name(target: &Path, fallback: &str, suffix: &str) -> String {
     let name = target
         .file_name()
         .and_then(|name| name.to_str())
@@ -1085,8 +1106,7 @@ fn staging_name(target: &Path, fallback: &str, kind: &str, attempt: u32) -> Stri
     while !name.is_char_boundary(len) {
         len -= 1;
     }
-    let pid = std::process::id();
-    format!(".{}.{kind}.{pid}.{attempt}", &name[..len])
+    format!(".{}.{suffix}", &name[..len])
 }
 
 struct ContiguousFrameStagingFile {
@@ -5309,6 +5329,8 @@ impl Schunk {
     /// up with an error if it happens for more than about a second. Other programs, like
     /// C-Blosc2, may fail to open the directory in that moment. On systems other than
     /// Unix, a replacement is only noticed by the size and time of its index file.
+    /// If a crash left the old version of a missing directory next to it, as
+    /// `.name.old.0`, each attempt to open it takes about 0.2 seconds to fail.
     ///
     /// Replacing the file works even if it is read-only, as long as its directory
     /// can be written to. Other hard links to it keep the old frame; a file that has
@@ -6461,6 +6483,9 @@ pub fn blosc2_schunk_get_lazychunk_c<S: SchunkLazyChunkAccessor + ?Sized>(
 }
 
 /// C-name adapter for [`Schunk::decompress_chunk_into`].
+///
+/// An index past the end gives `BLOSC2_ERROR_INVALID_PARAM`; for frames in files C can
+/// return another error code.
 pub fn blosc2_schunk_decompress_chunk(schunk: &Schunk, nchunk: i64, dest: &mut [u8]) -> i32 {
     match schunk.decompress_chunk_into(nchunk, dest) {
         Ok(len) => i32::try_from(len).unwrap_or(BLOSC2_ERROR_2GB_LIMIT),
@@ -8045,8 +8070,14 @@ pub mod frame {
             if let Ok(metadata) = std::fs::metadata(target) {
                 let _ = std::fs::set_permissions(&self.path, metadata.permissions());
             }
-            let backup = self.backup_path(target)?;
-            std::fs::rename(target, &backup)?;
+            // An empty directory is replaced at once. So a backup is never empty, and no
+            // other process can put its own one in the place of it.
+            #[cfg(unix)]
+            if std::fs::rename(&self.path, target).is_ok() {
+                self.cleanup = false;
+                return Ok(identity);
+            }
+            let backup = Self::move_to_backup(target)?;
             let published = std::fs::rename(&self.path, target).and_then(|()| {
                 move_foreign_entries(&backup, target).inspect_err(|_| {
                     let _ = std::fs::rename(target, &self.path);
@@ -8075,12 +8106,19 @@ pub mod frame {
             }
         }
 
-        fn backup_path(&self, target: &Path) -> std::io::Result<PathBuf> {
-            let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        /// Move the old directory out of the way, to the first name that is free.
+        fn move_to_backup(target: &Path) -> std::io::Result<PathBuf> {
+            let is_taken = |path: &Path| std::fs::symlink_metadata(path).is_ok();
             for attempt in 0..1000u32 {
-                let backup = parent.join(staging_name(target, "sframe", "old", attempt));
-                if !backup.exists() {
-                    return Ok(backup);
+                let backup = sframe_backup_path(target, attempt);
+                if is_taken(&backup) {
+                    continue;
+                }
+                match std::fs::rename(target, &backup) {
+                    Ok(()) => return Ok(backup),
+                    // Another process, or a frame whose cut name is the same, was faster.
+                    Err(_) if is_taken(&backup) && is_taken(target) => continue,
+                    Err(err) => return Err(err),
                 }
             }
             Err(std::io::Error::new(
@@ -15988,12 +16026,8 @@ mod tests {
         original.write_sparse_frame_dir(&path).unwrap();
 
         for attempt in 0..1000u32 {
-            std::fs::create_dir(dir.path().join(format!(
-                ".atomic-sframe.b2frame.old.{}.{}",
-                std::process::id(),
-                attempt
-            )))
-            .unwrap();
+            let name = format!(".atomic-sframe.b2frame.old.{attempt}");
+            std::fs::create_dir(dir.path().join(name)).unwrap();
         }
 
         let mut replacement = Schunk::new(CParams::default(), DParams::default());
@@ -19279,7 +19313,7 @@ mod tests {
     fn sparse_frame_replaced_by_another_process_is_never_mixed() {
         for (lazy, new_len) in [(false, 4), (false, 1), (true, 4), (true, 1)] {
             let dir = tempfile::tempdir().unwrap();
-            let paths = ["frame", "new", ".frame.old.1.0"].map(|name| dir.path().join(name));
+            let paths = ["frame", "new", ".frame.old.0"].map(|name| dir.path().join(name));
             let [path, new, old] = paths.clone();
             write_filled_sframe(&path, 1, 4);
             write_filled_sframe(&new, 2, new_len);
@@ -19298,7 +19332,7 @@ mod tests {
     #[test]
     fn sparse_frame_missing_while_it_is_replaced_is_waited_for() {
         let dir = tempfile::tempdir().unwrap();
-        let [path, old] = ["frame", ".frame.old.1.0"].map(|name| dir.path().join(name));
+        let [path, old] = ["frame", ".frame.old.0"].map(|name| dir.path().join(name));
         for lazy in [false, true] {
             write_filled_sframe(&path, 1, 3);
             std::fs::rename(&path, &old).unwrap();
@@ -19359,7 +19393,7 @@ mod tests {
     fn reading_a_sparse_frame_that_is_always_replaced_ends() {
         let dir = tempfile::tempdir().unwrap();
         let [path, other] = ["frame", "other"].map(|name| dir.path().join(name));
-        let hidden = dir.path().join(".frame.old.1.0");
+        let hidden = dir.path().join(".frame.old.0");
         write_filled_sframe(&path, 1, 3);
         write_filled_sframe(&other, 2, 3);
         let target = path.clone();
@@ -19517,7 +19551,7 @@ mod tests {
     #[test]
     fn lazy_chunk_of_a_frame_replaced_while_it_is_opened_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let names = ["frame", "new", ".frame.old.1.0"];
+        let names = ["frame", "new", ".frame.old.0"];
         let paths = names.map(|name| dir.path().join(name));
         let [path, new, old] = paths.clone();
         write_filled_sframe(&path, 1, 3);
@@ -19533,5 +19567,145 @@ mod tests {
             errors,
             [Some(FRAME_REWRITTEN.into()), Some(FRAME_REWRITTEN.into())]
         );
+    }
+
+    /// A directory can hold very many frames, so nothing may list it.
+    #[cfg(unix)]
+    #[test]
+    fn missing_frames_take_few_lookups_and_no_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        fn lookups<T>(test: impl FnOnce() -> T) -> (T, usize) {
+            let before = SFRAME_BACKUP_LOOKUPS.get();
+            let result = test();
+            (result, SFRAME_BACKUP_LOOKUPS.get() - before)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let [path, old, file, sparse] =
+            ["frame", ".frame.old.0", "file", "sparse"].map(|name| dir.path().join(name));
+        // Files can be used and made in it, but listing it fails, unless we are root.
+        set_mode(dir.path(), 0o311);
+
+        let limit = SFRAME_BACKUP_LOOKUP_NAMES as usize + 1;
+        let name = path.to_str().unwrap();
+        assert_eq!(lookups(|| Schunk::open(name).is_err()), (true, limit));
+        let open_lazy = || Schunk::open_lazy_frame(&path).is_err();
+        assert_eq!(lookups(open_lazy), (true, limit));
+        let open_at = || Schunk::open_frame_at(&path, 0).is_err();
+        assert_eq!(lookups(open_at), (true, limit));
+
+        // Making, opening, changing and replacing frames does not look for old ones.
+        let ((), count) = lookups(|| {
+            for (path, is_sparse) in [(&file, false), (&sparse, true)] {
+                let mut schunk = Schunk::new(CParams::default(), DParams::default());
+                schunk.append_buffer(&[1; 400]).unwrap();
+                for _ in 0..2 {
+                    match is_sparse {
+                        true => schunk.write_sparse_frame_dir(path).unwrap(),
+                        false => schunk.to_file(path.to_str().unwrap()).unwrap(),
+                    }
+                }
+                let mut opened = Schunk::open(path.to_str().unwrap()).unwrap();
+                for value in 2..5 {
+                    opened.append_buffer(&[value; 400]).unwrap();
+                }
+                opened.update_chunk(0, &[9; 400]).unwrap();
+                opened.add_vlmetalayer("vl", b"abc").unwrap();
+                opened.delete_chunk(1).unwrap();
+                let lazy = Schunk::open_lazy_frame(path).unwrap();
+                assert_eq!(lazy.decompress_all().unwrap().len(), 1200);
+            }
+            schunk_append_twice(&file);
+        });
+        assert_eq!(count, 0);
+
+        // A frame that is being replaced is found without a listing.
+        write_filled_sframe(&path, 1, 3);
+        std::fs::rename(&path, &old).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                std::fs::rename(&old, &path).unwrap();
+            });
+            assert_eq!(sframe_filling(&path, false), Ok((3, vec![1])));
+        });
+        set_mode(dir.path(), 0o755);
+    }
+
+    #[cfg(unix)]
+    fn schunk_append_twice(path: &Path) {
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        schunk.append_buffer(&[1; 400]).unwrap();
+        for _ in 0..2 {
+            let offset = schunk.append_contiguous_frame_file(path).unwrap();
+            assert!(Schunk::open_frame_at(path, offset).is_ok());
+        }
+    }
+
+    /// Whatever has the name of a backup stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn sparse_frame_backups_use_free_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let taken = |n: u32| sframe_backup_path(&path, n);
+        assert_eq!(taken(0), dir.path().join(".frame.old.0"));
+        write_filled_sframe(&taken(0), 7, 2);
+        std::fs::write(taken(1), b"file").unwrap();
+        std::fs::create_dir(taken(2)).unwrap();
+        std::os::unix::fs::symlink("nowhere", taken(3)).unwrap();
+        // More than readers look for.
+        for n in 4..SFRAME_BACKUP_LOOKUP_NAMES + 2 {
+            std::fs::create_dir(taken(n)).unwrap();
+        }
+        let count = || std::fs::read_dir(dir.path()).unwrap().count();
+        let before = count();
+        // The first one finds an empty directory.
+        std::fs::create_dir(&path).unwrap();
+        for value in 1..4 {
+            write_filled_sframe(&path, value, 3);
+            assert_eq!(sframe_filling(&path, false), Ok((3, vec![value])));
+            assert_eq!(count(), before + 1);
+        }
+        assert_eq!(sframe_filling(&taken(0), false), Ok((2, vec![7])));
+        assert_eq!(std::fs::read(taken(1)).unwrap(), b"file");
+        assert_eq!(std::fs::read_dir(taken(2)).unwrap().count(), 0);
+        let link = std::fs::symlink_metadata(taken(3)).unwrap();
+        assert!(link.file_type().is_symlink());
+
+        // A file of that name does not make a missing frame worth waiting for.
+        let missing = dir.path().join("missing");
+        std::fs::write(sframe_backup_path(&missing, 0), b"file").unwrap();
+        let not_found = std::io::ErrorKind::NotFound.into();
+        assert!(!is_sframe_being_replaced(&missing, &not_found));
+    }
+
+    /// Frames whose names are cut to the same one use the same backup names, but not
+    /// the same lock, like writers in other processes.
+    #[cfg(unix)]
+    #[test]
+    fn writers_with_the_same_backup_names_keep_their_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..4)
+            .map(|idx| dir.path().join(format!("{}{idx}", "n".repeat(210))))
+            .collect();
+        assert_eq!(
+            sframe_backup_path(&paths[0], 0),
+            sframe_backup_path(&paths[1], 0)
+        );
+        std::thread::scope(|scope| {
+            for (idx, path) in paths.iter().enumerate() {
+                scope.spawn(move || {
+                    for round in 0..100 {
+                        let value = (idx * 50 + round % 50) as u8;
+                        write_filled_sframe(path, value, 3);
+                        assert_eq!(sframe_filling(path, false), Ok((3, vec![value])));
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 }
