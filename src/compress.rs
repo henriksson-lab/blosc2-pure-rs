@@ -3083,6 +3083,11 @@ fn legacy_zero_run_chunk(header: &ChunkHeader) -> Result<Vec<u8>, &'static str> 
     Ok(out)
 }
 
+/// Give a chunk the 16-byte Blosc1 header, for `BLOSC_BLOSC1_COMPAT`.
+///
+/// Streams stored as runs (a size of 0 or below) are kept. C writes those only with
+/// the extended header, so its chunks can be larger; C-Blosc2 reads both. See
+/// [`blosc1_compress`] about C-Blosc 1.
 fn convert_blosc1_compat_chunk_with_output_limit(
     chunk: &[u8],
     src: &[u8],
@@ -7034,6 +7039,12 @@ pub(crate) fn replace_aligned_blocks_with_user_data(
 ///
 /// Returns `Ok(0)` if the chunk does not fit in `dest`, but an error if `dest` is
 /// shorter than `BLOSC2_MAX_OVERHEAD` (32) bytes.
+///
+/// With the `BLOSC_BLOSC1_COMPAT` environment variable set, the chunk gets the
+/// 16-byte header of Blosc1. C-Blosc2 can read it, but C-Blosc 1.x cannot be
+/// expected to: it refuses the version number in the header, also in chunks made by
+/// C-Blosc2, and it does not know the short form for runs of one byte value that the
+/// chunk can contain.
 pub fn blosc1_compress(
     clevel: u8,
     doshuffle: u8,

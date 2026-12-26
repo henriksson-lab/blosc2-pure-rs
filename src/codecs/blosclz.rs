@@ -92,6 +92,7 @@ fn get_run(data: &[u8], mut ip: usize, ip_bound: usize, mut refp: usize) -> usiz
     let base = data.as_ptr();
 
     while ip + 8 < ip_bound && refp + 8 <= data.len() {
+        // SAFETY: `refp + 8 <= data.len()` by the loop condition.
         let ref_word = unsafe { std::ptr::read_unaligned(base.add(refp).cast::<u64>()) };
         if ref_word != x8 {
             let matched = matching_prefix_len(ref_word, x8);
@@ -102,6 +103,7 @@ fn get_run(data: &[u8], mut ip: usize, ip_bound: usize, mut refp: usize) -> usiz
     }
 
     let end = ip + (ip_bound - ip).min(data.len() - refp);
+    // SAFETY: `end` keeps `refp` below `data.len()`; both advance together.
     unsafe {
         while ip < end && *base.add(refp) == x {
             ip += 1;
@@ -202,7 +204,9 @@ unsafe fn get_match_16_x86(data: &[u8], mut ip: usize, ip_bound: usize, mut refp
 fn get_match_generic(data: &[u8], mut ip: usize, ip_bound: usize, mut refp: usize) -> usize {
     let base = data.as_ptr();
     while ip + 8 < ip_bound && refp + 8 <= data.len() {
+        // SAFETY: `ip + 8 < ip_bound <= data.len()` by the loop condition.
         let ip_word = unsafe { std::ptr::read_unaligned(base.add(ip).cast::<u64>()) };
+        // SAFETY: `refp + 8 <= data.len()` by the loop condition.
         let ref_word = unsafe { std::ptr::read_unaligned(base.add(refp).cast::<u64>()) };
         if ip_word != ref_word {
             let matched = matching_prefix_len(ip_word, ref_word);
@@ -212,6 +216,7 @@ fn get_match_generic(data: &[u8], mut ip: usize, ip_bound: usize, mut refp: usiz
         refp += 8;
     }
     let end = ip + (ip_bound - ip).min(data.len() - refp);
+    // SAFETY: `end` keeps `ip` and `refp` below `data.len()`; both advance together.
     unsafe {
         while ip < end {
             if *base.add(refp) != *base.add(ip) {
@@ -241,10 +246,13 @@ fn get_run_or_match<const USE_SSE2_MATCH: bool>(
     } else {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if USE_SSE2_MATCH {
+            // SAFETY: `USE_SSE2_MATCH` is only set when SSE2 is available, and the
+            // callers pass `refp <= ip <= ip_bound < data.len()`.
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 get_match_16_x86_64(data, ip, ip_bound, refp)
             }
+            // SAFETY: as above.
             #[cfg(target_arch = "x86")]
             unsafe {
                 get_match_16_x86(data, ip, ip_bound, refp)
@@ -279,6 +287,11 @@ fn get_cratio_with_htab<const USE_SSE2_MATCH: bool>(
     hash_shift: u32,
     htab: &mut [u32],
 ) -> f64 {
+    // SAFETY of the raw accesses below: table entries are positions already
+    // passed, so `ref_offset <= ip`, and all words are read at `ip <= limit - 5`:
+    // the loops stop at `ip_limit`, and a match ends at `ip_bound` at the latest
+    // and then goes back by `ipshift` (4). A hash has `32 - hash_shift` bits, and
+    // `htab` that many entries.
     let data_ptr = data.as_ptr();
     let limit = maxlen.min(htab.len()).min(data.len());
     if limit < 13 {
@@ -565,6 +578,10 @@ fn compress_impl<const USE_SSE2_MATCH: bool>(clevel: i32, input: &[u8], output: 
     output[op..op + 4].copy_from_slice(&input[..4]);
     op += 4;
 
+    // SAFETY of the raw accesses below: the reads and the hash table are used as in
+    // `get_cratio_with_htab`. Every write comes after a check of `op_limit` that
+    // covers it (`emit_literal!` checks for both of its bytes). The control byte at
+    // `op - copy - 1` was written before the last `copy` literals.
     let input_ptr = input.as_ptr();
     let output_ptr = output.as_mut_ptr();
 
@@ -1077,6 +1094,7 @@ pub fn decompress(input: &[u8], output: &mut [u8]) -> i32 {
 
             // Match C's literal path structure: copy exactly `run_len` bytes.
             // The source and destination are disjoint (`input` vs `output`).
+            // SAFETY: both ranges were checked just above.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     input_ptr.add(ip),

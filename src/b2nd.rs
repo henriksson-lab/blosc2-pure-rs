@@ -3809,7 +3809,7 @@ impl B2ndArray {
         let resize = validate_resize_at(&self.meta, &new_meta.shape, start)?;
         if self.schunk.is_view_of_attached_frame() {
             if new_meta.shape == self.meta.shape {
-                return Ok(());
+                return self.schunk.check_not_outdated();
             }
             return Err("Cannot resize a view of a file-backed array");
         }

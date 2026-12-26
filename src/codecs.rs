@@ -9,9 +9,11 @@
 
 pub mod blosclz;
 
-#[cfg(any(feature = "plugin-ndlz", feature = "plugin-zfp"))]
+#[cfg(any(feature = "plugin-ndlz", all(test, feature = "plugin-zfp")))]
 use crate::b2nd::B2ndMeta;
 use crate::constants::*;
+#[cfg(feature = "plugin-zfp")]
+use crate::filters::parse_b2nd_filter_meta;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
@@ -686,7 +688,9 @@ pub unsafe fn blosc2_register_codec_abi(codec: *const Blosc2CodecAbi) -> i32 {
     if codec.is_null() {
         return BLOSC2_ERROR_INVALID_PARAM;
     }
+    // SAFETY: not null, and the caller promises that it is valid.
     let codec = unsafe { &*codec };
+    // SAFETY: the same contract.
     match unsafe { register_blosc2_codec_abi_impl(codec) } {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
         Err("Codec IDs must be >= 32")
@@ -732,6 +736,7 @@ unsafe fn blosc2_codec_abi_name(name: *const c_char) -> Result<String, &'static 
     if name.is_null() {
         return Err("User-defined codec name cannot be empty");
     }
+    // SAFETY: not null, so NUL-terminated by this function's contract.
     let c_name = unsafe { CStr::from_ptr(name) };
     Ok(match c_name.to_str() {
         Ok(name) => name.to_owned(),
@@ -750,6 +755,7 @@ unsafe fn register_blosc2_codec_abi_impl(codec: &Blosc2CodecAbi) -> Result<(), &
     if codec.compcode < BLOSC2_USER_DEFINED_CODECS_START {
         return Err("User-defined codec IDs must be >= 160");
     }
+    // SAFETY: the same contract for the name.
     let name = unsafe { blosc2_codec_abi_name(codec.compname) }?;
     let mut codecs = user_codecs()
         .write()
@@ -1554,6 +1560,7 @@ fn lz4_compress_with_dict(clevel: u8, src: &[u8], dest: &mut [u8], dict: &[u8]) 
     LZ4_STREAM.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
+            // SAFETY: no requirements; it returns a new stream or null.
             let stream = unsafe { LZ4_createStream() };
             if stream.is_null() {
                 return 0;
@@ -1610,6 +1617,7 @@ fn lz4hc_compress_with_dict(clevel: u8, src: &[u8], dest: &mut [u8], dict: &[u8]
     LZ4HC_STREAM.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
+            // SAFETY: no requirements; it returns a new stream or null.
             let stream = unsafe { LZ4_createStreamHC() };
             if stream.is_null() {
                 return 0;
@@ -1849,6 +1857,8 @@ fn read_i32_le(src: &[u8], pos: usize) -> Option<i32> {
     Some(i32::from_le_bytes(bytes))
 }
 
+// Inlined, as NDLZ hashes several keys of a few fixed lengths for every cell.
+#[inline(always)]
 fn xxh32_seed1(input: &[u8]) -> u32 {
     const PRIME32_1: u32 = 2_654_435_761;
     const PRIME32_2: u32 = 2_246_822_519;
@@ -1954,7 +1964,8 @@ fn compress_ndlz_plugin_block(
 #[cfg(feature = "plugin-ndlz")]
 fn decompress_ndlz_plugin_block(meta: u8, src: &[u8], dest: &mut [u8]) -> i32 {
     match meta {
-        4 | 8 => decompress_ndlz_cell_stream(meta as usize, src, dest),
+        4 => decompress_ndlz_cell_stream::<4>(src, dest),
+        8 => decompress_ndlz_cell_stream::<8>(src, dest),
         _ => -1,
     }
 }
@@ -2093,9 +2104,8 @@ fn describe_zfp_block(
     data_len: usize,
 ) -> Result<ZfpBlockDescriptor, ()> {
     let b2nd_metalayer = b2nd_metalayer.ok_or(())?;
-    let b2nd_meta = B2ndMeta::deserialize(b2nd_metalayer).map_err(|_| ())?;
-    let ndim = b2nd_meta.blockshape.len();
-    let dimensionality = match ndim {
+    let b2nd_meta = parse_b2nd_filter_meta(b2nd_metalayer).ok_or(())?;
+    let dimensionality = match b2nd_meta.ndim {
         1 => ZfpDimensionality::D1,
         2 => ZfpDimensionality::D2,
         3 => ZfpDimensionality::D3,
@@ -2109,14 +2119,12 @@ fn describe_zfp_block(
     };
     let mut dims = [0usize; 4];
     let mut values = 1usize;
-    for i in 0..ndim {
-        let block_dim = b2nd_meta.blockshape[i];
+    for (dim, &block_dim) in dims.iter_mut().zip(b2nd_meta.blockshape.iter().rev()) {
         if block_dim < 4 {
             return Err(());
         }
-        let dim = usize::try_from(block_dim).map_err(|_| ())?;
-        dims[i] = usize::try_from(b2nd_meta.blockshape[ndim - 1 - i]).map_err(|_| ())?;
-        values = values.checked_mul(dim).ok_or(())?;
+        *dim = block_dim;
+        values = values.checked_mul(block_dim).ok_or(())?;
     }
     let expected = values
         .checked_mul(usize::try_from(typesize).map_err(|_| ())?)
@@ -2163,15 +2171,29 @@ fn zfp_config_for_mode(
 
 const NDLZ_HASH_TABLE_SIZE: usize = 1 << 12;
 
-fn ndlz_rows_key(cell: &[u8], cell_shape: usize, rows: impl IntoIterator<Item = usize>) -> Vec<u8> {
-    let mut key = Vec::new();
+/// The bytes of up to three rows of a cell and their length, to look up in the
+/// hash tables. On the stack, as several are made for every cell.
+struct NdlzKey([u8; 24], usize);
+
+impl std::ops::Deref for NdlzKey {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0[..self.1]
+    }
+}
+
+#[inline]
+fn ndlz_rows_key(cell: &[u8], cell_shape: usize, rows: impl IntoIterator<Item = usize>) -> NdlzKey {
+    let mut key = NdlzKey([0; 24], 0);
     for row in rows {
         let start = row * cell_shape;
-        key.extend_from_slice(&cell[start..start + cell_shape]);
+        key.0[key.1..key.1 + cell_shape].copy_from_slice(&cell[start..start + cell_shape]);
+        key.1 += cell_shape;
     }
     key
 }
 
+#[inline]
 fn ndlz_hash_bucket(bytes: &[u8]) -> usize {
     (xxh32_seed1(bytes) >> 20) as usize
 }
@@ -2195,10 +2217,21 @@ fn ndlz_table_match(
 /// This emits literal cells, same-value cells, full-cell back references, and
 /// row pair/triple back references to previously emitted literal rows.
 pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: &mut [u8]) -> i32 {
-    let cell_shape = match meta {
-        4 | 8 => meta as usize,
-        _ => return -1,
-    };
+    match meta {
+        4 => compress_ndlz_cells::<4>(blockshape, src, dest),
+        8 => compress_ndlz_cells::<8>(blockshape, src, dest),
+        _ => -1,
+    }
+}
+
+/// [`compress_ndlz_2d_block`] for one cell shape, like C's `ndlz4_compress` and
+/// `ndlz8_compress`.
+fn compress_ndlz_cells<const CELL_SHAPE: usize>(
+    blockshape: [i32; 2],
+    src: &[u8],
+    dest: &mut [u8],
+) -> i32 {
+    let cell_shape = CELL_SHAPE;
     if blockshape[0] < 0 || blockshape[1] < 0 {
         return -1;
     }
@@ -2254,12 +2287,13 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
             if op + cell_shape * cell_shape + 1 > dest.len() {
                 return 0;
             }
-            let mut cell = Vec::new();
+            let mut cell = [0u8; 64];
+            let cell = &mut cell[..cell_shape * cell_shape];
             if full_cell {
-                cell.reserve_exact(cell_shape * cell_shape);
                 for row in 0..cell_shape {
                     let start = orig + row * cols;
-                    cell.extend_from_slice(&src[start..start + cell_shape]);
+                    cell[row * cell_shape..][..cell_shape]
+                        .copy_from_slice(&src[start..start + cell_shape]);
                 }
             }
 
@@ -2276,13 +2310,13 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
                 continue;
             }
 
-            let hash_cell = full_cell.then(|| ndlz_hash_bucket(&cell));
+            let hash_cell = full_cell.then(|| ndlz_hash_bucket(cell));
             let mut update_triple = [0usize; 6];
             let mut update_pair = [0usize; 7];
 
             if full_cell {
                 if let Some(literal_start) =
-                    ndlz_table_match(&tab_cell, hash_cell.unwrap(), &cell, dest)
+                    ndlz_table_match(&tab_cell, hash_cell.unwrap(), cell, dest)
                 {
                     let Some(offset) = op.checked_sub(literal_start) else {
                         return -1;
@@ -2306,7 +2340,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
                 let token_pos = op;
                 if cell_shape == 8 {
                     for row in 0..=cell_shape - 3 {
-                        let key = ndlz_rows_key(&cell, cell_shape, row..row + 3);
+                        let key = ndlz_rows_key(cell, cell_shape, row..row + 3);
                         let bucket = ndlz_hash_bucket(&key);
                         if let Some(ref_start) = ndlz_table_match(&tab_triple, bucket, &key, dest) {
                             let Some(offset) = token_pos.checked_sub(ref_start) else {
@@ -2342,7 +2376,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
                     }
 
                     for row in 0..=cell_shape - 2 {
-                        let key = ndlz_rows_key(&cell, cell_shape, row..row + 2);
+                        let key = ndlz_rows_key(cell, cell_shape, row..row + 2);
                         let bucket = ndlz_hash_bucket(&key);
                         if let Some(ref_start) = ndlz_table_match(&tab_pair, bucket, &key, dest) {
                             let Some(offset) = token_pos.checked_sub(ref_start) else {
@@ -2378,7 +2412,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
                     }
                 } else {
                     for j in 1..cell_shape {
-                        let first_key = ndlz_rows_key(&cell, cell_shape, [0, j]);
+                        let first_key = ndlz_rows_key(cell, cell_shape, [0, j]);
                         let first_bucket = ndlz_hash_bucket(&first_key);
                         let Some(first_ref_start) =
                             ndlz_table_match(&tab_pair, first_bucket, &first_key, dest)
@@ -2399,7 +2433,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
                         let Some(m) = remaining.next() else {
                             return -1;
                         };
-                        let second_key = ndlz_rows_key(&cell, cell_shape, [l, m]);
+                        let second_key = ndlz_rows_key(cell, cell_shape, [l, m]);
                         let second_bucket = ndlz_hash_bucket(&second_key);
                         let Some(second_ref_start) =
                             ndlz_table_match(&tab_pair, second_bucket, &second_key, dest)
@@ -2427,7 +2461,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
                     }
 
                     for rows in [[0usize, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]] {
-                        let key = ndlz_rows_key(&cell, cell_shape, rows);
+                        let key = ndlz_rows_key(cell, cell_shape, rows);
                         let bucket = ndlz_hash_bucket(&key);
                         if let Some(ref_start) = ndlz_table_match(&tab_triple, bucket, &key, dest) {
                             let Some(offset) = token_pos.checked_sub(ref_start) else {
@@ -2472,7 +2506,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
                     }
 
                     for rows in [[0usize, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]] {
-                        let key = ndlz_rows_key(&cell, cell_shape, rows);
+                        let key = ndlz_rows_key(cell, cell_shape, rows);
                         let bucket = ndlz_hash_bucket(&key);
                         if let Some(ref_start) = ndlz_table_match(&tab_pair, bucket, &key, dest) {
                             let Some(offset) = token_pos.checked_sub(ref_start) else {
@@ -2550,6 +2584,7 @@ pub fn compress_ndlz_2d_block(meta: u8, blockshape: [i32; 2], src: &[u8], dest: 
 }
 
 #[cfg(feature = "plugin-ndlz")]
+#[inline]
 fn ndlz_copy_rows_from_stream(
     cell: &mut [u8],
     cell_shape: usize,
@@ -2569,7 +2604,8 @@ fn ndlz_copy_rows_from_stream(
 }
 
 #[cfg(feature = "plugin-ndlz")]
-fn decompress_ndlz_cell_stream(cell_shape: usize, src: &[u8], dest: &mut [u8]) -> i32 {
+fn decompress_ndlz_cell_stream<const CELL_SHAPE: usize>(src: &[u8], dest: &mut [u8]) -> i32 {
+    let cell_shape = CELL_SHAPE;
     if src.len() < 8 {
         return 0;
     }
@@ -2623,7 +2659,8 @@ fn decompress_ndlz_cell_stream(cell_shape: usize, src: &[u8], dest: &mut [u8]) -
             let token_pos = ip;
             let token = src[ip];
             ip += 1;
-            let mut cell = vec![0u8; cell_size];
+            let mut cell = [0u8; 64];
+            let cell = &mut cell[..cell_size];
 
             if token == 0 {
                 let literal_len = pad_rows * pad_cols;
@@ -2644,7 +2681,7 @@ fn decompress_ndlz_cell_stream(cell_shape: usize, src: &[u8], dest: &mut [u8]) -
                 let Some(ref_start) = ip.checked_sub(offset + 1) else {
                     return -1;
                 };
-                if ndlz_copy_rows_from_stream(&mut cell, cell_shape, src, ref_start, 0..cell_shape)
+                if ndlz_copy_rows_from_stream(cell, cell_shape, src, ref_start, 0..cell_shape)
                     .is_none()
                 {
                     return -1;
@@ -2677,7 +2714,7 @@ fn decompress_ndlz_cell_stream(cell_shape: usize, src: &[u8], dest: &mut [u8]) -
                     let Some(ref_start) = ip.checked_sub(offset) else {
                         return -1;
                     };
-                    if ndlz_copy_rows_from_stream(&mut cell, cell_shape, src, ref_start, [i, j, k])
+                    if ndlz_copy_rows_from_stream(cell, cell_shape, src, ref_start, [i, j, k])
                         .is_none()
                     {
                         return -1;
@@ -2707,7 +2744,7 @@ fn decompress_ndlz_cell_stream(cell_shape: usize, src: &[u8], dest: &mut [u8]) -
                     let Some(ref_start) = ip.checked_sub(offset) else {
                         return -1;
                     };
-                    if ndlz_copy_rows_from_stream(&mut cell, cell_shape, src, ref_start, [i, j])
+                    if ndlz_copy_rows_from_stream(cell, cell_shape, src, ref_start, [i, j])
                         .is_none()
                     {
                         return -1;
@@ -2745,12 +2782,12 @@ fn decompress_ndlz_cell_stream(cell_shape: usize, src: &[u8], dest: &mut [u8]) -
                     let Some(ref_start_2) = ip.checked_sub(offset_2) else {
                         return -1;
                     };
-                    if ndlz_copy_rows_from_stream(&mut cell, cell_shape, src, ref_start_1, [i, j])
+                    if ndlz_copy_rows_from_stream(cell, cell_shape, src, ref_start_1, [i, j])
                         .is_none()
                     {
                         return -1;
                     }
-                    if ndlz_copy_rows_from_stream(&mut cell, cell_shape, src, ref_start_2, [l, m])
+                    if ndlz_copy_rows_from_stream(cell, cell_shape, src, ref_start_2, [l, m])
                         .is_none()
                     {
                         return -1;
@@ -2774,7 +2811,7 @@ fn decompress_ndlz_cell_stream(cell_shape: usize, src: &[u8], dest: &mut [u8]) -
                         return -1;
                     };
                     if ndlz_copy_rows_from_stream(
-                        &mut cell,
+                        cell,
                         cell_shape,
                         src,
                         ref_start,

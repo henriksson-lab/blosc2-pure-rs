@@ -177,7 +177,9 @@ pub struct Schunk {
     /// While B2ND metadata views exist, this public vector is a compatibility
     /// snapshot: use [`Schunk`] chunk mutator methods instead of mutating it
     /// directly so sibling views can observe shared backing changes. The views get
-    /// an edited chunk once a method reads it here, or changes anything.
+    /// an edited chunk once a method reads it here, or changes anything. An edit is
+    /// ignored if a sibling wrote the same chunk after this vector was last updated,
+    /// even if that write left the chunk with the same bytes.
     pub chunks: Vec<Vec<u8>>,
     /// Uncompressed size of each chunk's data, or 0 if it varies.
     ///
@@ -2372,6 +2374,14 @@ impl Schunk {
 
     fn shared_chunks_handle(&self) -> Option<SharedChunksHandle> {
         lock_recovering(&self.shared_chunks).clone()
+    }
+
+    /// Fail if this is a view of an array whose chunk layout changed since.
+    pub(crate) fn check_not_outdated(&self) -> Result<(), &'static str> {
+        match self.shared_chunks_handle() {
+            Some(handle) => handle.current_table().map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     fn has_shared_chunks(&self) -> bool {
@@ -9339,7 +9349,7 @@ pub mod frame {
         if ch.cbytes < ch.header_len() as i32 {
             return Err("Invalid frame: chunk cbytes smaller than header".into());
         }
-        if ch.memcpyed() && !ch.use_dict() {
+        if ch.memcpyed() {
             let expected = ch
                 .header_len()
                 .checked_add(ch.nbytes as usize)

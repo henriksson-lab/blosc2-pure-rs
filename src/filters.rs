@@ -507,14 +507,25 @@ fn unsupported_known_global_filter(
     1
 }
 
-#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
+/// The part of the b2nd metalayer that the plugins need for every block.
+#[cfg(any(
+    test,
+    feature = "plugin-ndcell",
+    feature = "plugin-ndmean",
+    feature = "plugin-zfp"
+))]
 #[derive(Debug)]
-struct B2ndFilterMeta {
-    ndim: usize,
-    blockshape: Vec<usize>,
+pub(crate) struct B2ndFilterMeta {
+    pub(crate) ndim: usize,
+    pub(crate) blockshape: Vec<usize>,
 }
 
-#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
+#[cfg(any(
+    test,
+    feature = "plugin-ndcell",
+    feature = "plugin-ndmean",
+    feature = "plugin-zfp"
+))]
 fn read_b2nd_fixint(data: &[u8], pos: &mut usize) -> Option<u8> {
     let value = *data.get(*pos)?;
     if value > 0x7f {
@@ -524,7 +535,12 @@ fn read_b2nd_fixint(data: &[u8], pos: &mut usize) -> Option<u8> {
     Some(value)
 }
 
-#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
+#[cfg(any(
+    test,
+    feature = "plugin-ndcell",
+    feature = "plugin-ndmean",
+    feature = "plugin-zfp"
+))]
 fn read_b2nd_array_header(data: &[u8], pos: &mut usize) -> Option<usize> {
     let value = *data.get(*pos)?;
     *pos += 1;
@@ -544,7 +560,12 @@ fn read_b2nd_array_header(data: &[u8], pos: &mut usize) -> Option<usize> {
     }
 }
 
-#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
+#[cfg(any(
+    test,
+    feature = "plugin-ndcell",
+    feature = "plugin-ndmean",
+    feature = "plugin-zfp"
+))]
 fn skip_b2nd_i64_array(data: &[u8], pos: &mut usize, len: usize) -> Option<()> {
     if read_b2nd_array_header(data, pos)? != len {
         return None;
@@ -561,7 +582,12 @@ fn skip_b2nd_i64_array(data: &[u8], pos: &mut usize, len: usize) -> Option<()> {
     Some(())
 }
 
-#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
+#[cfg(any(
+    test,
+    feature = "plugin-ndcell",
+    feature = "plugin-ndmean",
+    feature = "plugin-zfp"
+))]
 fn read_b2nd_i32_array(data: &[u8], pos: &mut usize, len: usize) -> Option<Vec<usize>> {
     if read_b2nd_array_header(data, pos)? != len {
         return None;
@@ -583,8 +609,14 @@ fn read_b2nd_i32_array(data: &[u8], pos: &mut usize, len: usize) -> Option<Vec<u
     Some(values)
 }
 
-#[cfg(any(test, feature = "plugin-ndcell", feature = "plugin-ndmean"))]
-fn parse_b2nd_filter_meta(data: &[u8]) -> Option<B2ndFilterMeta> {
+/// Read only the shapes, like C: the dtype after them can be long.
+#[cfg(any(
+    test,
+    feature = "plugin-ndcell",
+    feature = "plugin-ndmean",
+    feature = "plugin-zfp"
+))]
+pub(crate) fn parse_b2nd_filter_meta(data: &[u8]) -> Option<B2ndFilterMeta> {
     let mut pos = 0usize;
     let fields = read_b2nd_array_header(data, &mut pos)?;
     if fields != 7 && fields != 5 {
@@ -1526,7 +1558,9 @@ pub unsafe fn blosc2_register_filter(filter: *const Blosc2FilterAbi) -> i32 {
     if filter.is_null() {
         return BLOSC2_ERROR_INVALID_PARAM;
     }
+    // SAFETY: not null, and the caller promises that it is valid.
     let filter = unsafe { &*filter };
+    // SAFETY: the caller promises that the name is null or NUL-terminated.
     match unsafe { register_blosc2_filter_abi_impl(filter) } {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
         Err("User-defined filter IDs must be >= 160") => BLOSC2_ERROR_FAILURE,
@@ -1541,6 +1575,7 @@ pub unsafe fn blosc2_register_filter(filter: *const Blosc2FilterAbi) -> i32 {
 ///
 /// Same requirements as [`blosc2_register_filter`].
 pub unsafe fn blosc2_register_filter_abi(filter: *const Blosc2FilterAbi) -> i32 {
+    // SAFETY: the same contract.
     unsafe { blosc2_register_filter(filter) }
 }
 
@@ -1577,6 +1612,7 @@ unsafe fn blosc2_filter_abi_name(name: *const c_char) -> Option<String> {
     if name.is_null() {
         return None;
     }
+    // SAFETY: not null, so NUL-terminated by this function's contract.
     let c_name = unsafe { CStr::from_ptr(name) };
     Some(match c_name.to_str() {
         Ok(name) => name.to_owned(),
@@ -1595,6 +1631,7 @@ unsafe fn register_blosc2_filter_abi_impl(filter: &Blosc2FilterAbi) -> Result<()
     if filter.id < BLOSC2_USER_DEFINED_FILTERS_START {
         return Err("User-defined filter IDs must be >= 160");
     }
+    // SAFETY: the same contract for the name.
     let name = unsafe { blosc2_filter_abi_name(filter.name) };
     let mut filters = user_filters()
         .write()

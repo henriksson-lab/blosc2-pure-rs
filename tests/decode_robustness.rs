@@ -298,6 +298,33 @@ fn lazy_chunk_keeps_large_repeated_values_whole() {
     assert_eq!(decompress(&lazy_chunk).unwrap(), value.repeat(2));
 }
 
+#[test]
+fn lazy_open_checks_the_size_of_stored_chunks_with_a_dictionary_flag() {
+    let cparams = CParams {
+        compcode: BLOSC_ZSTD,
+        typesize: 1,
+        blocksize: 1 << 16,
+        ..Default::default()
+    };
+    // Compresses well, so the stored chunk claimed below is much too small.
+    let mut schunk = Schunk::new(cparams, DParams::default());
+    schunk.append_buffer(&ramp(1 << 20)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame.b2frame");
+    schunk.to_file(path.to_str().unwrap()).unwrap();
+    let mut frame = std::fs::read(&path).unwrap();
+    let chunk = u32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
+    assert_eq!(frame[chunk + 4..chunk + 8], (1i32 << 20).to_le_bytes());
+    frame[chunk + BLOSC2_CHUNK_FLAGS] |= BLOSC_MEMCPYED;
+    frame[chunk + BLOSC2_CHUNK_BLOSC2_FLAGS] |= BLOSC2_USEDICT;
+    // The block table of a lazy chunk would get an entry for every 8 bytes.
+    frame[chunk + 8..chunk + 12].copy_from_slice(&8i32.to_le_bytes());
+    std::fs::write(&path, &frame).unwrap();
+    assert!(Schunk::from_contiguous_frame(&frame).is_err());
+    let err = Schunk::open_lazy_frame(&path).err().unwrap();
+    assert!(err.contains("invalid memcpyed chunk size"), "{err}");
+}
+
 #[cfg(feature = "plugin-bytedelta")]
 #[test]
 fn lazy_schunk_decodes_bytedelta_with_schunk_typesize() {

@@ -250,3 +250,66 @@ fn slices_of_chunks_with_another_block_size() {
         assert_eq!(array.select_orthogonal(&selection).unwrap(), vec![0; 2]);
     }
 }
+
+/// NDLZ works on cells of 16 or 64 bytes, too small to allocate for each.
+#[cfg(feature = "plugin-ndlz")]
+#[test]
+fn ndlz_does_not_allocate_for_every_cell() {
+    use blosc2_pure_rs::codecs::{compress_ndlz_2d_block, decompress_block_with_meta};
+    let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    const SIDE: usize = 512;
+    // Half of the cells are constant, so that the block can be compressed.
+    let data: Vec<u8> = (0..SIDE * SIDE)
+        .map(|i| if i % 32 < 16 { 0 } else { (i * i / 7) as u8 })
+        .collect();
+    let total = || ALLOCATED.load(Ordering::Relaxed) + ZEROED.load(Ordering::Relaxed);
+    for meta in [4, 8] {
+        let mut packed = vec![0; SIDE * SIDE * 2];
+        let mut unpacked = vec![0; SIDE * SIDE];
+        let before = total();
+        let size = compress_ndlz_2d_block(meta, [SIDE as i32; 2], &data, &mut packed);
+        let compressed = total();
+        assert!(size > 0 && (size as usize) < data.len());
+        let size = decompress_block_with_meta(
+            blosc2_pure_rs::constants::BLOSC_CODEC_NDLZ,
+            meta,
+            &packed[..size as usize],
+            &mut unpacked,
+        );
+        let decompressed = total();
+        assert_eq!(size as usize, data.len());
+        assert!(unpacked == data);
+        // Other test threads may allocate a little meanwhile.
+        assert!(compressed - before < data.len() / 8, "compress {meta}");
+        assert!(
+            decompressed - compressed < data.len() / 8,
+            "decompress {meta}"
+        );
+    }
+}
+
+/// ZFP needs the block shape for every block, but not the dtype.
+#[cfg(feature = "plugin-zfp")]
+#[test]
+fn zfp_does_not_copy_the_dtype_for_every_block() {
+    let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    const NITEMS: usize = 32 * 1024;
+    let data: Vec<u8> = (0..NITEMS)
+        .flat_map(|i| (i as f32 * 0.01).sin().to_le_bytes())
+        .collect();
+    let dtype = "x".repeat(1 << 20);
+    let shape = vec![NITEMS as i64];
+    let meta = B2ndMeta::new(shape, vec![NITEMS as i32], vec![64], dtype, 0).unwrap();
+    let cparams = CParams {
+        compcode: blosc2_pure_rs::constants::BLOSC_CODEC_ZFP_FIXED_ACCURACY,
+        compcode_meta: -3i8 as u8,
+        filters: [0; 6],
+        ..cparams(4)
+    };
+    let (array, mb) =
+        allocated_mb(|| B2ndArray::from_dense_buffer(meta, &data, cparams, DParams::default()));
+    let array = array.unwrap();
+    assert!(mb < 30, "create: {mb} MB");
+    let (_, mb) = allocated_mb(|| array.to_dense_buffer().unwrap());
+    assert!(mb < 30, "read: {mb} MB");
+}

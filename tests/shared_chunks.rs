@@ -737,6 +737,27 @@ fn views_are_outdated_once_the_array_changes_its_chunk_layout() {
     assert_eq!(array.to_dense_buffer().unwrap(), values);
 }
 
+#[test]
+fn outdated_view_of_a_file_cannot_be_resized_to_its_old_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("array");
+    let meta = B2ndMeta::new(vec![4], vec![2], vec![2], "|u1", 0).unwrap();
+    let cparams = CParams {
+        typesize: 1,
+        ..Default::default()
+    };
+    B2ndArray::from_dense_buffer(meta, &[1, 2, 3, 4], cparams, DParams::default())
+        .unwrap()
+        .save(&path)
+        .unwrap();
+    let mut array = B2ndArray::open(&path).unwrap();
+    let mut view = array.expand_dims_view(&[true, false]).unwrap();
+    view.resize(vec![1, 4]).unwrap();
+    array.resize(vec![6]).unwrap();
+    let err = view.resize(vec![1, 4]).unwrap_err();
+    assert!(err.contains("outdated"), "{err}");
+}
+
 /// A view with the old shape would clear new items as if they were padding.
 #[test]
 fn views_cannot_clear_items_added_within_a_chunk() {
