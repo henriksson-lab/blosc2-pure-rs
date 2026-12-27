@@ -711,6 +711,141 @@ fn small_changes_do_not_look_at_or_copy_other_chunks() {
 }
 
 #[test]
+fn reordering_moves_chunks_without_copying_them() {
+    let data: Vec<Vec<u8>> = (0..9u8)
+        .map(|idx| vec![idx; if idx == 8 { 100 } else { CHUNKSIZE }])
+        .collect();
+    let mut schunk = Schunk::new(CParams::default(), DParams::default());
+    for chunk in &data {
+        schunk.append_buffer(chunk).unwrap();
+    }
+    let places = |schunk: &Schunk| -> Vec<_> {
+        let chunks = schunk.chunks.iter();
+        chunks.map(|chunk| (chunk.as_ptr(), chunk.len())).collect()
+    };
+    let before = places(&schunk);
+    for order in [&[0i64, 1][..], &[0; 9], &[0, 1, 2, 3, 4, 5, 6, 7, 9]] {
+        assert!(schunk.reorder_chunks(order).is_err());
+    }
+    let order = [3i64, 1, 0, 2, 4, 8, 7, 6, 5];
+    let expected: Vec<_> = order.iter().map(|&idx| before[idx as usize]).collect();
+    // One of them is damaged, so all go back.
+    let damaged = std::mem::take(&mut schunk.chunks[6]);
+    let undone = places(&schunk);
+    assert!(schunk.reorder_chunks(&order).is_err());
+    assert_eq!(places(&schunk), undone);
+    schunk.chunks[6] = damaged;
+
+    schunk.reorder_chunks(&order).unwrap();
+    assert_eq!(places(&schunk), expected);
+    let reordered: Vec<u8> = order
+        .iter()
+        .flat_map(|&idx| data[idx as usize].clone())
+        .collect();
+    // The short chunk is in the middle now.
+    assert_eq!(schunk.chunksize, 0);
+    assert_eq!(schunk.nbytes as usize, reordered.len());
+    let start = 5 * CHUNKSIZE - 3;
+    let slice = schunk.get_slice(start, 200).unwrap();
+    assert_eq!(slice, reordered[start..start + 200]);
+    let frame = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+    assert_eq!(frame.decompress_all().unwrap(), reordered);
+}
+
+/// C changes the frame, also into layouts that this crate does not write.
+#[cfg(feature = "_ffi")]
+#[test]
+fn lazy_schunks_read_frames_changed_by_c() {
+    let _blosc2 = common::Blosc2::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut short_inside, mut refused) = (0, 0);
+    for seed in 1..=300u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let path = dir.path().join(format!("frame-{seed}"));
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        let count = 2 + rng.below(6);
+        for idx in 0..count {
+            let is_short = idx + 1 == count && rng.below(2) == 0;
+            let mut data = rng.data(if is_short { 360 } else { CHUNKSIZE });
+            data[0] = idx as u8;
+            schunk.append_buffer(&data).unwrap();
+        }
+        match seed % 2 {
+            0 => schunk.write_sparse_frame_dir(&path).unwrap(),
+            _ => schunk.to_file(path.to_str().unwrap()).unwrap(),
+        }
+        let urlpath = CString::new(path.to_str().unwrap()).unwrap();
+        let mut log = Vec::new();
+        unsafe {
+            let c_schunk = ffi::blosc2_schunk_open(urlpath.as_ptr());
+            assert!(!c_schunk.is_null());
+            for _ in 0..1 + rng.below(3) {
+                let len = (*c_schunk).nchunks as usize;
+                let idx = rng.below(len.max(1)) as i64;
+                let size = [CHUNKSIZE, CHUNKSIZE, 360][rng.below(3)];
+                let data = rng.data(size);
+                let mut chunk = compressed(&schunk.cparams, &data);
+                let op = rng.below(5);
+                let rc = match op {
+                    0 | 1 => {
+                        let mut order: Vec<i64> = (0..len as i64).collect();
+                        for pos in (1..len).rev() {
+                            order.swap(pos, rng.below(pos + 1));
+                        }
+                        ffi::blosc2_schunk_reorder_offsets(c_schunk, order.as_mut_ptr()) as i64
+                    }
+                    2 if len > 0 => {
+                        ffi::blosc2_schunk_update_chunk(c_schunk, idx, chunk.as_mut_ptr(), true)
+                    }
+                    3 if len > 1 => ffi::blosc2_schunk_delete_chunk(c_schunk, idx),
+                    _ => ffi::blosc2_schunk_insert_chunk(c_schunk, idx, chunk.as_mut_ptr(), true),
+                };
+                log.push((op, idx, size, rc));
+            }
+            ffi::blosc2_schunk_free(c_schunk);
+        }
+        let what = format!("seed {seed} {log:?}");
+        let expected = c_read(&path, 0);
+        let eager = Schunk::open(path.to_str().unwrap()).and_then(|schunk| chunks_of(&schunk));
+        let lazy = Schunk::open_lazy_frame(&path);
+        let chunks = lazy.as_ref().map_err(String::clone).and_then(|lazy| {
+            let chunks = (0..lazy.nchunks()).map(|idx| lazy.decompress_chunk(idx));
+            chunks.collect::<Result<Vec<_>, _>>()
+        });
+        assert_eq!(
+            chunks.is_ok(),
+            eager.is_ok(),
+            "{what}: {eager:?} {chunks:?}"
+        );
+        let (Ok(eager), Ok(chunks), Ok(lazy)) = (eager, chunks, lazy) else {
+            // Such as a chunk of zeros among chunks of different sizes.
+            refused += 1;
+            continue;
+        };
+        assert!(chunks == eager, "{what}: eager differs");
+        assert!(Ok(&chunks) == expected.as_ref(), "{what}: C differs");
+        let all = chunks.concat();
+        assert_eq!(lazy.nbytes as usize, all.len(), "{what}");
+        let short = chunks.iter().position(|chunk| chunk.len() < CHUNKSIZE);
+        let is_inside = short.is_some_and(|idx| idx + 1 < chunks.len());
+        short_inside += usize::from(is_inside && lazy.chunksize > 0);
+        for _ in 0..5 {
+            let start = rng.below(all.len());
+            let len = rng.below(all.len() - start) + 1;
+            assert_eq!(
+                lazy.get_slice(start, len).unwrap(),
+                all[start..][..len],
+                "{what}"
+            );
+        }
+    }
+    assert!(
+        short_inside > 20 && refused < 60,
+        "{short_inside} {refused}"
+    );
+}
+
+#[test]
 fn slices_do_not_look_at_other_chunks() {
     let (schunk, _) = damaged_except(false, &[20, 21, MANY - 1]);
     let start = 21 * CHUNKSIZE - 5;

@@ -449,7 +449,7 @@ fn replace_aligned_blocks_drops_bytes_after_the_chunk() {
 #[test]
 fn fifos_in_place_of_frame_files_are_refused() {
     use blosc2_pure_rs::b2nd::{b2nd_open_offset_c, b2nd_save_append, B2ndArray, B2ndMeta};
-    use blosc2_pure_rs::schunk::{blosc2_schunk_append_file, blosc2_schunk_open_c};
+    use blosc2_pure_rs::schunk::{blosc2_schunk_append_file, blosc2_schunk_open_c, LazySchunk};
     use std::path::Path;
 
     /// Fail instead of waiting if `f` does not return.
@@ -478,14 +478,21 @@ fn fifos_in_place_of_frame_files_are_refused() {
 
     let fifo = dir.path().join("fifo");
     replace_by_fifo(&fifo);
+    // A chunk file is only looked at when a lazy schunk uses it.
+    fn is_refused(lazy: Result<LazySchunk, String>) -> bool {
+        lazy.and_then(|lazy| lazy.decompress_chunk(1)).is_err()
+    }
     let opens: [fn(&Path) -> bool; 9] = [
         |path| Schunk::open(path.to_str().unwrap()).is_err(),
         |path| Schunk::open_frame_at(path, 8).is_err(),
-        |path| Schunk::open_lazy_frame(path).is_err(),
-        |path| Schunk::open_lazy_frame_at(path, 8).is_err(),
+        |path| is_refused(Schunk::open_lazy_frame(path)),
+        |path| is_refused(Schunk::open_lazy_frame_at(path, 8)),
         |path| Schunk::open_sparse_frame(path).is_err(),
-        |path| Schunk::open_lazy_sparse_frame(path).is_err(),
-        |path| blosc2_schunk_open_c(path.to_str().unwrap()).0 < 0,
+        |path| is_refused(Schunk::open_lazy_sparse_frame(path)),
+        |path| {
+            let (code, lazy) = blosc2_schunk_open_c(path.to_str().unwrap());
+            is_refused(lazy.ok_or(code.to_string()))
+        },
         |path| B2ndArray::open(path).is_err(),
         |path| b2nd_open_offset_c(path, 0).0 < 0,
     ];
@@ -529,7 +536,14 @@ fn fifos_in_place_of_frame_files_are_refused() {
     let mut attached = Schunk::open(path.to_str().unwrap()).unwrap();
     let lazy = Schunk::open_lazy_frame(&path).unwrap();
     replace_by_fifo(&path);
-    assert!(soon(move || lazy.open_reusable_frame_file()).is_err());
+    assert!(soon(move || {
+        let is_refused = [
+            lazy.open_reusable_frame_file().is_err(),
+            lazy.decompress_chunk(1).is_err(),
+            lazy.lazy_chunk(1).is_err(),
+        ];
+        is_refused == [true; 3]
+    }));
     let attached = soon(move || {
         assert!(attached.append_buffer(&ramp(1000)).is_err());
         assert!(attached.delete_chunk(0).is_err());

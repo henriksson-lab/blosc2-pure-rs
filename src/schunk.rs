@@ -32,8 +32,10 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
 use std::time::{Duration, Instant};
 
 /// Memory that opening a frame may spend on data that is not backed by bytes of
@@ -1346,10 +1348,132 @@ pub struct LazyChunkRef {
     unknown_size: bool,
 }
 
+/// The chunks of a [`LazySchunk`].
+#[derive(Clone, Debug)]
+enum LazyChunks {
+    /// All chunks were looked at when the frame was opened.
+    Listed(Vec<LazyChunkRef>),
+    /// The frame header says how large each chunk is, so that a stored chunk is only
+    /// looked at when it is used.
+    OnUse(Arc<LazyChunksOnUse>),
+}
+
+/// See [`LazyChunks::OnUse`].
+#[derive(Debug)]
+struct LazyChunksOnUse {
+    /// As stored: relative to the data section, or chunk-file IDs, or special ones.
+    offsets: Vec<u64>,
+    /// Sorted offsets of the stored chunks of a contiguous frame, unless they are in
+    /// this order anyway. A chunk has to end before the next one.
+    sorted: Option<Vec<u64>>,
+    /// Compressed size of the stored chunks whose header was checked, else 0.
+    cbytes: Vec<AtomicU32>,
+    /// Absolute start and end of the data section of a contiguous frame.
+    data: Option<(u64, u64)>,
+    /// Uncompressed size of all chunks but the last one.
+    chunksize: usize,
+    /// Uncompressed size of the last chunk.
+    last_nbytes: usize,
+    /// For [`LazySchunk::chunk_refs`].
+    refs: OnceLock<Vec<LazyChunkRef>>,
+}
+
+impl LazyChunks {
+    fn len(&self) -> usize {
+        match self {
+            Self::Listed(chunks) => chunks.len(),
+            Self::OnUse(chunks) => chunks.offsets.len(),
+        }
+    }
+
+    /// A chunk by index. Its `cbytes` is 0 if [`LazyChunksOnUse::check`] has to look
+    /// at the chunk before it is read.
+    fn get(&self, idx: usize) -> Option<LazyChunkRef> {
+        match self {
+            Self::Listed(chunks) => chunks.get(idx).cloned(),
+            Self::OnUse(chunks) => chunks.get(idx),
+        }
+    }
+}
+
+impl LazyChunksOnUse {
+    fn get(&self, idx: usize) -> Option<LazyChunkRef> {
+        let offset = *self.offsets.get(idx)?;
+        let nbytes = match idx + 1 == self.offsets.len() {
+            true => self.last_nbytes,
+            false => self.chunksize,
+        };
+        let special = frame::special_type_from_offset(offset);
+        Some(LazyChunkRef {
+            offset: match (special, self.data) {
+                (None, Some((start, _))) => start + offset,
+                _ => offset,
+            },
+            cbytes: match special {
+                Some(_) => BLOSC_EXTENDED_HEADER_LENGTH,
+                None => self.cbytes[idx].load(Ordering::Relaxed) as usize,
+            },
+            nbytes,
+            special,
+            unknown_size: false,
+        })
+    }
+
+    /// Read the header of a stored chunk in `file`, check that the chunk is what the
+    /// frame says, and complete `chunk`.
+    fn check(
+        &self,
+        idx: usize,
+        chunk: &mut LazyChunkRef,
+        file: &mut std::fs::File,
+    ) -> Result<(), String> {
+        let (start, data_end, limit) = match self.data {
+            Some((data_start, data_end)) => {
+                let offset = self.offsets[idx];
+                let next = match &self.sorted {
+                    Some(sorted) => sorted.get(sorted.partition_point(|&other| other <= offset)),
+                    None => self.offsets[idx + 1..]
+                        .iter()
+                        .find(|&&next| frame::special_type_from_offset(next).is_none()),
+                };
+                let limit = next.map_or(data_end, |next| data_start + next);
+                (chunk.offset, data_end, limit)
+            }
+            None => {
+                let file_len = file
+                    .metadata()
+                    .map_err(|e| format!("Failed to stat sparse frame chunk: {e}"))?
+                    .len();
+                (0, file_len, file_len)
+            }
+        };
+        let cbytes = frame::check_regular_chunk_at(file, start, data_end, chunk.nbytes)?;
+        if cbytes as u64 > data_end - start {
+            return Err(match self.data {
+                Some(_) => "Invalid frame: chunk extends past data section".into(),
+                None => "Invalid frame: sparse chunk size mismatch".into(),
+            });
+        }
+        if cbytes as u64 > limit - start {
+            return Err("Invalid frame: chunk offsets partially overlap".into());
+        }
+        chunk.cbytes = cbytes;
+        self.cbytes[idx].store(cbytes as u32, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 const UNKNOWN_CHUNK_SIZE: &str =
     "Invalid frame: C did not store the size of this special chunk, so it cannot be read";
 
 /// A file-backed super-chunk that loads compressed chunks on demand.
+///
+/// Opening a frame whose chunks all have the same uncompressed size, but for a smaller
+/// last one, does not look at the chunks, as in C. A damaged one then gives an error
+/// when it is used, and the others can still be read. Opening takes a look at every
+/// chunk if they have different sizes or VL-blocks, if some share their bytes, or if
+/// the last one is smaller and either a special one that is not stored or, after C
+/// reordered the chunks, not the smaller one.
 ///
 /// After an operation that failed, C can leave a frame whose header describes
 /// fewer chunks than the file holds. Like C, readers then show what the header
@@ -1385,7 +1509,7 @@ pub struct LazySchunk {
     pub vlmetalayers: Vec<Metalayer>,
     path: PathBuf,
     frame_offset: u64,
-    chunks: Vec<LazyChunkRef>,
+    chunks: LazyChunks,
     /// Uncompressed size of all chunks, except for a last one that may be smaller, or 0.
     regular_nbytes: usize,
     sframe: bool,
@@ -1425,8 +1549,47 @@ impl LazySchunk {
     }
 
     /// Return lazy chunk references with file offsets and sizes.
+    ///
+    /// The first call may have to read the header of every chunk. Those that cannot be
+    /// read or do not fit in the frame get a [`LazyChunkRef::cbytes`] of 0; reading
+    /// such a chunk tells the reason.
     pub fn chunk_refs(&self) -> &[LazyChunkRef] {
-        &self.chunks
+        let chunks = match &self.chunks {
+            LazyChunks::Listed(chunks) => return chunks,
+            LazyChunks::OnUse(chunks) => chunks,
+        };
+        chunks.refs.get_or_init(|| {
+            let mut frame_file = self.open_reusable_frame_file().ok().flatten();
+            (0..chunks.offsets.len())
+                .filter_map(|idx| {
+                    let mut chunk = chunks.get(idx)?;
+                    if chunk.cbytes == 0 {
+                        let _ = match &mut frame_file {
+                            Some(file) => self
+                                .check_frame_file(file)
+                                .and_then(|()| chunks.check(idx, &mut chunk, file)),
+                            None => self
+                                .open_chunk_file(&chunk)
+                                .and_then(|mut file| chunks.check(idx, &mut chunk, &mut file)),
+                        };
+                    }
+                    Some(chunk)
+                })
+                .collect()
+        })
+    }
+
+    /// Look at the header of a chunk in `file`, unless that was done before.
+    fn check_chunk(
+        &self,
+        idx: usize,
+        chunk: &mut LazyChunkRef,
+        file: &mut std::fs::File,
+    ) -> Result<(), String> {
+        match &self.chunks {
+            LazyChunks::OnUse(chunks) if chunk.cbytes == 0 => chunks.check(idx, chunk, file),
+            _ => Ok(()),
+        }
     }
 
     /// Decompress a chunk by index, reading only that compressed chunk from the frame file.
@@ -1525,7 +1688,8 @@ impl LazySchunk {
         let mut dparams = self.lazy_dparams();
         let is_masked = dparams.block_maskout.is_some();
         let (first, mut chunk_start) = self.chunk_before(start);
-        for (idx, chunk_ref) in self.chunks.iter().enumerate().skip(first) {
+        for idx in first..self.chunks.len() {
+            let chunk_ref = self.chunks.get(idx).ok_or("Chunk index out of range")?;
             if chunk_ref.unknown_size {
                 // Where the following chunks start is unknown too.
                 return Err(UNKNOWN_CHUNK_SIZE.into());
@@ -1576,7 +1740,8 @@ impl LazySchunk {
         let end = checked_slice_end(start, len, self.nbytes).map_err(str::to_string)?;
         if len == 0 {
             let mut offset = 0usize;
-            for (idx, chunk_ref) in self.chunks.iter().enumerate() {
+            for idx in 0..self.chunks.len() {
+                let chunk_ref = self.chunks.get(idx).ok_or("Chunk index out of range")?;
                 if start <= offset {
                     return Ok(idx..idx);
                 }
@@ -1593,7 +1758,8 @@ impl LazySchunk {
         let mut first = None;
         let mut last = None;
         let (skipped, mut chunk_start) = self.chunk_before(start);
-        for (idx, chunk_ref) in self.chunks.iter().enumerate().skip(skipped) {
+        for idx in skipped..self.chunks.len() {
+            let chunk_ref = self.chunks.get(idx).ok_or("Chunk index out of range")?;
             if chunk_ref.unknown_size {
                 // Where the following chunks start is unknown too.
                 return Err(UNKNOWN_CHUNK_SIZE.into());
@@ -1618,7 +1784,7 @@ impl LazySchunk {
     /// that was opened. The file stays as it is even if the frame is replaced then.
     fn open_chunk_file(&self, chunk_ref: &LazyChunkRef) -> Result<std::fs::File, String> {
         if !self.sframe {
-            let file = std::fs::File::open(&self.path)
+            let file = open_frame_file(&self.path)
                 .map_err(|e| format!("Failed to open frame file: {e}"))?;
             self.check_frame_file(&file)?;
             return Ok(file);
@@ -1668,7 +1834,7 @@ impl LazySchunk {
         if nchunk < 0 {
             return Err("Chunk index out of range".into());
         }
-        let chunk_ref = self
+        let mut chunk_ref = self
             .chunks
             .get(nchunk as usize)
             .ok_or_else(|| "Chunk index out of range".to_string())?;
@@ -1682,7 +1848,10 @@ impl LazySchunk {
         }
         use std::io::{Read, Seek, SeekFrom};
         if self.sframe {
-            let mut file = self.open_chunk_file(chunk_ref)?;
+            let mut file = self.open_chunk_file(&chunk_ref)?;
+            self.check_chunk(nchunk as usize, &mut chunk_ref, &mut file)?;
+            file.rewind()
+                .map_err(|e| format!("Failed to read sparse frame chunk: {e}"))?;
             chunk.resize(chunk_ref.cbytes, 0);
             file.read_exact(chunk.as_mut_slice())
                 .map_err(|e| format!("Failed to read sparse frame chunk: {e}"))?;
@@ -1694,9 +1863,10 @@ impl LazySchunk {
             self.check_frame_file(file)?;
             file
         } else {
-            owned_file = self.open_chunk_file(chunk_ref)?;
+            owned_file = self.open_chunk_file(&chunk_ref)?;
             &mut owned_file
         };
+        self.check_chunk(nchunk as usize, &mut chunk_ref, file)?;
         file.seek(SeekFrom::Start(chunk_ref.offset))
             .map_err(|e| format!("Failed to seek to chunk: {e}"))?;
         chunk.resize(chunk_ref.cbytes, 0);
@@ -1720,7 +1890,7 @@ impl LazySchunk {
         if nchunk < 0 {
             return Err("Chunk index out of range".into());
         }
-        let chunk_ref = self
+        let mut chunk_ref = self
             .chunks
             .get(nchunk as usize)
             .ok_or_else(|| "Chunk index out of range".to_string())?;
@@ -1732,9 +1902,10 @@ impl LazySchunk {
             return synthetic_special_chunk_for_params(special, chunk_ref.nbytes, &cparams);
         }
 
-        let mut file = self.open_chunk_file(chunk_ref)?;
+        let mut file = self.open_chunk_file(&chunk_ref)?;
+        self.check_chunk(nchunk as usize, &mut chunk_ref, &mut file)?;
         let chunk_offset = if self.sframe { 0 } else { chunk_ref.offset };
-        let mut header_buf = vec![0u8; BLOSC_MIN_HEADER_LENGTH];
+        let mut header_buf = vec![0u8; chunk_ref.cbytes.min(BLOSC_EXTENDED_HEADER_LENGTH)];
         read_lazy_exact_at(
             &mut file,
             chunk_offset,
@@ -1745,21 +1916,6 @@ impl LazySchunk {
                 "Failed to read chunk"
             },
         )?;
-        let minimal_header = ChunkHeader::read_minimal(&header_buf)
-            .map_err(|_| "Invalid frame: invalid chunk header".to_string())?;
-        if minimal_header.is_extended() {
-            header_buf.resize(BLOSC_EXTENDED_HEADER_LENGTH, 0);
-            read_lazy_exact_at(
-                &mut file,
-                chunk_offset,
-                &mut header_buf,
-                if self.sframe {
-                    "Failed to read sparse frame chunk"
-                } else {
-                    "Failed to read chunk"
-                },
-            )?;
-        }
         let header = ChunkHeader::read(&header_buf)
             .map_err(|_| "Invalid frame: invalid chunk header".to_string())?;
         let source_header_len = header.header_len();
@@ -3654,6 +3810,22 @@ impl Schunk {
                 Some(offsets)
             });
 
+        if let Some(totals) =
+            self.totals_after_rearranging(deleted, &appended, fresh, &zero, &replaced)
+        {
+            let mut chunks = without_indexes(std::mem::take(&mut self.chunks), deleted);
+            chunks.extend(appended);
+            self.chunks = with_inserted(chunks, fresh, || zero.clone());
+            for (idx, chunk) in replaced {
+                self.chunks[idx] = chunk;
+            }
+            self.set_totals(totals);
+            self.set_known_chunksize(false);
+            self.metalayers = metalayers;
+            self.layout_changes = layout_changes;
+            return Ok(());
+        }
+
         // In memory the chunks are moved, not copied. Damaged ones, the only
         // reason for an error from there on, are found before.
         let in_memory = self.attached_frame.is_none();
@@ -3699,6 +3871,57 @@ impl Schunk {
             self.remember_for_append();
         }
         Ok(())
+    }
+
+    /// `nbytes` and `cbytes` after a [`Self::rearrange_chunks`] if all chunks have the
+    /// [`Self::known_layout`] size, before and after it. Then only the chunks that
+    /// come, go or change need to be looked at.
+    fn totals_after_rearranging(
+        &self,
+        deleted: &[usize],
+        appended: &Option<Vec<u8>>,
+        fresh: &[usize],
+        zero: &[u8],
+        replaced: &[(usize, Vec<u8>)],
+    ) -> Option<(i64, i64)> {
+        let size = self.known_layout().filter(|&size| size > 0)?;
+        let cbytes_of = |chunk: &[u8]| Some(self.sizes_in_layout(chunk, size, false)?.1);
+        cbytes_of(self.chunks.last()?)?;
+        let added = fresh.len() + usize::from(appended.is_some());
+        let new_len = (self.chunks.len() + added).checked_sub(deleted.len())?;
+        if new_len == 0 || !replaced.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            return None;
+        }
+        let appended_cbytes = match appended {
+            Some(chunk) => cbytes_of(chunk)?,
+            None => 0,
+        };
+        let zero_cbytes = match fresh.is_empty() {
+            true => 0,
+            false => cbytes_of(zero)?,
+        };
+        let mut cbytes = zero_cbytes
+            .checked_mul(i64::try_from(fresh.len()).ok()?)?
+            .checked_add(appended_cbytes)?
+            .checked_add(self.cbytes)?;
+        for &idx in deleted {
+            cbytes = cbytes.checked_sub(cbytes_of(&self.chunks[idx])?)?;
+        }
+        for (idx, chunk) in replaced {
+            let old = match fresh.binary_search(idx) {
+                Ok(_) => zero_cbytes,
+                Err(before) => {
+                    let idx = index_before_deletion(deleted, idx - before);
+                    match self.chunks.get(idx) {
+                        Some(chunk) => cbytes_of(chunk)?,
+                        None => appended_cbytes,
+                    }
+                }
+            };
+            cbytes = cbytes.checked_add(cbytes_of(chunk)?.checked_sub(old)?)?;
+        }
+        let nbytes = i64::try_from(new_len.checked_mul(size)?).ok()?;
+        Some((nbytes, cbytes))
     }
 
     /// `nbytes` and `cbytes` after a [`Self::rearrange_chunks`] that only replaces
@@ -4702,27 +4925,41 @@ impl Schunk {
         if self.has_shared_chunks() {
             return self.mutate_shared(|schunk| schunk.reorder_chunks(order));
         }
-        let chunks = self.active_chunks_snapshot();
-        if order.len() != chunks.len() {
+        if order.len() != self.chunks.len() {
             return Err("Invalid chunk permutation");
         }
-
-        let mut seen = vec![false; chunks.len()];
-        let mut reordered = Vec::with_capacity(chunks.len());
+        let mut seen = vec![false; order.len()];
         for &idx in order {
-            if idx < 0 || idx as usize >= chunks.len() {
+            let seen = usize::try_from(idx).ok().and_then(|idx| seen.get_mut(idx));
+            if seen.is_none_or(|seen| std::mem::replace(seen, true)) {
                 return Err("Invalid chunk permutation");
             }
-            let idx = idx as usize;
-            if seen[idx] {
-                return Err("Invalid chunk permutation");
-            }
-            seen[idx] = true;
-            reordered.push(chunks[idx].clone());
         }
 
+        // The chunks are moved, not copied. Only a damaged one can give an error from here on.
+        let reorder = |mut chunks: Vec<Vec<u8>>| -> Vec<_> {
+            let take = |&idx: &i64| std::mem::take(&mut chunks[idx as usize]);
+            order.iter().map(take).collect()
+        };
         let persistent_offsets = self.persistent_offsets_after_reorder(order);
-        self.commit_chunk_state_with_offsets(reordered, None, persistent_offsets)?;
+        if !self.has_only_own_chunks() || persistent_offsets.is_some() {
+            let reordered = reorder(self.active_chunks_snapshot());
+            self.commit_chunk_state_with_offsets(reordered, None, persistent_offsets)?;
+            self.layout_changes += 1;
+            return Ok(());
+        }
+        // This also counts chunks that were edited directly.
+        let reordered = reorder(std::mem::take(&mut self.chunks));
+        let mut staged = self.detached_with_chunks(reordered);
+        staged.storage = self.storage;
+        if let Err(err) = staged.recompute_metadata_from_current_chunks() {
+            self.chunks = vec![Vec::new(); order.len()];
+            for (&idx, chunk) in order.iter().zip(staged.chunks) {
+                self.chunks[idx as usize] = chunk;
+            }
+            return Err(err);
+        }
+        self.adopt_staged_chunk_state(staged);
         self.layout_changes += 1;
         Ok(())
     }
@@ -7668,6 +7905,19 @@ fn without_indexes<T>(items: Vec<T>, indexes: &[usize]) -> Vec<T> {
         .collect()
 }
 
+/// Index that an item had before the ones at the sorted indexes `deleted` were removed.
+fn index_before_deletion(deleted: &[usize], idx: usize) -> usize {
+    let (mut low, mut high) = (0, deleted.len());
+    while low < high {
+        let mid = low + (high - low) / 2;
+        match deleted[mid] - mid <= idx {
+            true => low = mid + 1,
+            false => high = mid,
+        }
+    }
+    idx + low
+}
+
 /// `items` with new ones inserted so that they end up at the sorted `indexes`.
 fn with_inserted<T>(items: Vec<T>, indexes: &[usize], new: impl Fn() -> T) -> Vec<T> {
     if indexes.is_empty() {
@@ -9834,12 +10084,19 @@ pub mod frame {
         buf: &mut [u8],
         context: &str,
     ) -> Result<(), String> {
-        use std::io::{Read, Seek, SeekFrom};
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+            .map_err(|e| format!("{context}: read failed: {e}"));
 
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| format!("{context}: seek failed: {e}"))?;
-        file.read_exact(buf)
-            .map_err(|e| format!("{context}: read failed: {e}"))
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| format!("{context}: seek failed: {e}"))?;
+            file.read_exact(buf)
+                .map_err(|e| format!("{context}: read failed: {e}"))
+        }
     }
 
     #[cfg(test)]
@@ -9866,30 +10123,140 @@ pub mod frame {
             return Err("Invalid frame: data section ends inside chunk header".into());
         }
 
-        let mut min_header = [0u8; BLOSC_MIN_HEADER_LENGTH];
-        read_exact_at(file, pos, &mut min_header, "Failed to read chunk header")?;
-        let extended = (min_header[BLOSC2_CHUNK_FLAGS] & BLOSC_DOSHUFFLE != 0)
-            && (min_header[BLOSC2_CHUNK_FLAGS] & BLOSC_DOBITSHUFFLE != 0);
-        if !extended {
-            return read_frame_chunk_header(&min_header)
-                .map_err(|_| "Invalid frame: invalid chunk header".to_string());
-        }
-
-        if pos
-            .checked_add(BLOSC_EXTENDED_HEADER_LENGTH as u64)
-            .is_none_or(|end| end > data_end)
-        {
+        // Both sizes at once, since a frame can have very many chunks.
+        let mut header = [0u8; BLOSC_EXTENDED_HEADER_LENGTH];
+        let len = (data_end - pos).min(BLOSC_EXTENDED_HEADER_LENGTH as u64) as usize;
+        read_exact_at(file, pos, &mut header[..len], "Failed to read chunk header")?;
+        let extended = (header[BLOSC2_CHUNK_FLAGS] & BLOSC_DOSHUFFLE != 0)
+            && (header[BLOSC2_CHUNK_FLAGS] & BLOSC_DOBITSHUFFLE != 0);
+        if extended && len < BLOSC_EXTENDED_HEADER_LENGTH {
             return Err("Invalid frame: data section ends inside extended chunk header".into());
         }
-        let mut extended_header = [0u8; BLOSC_EXTENDED_HEADER_LENGTH];
-        read_exact_at(
-            file,
-            pos,
-            &mut extended_header,
-            "Failed to read extended chunk header",
-        )?;
-        read_frame_chunk_header(&extended_header)
+        let len = match extended {
+            true => BLOSC_EXTENDED_HEADER_LENGTH,
+            false => BLOSC_MIN_HEADER_LENGTH,
+        };
+        read_frame_chunk_header(&header[..len])
             .map_err(|_| "Invalid frame: invalid chunk header".to_string())
+    }
+
+    /// Check the header of the chunk at `pos` like when a frame is opened, for a frame of
+    /// regular chunks of `nbytes` bytes. Returns the compressed size.
+    pub(super) fn check_regular_chunk_at(
+        file: &mut std::fs::File,
+        pos: u64,
+        data_end: u64,
+        nbytes: usize,
+    ) -> Result<usize, String> {
+        let header = read_chunk_header_at(file, pos, data_end)?;
+        validate_embedded_chunk_header(
+            &header,
+            &FrameChunkSpec {
+                typesize: header.typesize as i32,
+            },
+        )?;
+        if header.vl_blocks() {
+            return Err("Invalid frame: VL-block flag mismatch".into());
+        }
+        if usize::try_from(header.nbytes) != Ok(nbytes) {
+            return Err("Invalid frame: chunk size does not fit the frame".into());
+        }
+        Ok(header.cbytes as usize)
+    }
+
+    /// Chunks that need not be looked at before they are used, because the frame header
+    /// tells their sizes. `None` if they do not, or if anything about the offsets is
+    /// unusual: then the caller has to look at all chunks, and finds what is wrong.
+    ///
+    /// `data` is the absolute start and end of the data section of a contiguous frame;
+    /// without it, `open` gives the file of a chunk of a sparse one.
+    fn chunks_on_use(
+        offsets: &[u64],
+        nbytes: i64,
+        chunksize: usize,
+        spec: &FrameChunkSpec,
+        blocksize: i32,
+        data: Option<(u64, u64)>,
+        open: impl FnOnce(u64) -> Option<std::fs::File>,
+    ) -> Result<Option<LazyChunksOnUse>, String> {
+        let count = offsets.len();
+        let expected = expected_nchunks_from_frame(nbytes, chunksize)?;
+        let Some(&last) = offsets.last().filter(|_| expected == Some(count)) else {
+            return Ok(None);
+        };
+        let last_nbytes = nbytes as usize - (count - 1) * chunksize;
+
+        let mut specials = [false; 8];
+        let mut stored: Vec<u64> = Vec::new();
+        stored
+            .try_reserve_exact(count)
+            .map_err(|_| "Failed to allocate frame chunks".to_string())?;
+        for &offset in offsets {
+            match special_type_from_offset(offset) {
+                Some(special) if usize::from(special) < specials.len() => {
+                    specials[usize::from(special)] = true;
+                }
+                None if offset & (1u64 << 63) == 0 => stored.push(offset),
+                _ => return Ok(None),
+            }
+        }
+        // The size of a special chunk is not stored, so nothing tells whether the
+        // smaller chunk is still the last one.
+        let last_is_special = special_type_from_offset(last).is_some();
+        if last_is_special && last_nbytes != chunksize {
+            return Ok(None);
+        }
+        for special in (0u8..).zip(specials).filter(|s| s.1).map(|s| s.0) {
+            let chunk = synthetic_special_chunk_with_spec(special, chunksize, blocksize, spec)?;
+            let header = ChunkHeader::read(&chunk)
+                .map_err(|_| "Invalid frame: invalid special chunk header".to_string())?;
+            validate_embedded_chunk_header(&header, spec)?;
+        }
+
+        let is_ascending = stored.windows(2).all(|pair| pair[0] < pair[1]);
+        if !is_ascending {
+            stored.sort_unstable();
+        }
+        // Room for the header of every chunk. Smaller ones have no extended header.
+        let room = match data {
+            Some(_) => BLOSC_EXTENDED_HEADER_LENGTH as u64,
+            None => 1,
+        };
+        if stored.windows(2).any(|pair| pair[1] - pair[0] < room) {
+            return Ok(None);
+        }
+        if let (Some((start, end)), Some(&last)) = (data, stored.last()) {
+            if last.checked_add(room).is_none_or(|len| len > end - start) {
+                return Ok(None);
+            }
+        }
+
+        let mut cbytes = Vec::new();
+        cbytes
+            .try_reserve_exact(count)
+            .map_err(|_| "Failed to allocate frame chunks".to_string())?;
+        cbytes.resize_with(count, || AtomicU32::new(0));
+        let chunks = LazyChunksOnUse {
+            offsets: offsets.to_vec(),
+            sorted: (!is_ascending && data.is_some()).then_some(stored),
+            cbytes,
+            data,
+            chunksize,
+            last_nbytes,
+            refs: OnceLock::new(),
+        };
+        // C can move the smaller chunk to another place. It keeps the total size, so
+        // then the last chunk is not the size that is left for it.
+        if !last_is_special {
+            let mut chunk = chunks.get(count - 1).ok_or("Chunk index out of range")?;
+            let Some(mut file) = open(last) else {
+                return Ok(None);
+            };
+            if chunks.check(count - 1, &mut chunk, &mut file).is_err() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(chunks))
     }
 
     /// File-backed counterpart of [`offsets_chunk_len`] used by the lazy
@@ -10517,6 +10884,38 @@ pub mod frame {
         let chunk_spec = FrameChunkSpec {
             typesize: meta.cparams.typesize,
         };
+        if !meta.frame_vlblocks {
+            let on_use = chunks_on_use(
+                &offsets,
+                meta.nbytes,
+                meta.chunksize,
+                &chunk_spec,
+                meta.cparams.blocksize,
+                None,
+                |id| {
+                    let path = sframe_chunk_path_for_id(path, id).ok()?;
+                    open_sframe_chunk(&path).ok().map(|(file, _)| file)
+                },
+            )?;
+            if let Some(chunks) = on_use {
+                return Ok(LazySchunk {
+                    cparams: meta.cparams,
+                    dparams: meta.dparams,
+                    chunksize: meta.chunksize,
+                    nbytes: meta.nbytes,
+                    cbytes: meta.cbytes,
+                    metalayers: meta.metalayers,
+                    vlmetalayers: meta.vlmetalayers,
+                    path: path.to_path_buf(),
+                    frame_offset: 0,
+                    regular_nbytes: meta.chunksize,
+                    chunks: LazyChunks::OnUse(Arc::new(chunks)),
+                    sframe: true,
+                    sframe_slot: sframe_slot(path),
+                    version,
+                });
+            }
+        }
         let mut chunks = Vec::new();
         chunks
             .try_reserve_exact(offsets.len())
@@ -10641,7 +11040,7 @@ pub mod frame {
             path: path.to_path_buf(),
             frame_offset: 0,
             regular_nbytes: regular_lazy_nbytes(&chunks),
-            chunks,
+            chunks: LazyChunks::Listed(chunks),
             sframe: true,
             sframe_slot: sframe_slot(path),
             version,
@@ -10891,7 +11290,25 @@ pub mod frame {
         let mut actual_vlblocks = false;
         let mut actual_regular_chunks = false;
         let mut chunks = Vec::new();
-        if offsets.is_empty() {
+        let on_use = match frame_vlblocks {
+            true => None,
+            false => chunks_on_use(
+                &offsets,
+                nbytes,
+                chunksize,
+                &chunk_spec,
+                blocksize,
+                Some((
+                    base_offset + data_start as u64,
+                    base_offset + data_end as u64,
+                )),
+                |_| file.try_clone().ok(),
+            )?,
+        };
+        if on_use.is_some() {
+            actual_regular_chunks = true;
+            total_nbytes = nbytes;
+        } else if offsets.is_empty() {
             let mut pos = data_start;
             while pos < data_end {
                 let absolute_pos = base_offset
@@ -11099,8 +11516,14 @@ pub mod frame {
             vlmetalayers: parsed_vlmetalayers.layers,
             path: path.to_path_buf(),
             frame_offset: base_offset,
-            regular_nbytes: regular_lazy_nbytes(&chunks),
-            chunks,
+            regular_nbytes: match on_use {
+                Some(_) => chunksize,
+                None => regular_lazy_nbytes(&chunks),
+            },
+            chunks: match on_use {
+                Some(chunks) => LazyChunks::OnUse(Arc::new(chunks)),
+                None => LazyChunks::Listed(chunks),
+            },
             sframe: false,
             sframe_slot: 0,
             version,
@@ -19627,6 +20050,244 @@ mod tests {
         }
     }
 
+    /// `count` chunks of 400 bytes, but the last one of `last`, some of them zeros.
+    fn write_regular_frame(path: &Path, count: usize, last: usize, sparse: bool) -> Vec<Vec<u8>> {
+        let mut schunk = schunk_with_typesize(1);
+        let chunks: Vec<Vec<u8>> = (0..count)
+            .map(|idx| match idx % 7 {
+                5 => vec![0; 400],
+                _ => (0..if idx + 1 == count { last } else { 400 })
+                    .map(|i| (i / 9 + idx) as u8)
+                    .collect(),
+            })
+            .collect();
+        for chunk in &chunks {
+            schunk.append_buffer(chunk).unwrap();
+        }
+        match sparse {
+            true => schunk.write_sparse_frame_dir(path).unwrap(),
+            false => schunk.to_file(path.to_str().unwrap()).unwrap(),
+        }
+        chunks
+    }
+
+    #[test]
+    fn test_opening_lazily_does_not_look_at_every_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        for (sparse, last) in [(false, 400), (false, 90), (true, 400), (true, 90)] {
+            let what = format!("sparse {sparse}, last {last}");
+            let path = dir.path().join(&what);
+            let chunks = write_regular_frame(&path, 300, last, sparse);
+            frame::HEADER_READS.set(0);
+            let lazy = Schunk::open_lazy_frame(&path).unwrap();
+            // The last chunk, and the offsets chunk.
+            let reads = frame::HEADER_READS.get();
+            assert!(reads <= 2, "{what}: {reads} header reads");
+
+            // Slices too only look at the chunks that they need, and once.
+            frame::HEADER_READS.set(0);
+            for _ in 0..2 {
+                assert_eq!(lazy.decompress_chunk(100).unwrap(), chunks[100]);
+                let expected = [&chunks[100][390..], &chunks[101][..7]].concat();
+                assert_eq!(lazy.get_slice(100 * 400 + 390, 17).unwrap(), expected);
+                assert_eq!(lazy.chunk_range_for_byte_slice(799, 2), Ok(1..3));
+                assert!(lazy.lazy_chunk(101).is_ok());
+            }
+            assert_eq!(frame::HEADER_READS.get(), 2, "{what}");
+
+            let eager = Schunk::open(path.to_str().unwrap()).unwrap();
+            let offsets = eager.chunk_offsets();
+            assert_eq!(lazy.chunk_refs().len(), 300);
+            for (idx, chunk) in lazy.chunk_refs().iter().enumerate() {
+                assert_eq!(chunk.nbytes, chunks[idx].len(), "{what} {idx}");
+                assert_eq!(chunk.cbytes, eager.chunks[idx].len(), "{what} {idx}");
+                if chunk.special.is_none() && !sparse {
+                    assert_eq!(chunk.offset - lazy.chunk_refs()[0].offset, offsets[idx]);
+                }
+            }
+            assert_eq!(lazy.decompress_all().unwrap(), chunks.concat());
+        }
+    }
+
+    #[test]
+    fn test_damaged_chunk_of_a_lazy_schunk_gives_an_error_when_it_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        // Offset in the header, new content, and the error.
+        let damages: [(usize, &[u8], &str); 8] = [
+            (
+                4,
+                &399i32.to_le_bytes(),
+                "chunk size does not fit the frame",
+            ),
+            (
+                4,
+                &401i32.to_le_bytes(),
+                "chunk size does not fit the frame",
+            ),
+            (4, &i32::MAX.to_le_bytes(), "Invalid frame"),
+            (12, &i32::MAX.to_le_bytes(), "Invalid frame"),
+            (12, &5000i32.to_le_bytes(), "Invalid frame"),
+            (12, &3i32.to_le_bytes(), "Invalid frame"),
+            (8, &0i32.to_le_bytes(), "Invalid frame"),
+            (BLOSC2_CHUNK_TYPESIZE, &[0], "Invalid frame"),
+        ];
+        for (sparse, (at, bytes, expected)) in [false, true]
+            .into_iter()
+            .flat_map(|sparse| damages.map(|damage| (sparse, damage)))
+        {
+            let what = format!("{sparse} {at} {bytes:?}");
+            let path = dir.path().join(what.replace(['[', ']'], ""));
+            let chunks = write_regular_frame(&path, 20, 90, sparse);
+            // Its chunk number in a sparse frame, where zeros have none.
+            let lazy = Schunk::open_lazy_frame(&path).unwrap();
+            let offset = lazy.chunk_refs()[8].offset;
+            let (file, start) = match sparse {
+                true => (sframe_chunk_path(&path, offset as u32), 0),
+                false => (path.clone(), offset as usize),
+            };
+            let mut content = std::fs::read(&file).unwrap();
+            content[start + at..][..bytes.len()].copy_from_slice(bytes);
+            std::fs::write(&file, content).unwrap();
+
+            assert!(Schunk::open(path.to_str().unwrap()).is_err(), "{what}");
+            let lazy = Schunk::open_lazy_frame(&path).unwrap();
+            for (idx, chunk) in chunks.iter().enumerate().filter(|(idx, _)| *idx != 8) {
+                assert_eq!(&lazy.decompress_chunk(idx as i64).unwrap(), chunk);
+            }
+            for _ in 0..2 {
+                let errors = [
+                    lazy.decompress_chunk(8).err(),
+                    lazy.compressed_chunk_bytes(8).err(),
+                    lazy.lazy_chunk(8).err(),
+                    lazy.get_slice(8 * 400 + 3, 1).err(),
+                    lazy.decompress_all().err(),
+                ];
+                for err in errors {
+                    let err = err.unwrap();
+                    assert!(err.contains(expected), "{what}: {err}");
+                }
+            }
+            assert_eq!(lazy.get_slice(7 * 400, 400).unwrap(), chunks[7]);
+            let damaged = &lazy.chunk_refs()[8];
+            assert_eq!((damaged.cbytes, damaged.nbytes), (0, 400), "{what}");
+            assert!(lazy.chunk_refs()[9].cbytes > 0);
+        }
+    }
+
+    /// Whatever the offsets and the chunks look like, a lazy schunk gives the same data
+    /// as an eager one, and an error somewhere if that cannot be opened.
+    #[test]
+    fn test_lazy_schunk_agrees_with_the_eager_one_on_odd_frames() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 8) as usize % limit
+        };
+        let (mut readable, mut refused_late) = (0, 0);
+        for case in 0..3000 {
+            let mut schunk = schunk_with_typesize(1);
+            let count = 1 + below(7);
+            let last = [100, 100, 60][below(3)];
+            for idx in 0..count {
+                let len = if idx + 1 == count { last } else { 100 };
+                let salt = below(200);
+                let data: Vec<u8> = (0..len).map(|i| (i * i / 3 + salt) as u8).collect();
+                schunk.append_buffer(&data).unwrap();
+            }
+            let mut offsets = schunk.chunk_offsets();
+            for _ in 0..below(4) {
+                let (a, b) = (below(count), below(count));
+                match below(9) {
+                    0..=3 => offsets.swap(a, b),
+                    4 | 5 => offsets[a] = frame::encoded_special_offset(BLOSC2_SPECIAL_ZERO),
+                    6 => offsets[a] = offsets[b],
+                    7 => offsets[a] = offsets[a].wrapping_add(below(40) as u64),
+                    _ => offsets.push(offsets[b]),
+                }
+            }
+            let mut bytes = frame_with_offsets(&schunk, &[], &offsets);
+            let header_size = i32::from_be_bytes(bytes[11..15].try_into().unwrap()) as usize;
+            if below(3) == 0 {
+                let chunk = schunk.chunks[..below(count)].iter().map(Vec::len);
+                let at = header_size + chunk.sum::<usize>() + below(32);
+                bytes[at] = [0, 1, 60, 100, 255, bytes[at] ^ 1][below(6)];
+            }
+
+            let eager = Schunk::from_contiguous_frame(&bytes);
+            let lazy = open_lazy_bytes(&bytes);
+            let eager = match (eager, lazy) {
+                (Err(_), Err(_)) => continue,
+                (Err(err), Ok((_dir, lazy))) => {
+                    assert!(lazy.decompress_all().is_err(), "case {case}: {err}");
+                    refused_late += 1;
+                    continue;
+                }
+                (Ok(eager), lazy) => {
+                    let (dir, lazy) = lazy.unwrap_or_else(|err| panic!("case {case}: {err}"));
+                    assert_eq!(lazy.nchunks(), eager.nchunks(), "case {case}");
+                    assert_eq!(lazy.nbytes, eager.nbytes, "case {case}");
+                    let sizes = |idx: usize| ChunkHeader::read(&eager.chunks[idx]).unwrap();
+                    for idx in 0..eager.chunks.len() {
+                        let (a, b) = (
+                            eager.decompress_chunk(idx as i64),
+                            lazy.decompress_chunk(idx as i64),
+                        );
+                        assert_eq!(a.is_ok(), b.is_ok(), "case {case} {idx}");
+                        assert_eq!(a.ok(), b.ok(), "case {case} {idx}");
+                    }
+                    for (idx, chunk) in lazy.chunk_refs().iter().enumerate() {
+                        assert_eq!(chunk.nbytes, sizes(idx).nbytes as usize, "case {case}");
+                        assert_eq!(chunk.cbytes, sizes(idx).cbytes as usize, "case {case}");
+                    }
+                    let start = below(eager.nbytes as usize);
+                    let len = below(eager.nbytes as usize - start + 1);
+                    assert_eq!(
+                        eager.get_slice(start, len).ok(),
+                        lazy.get_slice(start, len).ok(),
+                        "case {case}"
+                    );
+                    drop(dir);
+                    eager
+                }
+            };
+            readable += usize::from(eager.nchunks() > 0);
+        }
+        assert!(
+            readable > 500 && refused_late > 50,
+            "{readable} {refused_late}"
+        );
+    }
+
+    /// Frames of variable chunks still need a look at each of them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_chunk_headers_take_one_read_each() {
+        let reads = || -> Option<usize> {
+            let counters = std::fs::read_to_string("/proc/thread-self/io").ok()?;
+            let line = counters
+                .lines()
+                .find_map(|line| line.strip_prefix("syscr: "))?;
+            line.parse().ok()
+        };
+        if reads().is_none() {
+            return;
+        }
+        let mut schunk = schunk_with_typesize(1);
+        for idx in 0..400 {
+            schunk.append_buffer(&mixed_data(40 + idx % 3)).unwrap();
+        }
+        assert_eq!(schunk.chunksize, 0);
+        let frame = schunk.to_contiguous_frame();
+        let (dir, lazy) = open_lazy_bytes(&frame).unwrap();
+        let before = reads().unwrap();
+        let again = Schunk::open_lazy_frame(dir.path().join("frame.b2frame")).unwrap();
+        let taken = reads().unwrap() - before;
+        assert!((400..440).contains(&taken), "{taken} reads");
+        assert_eq!(again.decompress_all(), lazy.decompress_all());
+    }
+
     #[test]
     fn test_copying_vlmetalayers_looks_at_each_a_few_times() {
         let mut schunk = schunk_with_typesize(1);
@@ -19835,8 +20496,10 @@ mod tests {
             let [path, new, old] = paths.clone();
             write_filled_sframe(&path, 1, 4);
             write_filled_sframe(&new, 2, new_len);
+            // Opening lazily only looks at one chunk.
+            let during_open = usize::from(!lazy);
             let swap = move |call| {
-                if call == 1 {
+                if call == during_open {
                     std::fs::rename(&path, &old).unwrap();
                     std::fs::rename(&new, &path).unwrap();
                 }
@@ -19844,6 +20507,21 @@ mod tests {
             let (filling, _) = with_chunk_hook(swap, || sframe_filling(&paths[0], lazy));
             assert_eq!(filling, Ok((new_len, vec![2])), "lazy {lazy}");
         }
+
+        // Too late for opening it again.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["frame", "new", ".frame.old.0"].map(|name| dir.path().join(name));
+        let [path, new, old] = paths.clone();
+        write_filled_sframe(&path, 1, 4);
+        write_filled_sframe(&new, 2, 4);
+        let swap = move |call| {
+            if call == 2 {
+                std::fs::rename(&path, &old).unwrap();
+                std::fs::rename(&new, &path).unwrap();
+            }
+        };
+        let (filling, _) = with_chunk_hook(swap, || sframe_filling(&paths[0], true));
+        assert_eq!(filling, Err(FRAME_REWRITTEN.to_string()));
     }
 
     #[cfg(unix)]
@@ -19864,7 +20542,7 @@ mod tests {
             // It goes away while its chunks are being read.
             let (from, to) = (path.clone(), old.clone());
             let hide = move |call| {
-                if call == 1 {
+                if call == usize::from(!lazy) {
                     std::fs::rename(&from, &to).unwrap();
                     let (from, to) = (from.clone(), to.clone());
                     std::thread::spawn(move || {
@@ -19943,7 +20621,9 @@ mod tests {
                 true => Schunk::open_lazy_frame(&path).map(|schunk| schunk.nchunks()),
                 false => Schunk::open_sparse_frame(&path).map(|schunk| schunk.nchunks()),
             });
-            assert_eq!((result, calls), (Ok(3), 3));
+            // A lazy one only looks at the last chunk.
+            let expected = if lazy { 1 } else { 3 };
+            assert_eq!((result, calls), (Ok(3), expected));
         }
     }
 

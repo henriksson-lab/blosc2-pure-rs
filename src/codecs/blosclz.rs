@@ -969,6 +969,36 @@ fn compress_impl<const USE_SSE2_MATCH: bool>(clevel: i32, input: &[u8], output: 
     op as i32
 }
 
+/// Append `len` bytes to the first `op` bytes of `output`, starting with those at `ref_pos`.
+/// If there are fewer than `len` of them, they repeat. Needs `ref_pos < op` and room for
+/// `len` bytes. Like C's `wild_copy`, it can write a few bytes more, if there is room.
+#[inline(always)]
+fn copy_match(output: &mut [u8], op: usize, ref_pos: usize, len: usize) {
+    const WIDTH: usize = 16;
+    let distance = op - ref_pos;
+    if distance == 1 {
+        let byte = output[ref_pos];
+        output[op..op + len].fill(byte);
+        return;
+    }
+    if distance >= WIDTH && output.len() - op >= len + WIDTH {
+        let window = &mut output[ref_pos..op + len + WIDTH];
+        for start in (0..len).step_by(WIDTH) {
+            let bytes: [u8; WIDTH] = window[start..start + WIDTH].try_into().unwrap();
+            window[start + distance..][..WIDTH].copy_from_slice(&bytes);
+        }
+        return;
+    }
+    // Everything from `ref_pos` on repeats after `distance` bytes, so each step can copy
+    // all that is there already.
+    let mut done = 0;
+    while done < len {
+        let n = (distance + done).min(len - done);
+        output.copy_within(ref_pos..ref_pos + n, op + done);
+        done += n;
+    }
+}
+
 /// Decompress a BloscLZ-encoded block.
 ///
 /// Reads tokens from `input` and writes plain bytes into `output`. The
@@ -1077,9 +1107,7 @@ pub fn decompress(input: &[u8], output: &mut [u8]) -> i32 {
             let ref_pos = op - distance;
             let match_len = len;
 
-            for i in 0..match_len {
-                output[op + i] = output[ref_pos + i];
-            }
+            copy_match(output, op, ref_pos, match_len);
             op += match_len;
         } else {
             // Literal
@@ -1215,6 +1243,35 @@ mod tests {
         let mut compressed = vec![0u8; data.len() + 100];
         let _csize = compress(1, &data, &mut compressed);
         // May or may not compress; that's fine
+    }
+
+    #[test]
+    fn copy_match_repeats_bytes_and_stays_in_the_output() {
+        let lens: &[usize] = if cfg!(miri) {
+            &[3, 16, 40]
+        } else {
+            &[0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 40, 64, 100, 300]
+        };
+        for distance in (1..=40).chain([64, 100]) {
+            for &len in lens {
+                for room in [0usize, 1, 15, 16, 17, 40] {
+                    for before in [0usize, 5] {
+                        let op = before + distance;
+                        let mut output: Vec<u8> = (0..op).map(|i| (i * 37 + 1) as u8).collect();
+                        let mut expected = output.clone();
+                        for i in 0..len {
+                            expected.push(expected[before + i]);
+                        }
+                        output.resize(op + len + room, 0xA5);
+                        copy_match(&mut output, op, before, len);
+                        assert_eq!(output[..op + len], expected, "{distance} {len} {room}");
+                        // What it writes after the match is a copy of decoded bytes too, and
+                        // not more than one step.
+                        assert!(output[op + len..].iter().skip(16).all(|&byte| byte == 0xA5));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

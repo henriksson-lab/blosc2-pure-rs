@@ -50,6 +50,8 @@ static THREAD_POOLS: Mutex<ThreadPools> = Mutex::new(Vec::new());
 const MAX_CACHED_THREAD_POOLS: usize = 4;
 const MEMCPY_PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
 const MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD: usize = 2 * 1024 * 1024;
+/// Smaller than the limits above, because the threads have just compressed the blocks.
+const GATHER_MIN_BYTES_PER_THREAD: usize = 256 * 1024;
 
 /// Chunks with more than `MANY_BLOCKS` blocks smaller than this get C's output limit,
 /// because everything kept per block then takes far more memory than the data.
@@ -788,11 +790,19 @@ fn with_decompress_scratch<T>(blocksize: usize, f: impl FnOnce(&mut [u8], &mut [
 /// Filter buffers grow lazily inside the block compressor so no-filter and
 /// single-shuffle paths do not retain unused per-worker block-sized buffers.
 fn with_compress_scratch<T>(
+    cparams: &CParams,
     blocksize: usize,
     f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>, &mut Vec<u8>, &mut Vec<u8>) -> T,
 ) -> T {
     // Taken out rather than borrowed; see `with_decompress_scratch`.
     let (mut buf1, mut buf2, mut compress_buf, mut prefilter_buf) = COMPRESS_SCRATCH.take();
+    // Callbacks may leave some of their output as it was. They get zeros instead of what is
+    // left of an earlier chunk.
+    prefilter_buf.clear();
+    if !only_builtin_filters(cparams) {
+        buf1.clear();
+        buf2.clear();
+    }
     let min_compress_buf = blocksize + (blocksize / 255) + 64;
     ensure_scratch_len_uninit(&mut compress_buf, min_compress_buf);
     let result = f(&mut buf1, &mut buf2, &mut compress_buf, &mut prefilter_buf);
@@ -2470,7 +2480,16 @@ fn filters_all_nofilter(filters: &[u8; BLOSC2_MAX_FILTERS]) -> bool {
 /// buffers are freed, and then directly where the caller wants them.
 enum CompressedChunk {
     Chunk(Vec<u8>),
-    Raw { flags: u8, blocksize: usize },
+    /// The threads wrote each block to a place of its own in `buf`. The chunk is what `buf`
+    /// has before the first block, and then all blocks.
+    Blocks {
+        buf: Vec<u8>,
+        blocks: Vec<std::ops::Range<usize>>,
+    },
+    Raw {
+        flags: u8,
+        blocksize: usize,
+    },
 }
 
 impl CompressedChunk {
@@ -2478,6 +2497,18 @@ impl CompressedChunk {
     fn into_vec(self, src: &[u8], cparams: &CParams) -> Result<Vec<u8>, &'static str> {
         match self {
             Self::Chunk(chunk) => Ok(chunk),
+            Self::Blocks { mut buf, blocks } => {
+                // In place, although one thread does it: a second buffer costs more if the
+                // blocks hardly move.
+                let mut end = blocks[0].start;
+                for block in blocks {
+                    let len = block.len();
+                    buf.copy_within(block, end);
+                    end += len;
+                }
+                buf.truncate(end);
+                Ok(buf)
+            }
             Self::Raw { flags, blocksize } => {
                 let cparams = normalized_cparams_cow(cparams);
                 prefiltered_memcpy_chunk_with_flags(src, &cparams, blocksize, flags)
@@ -2502,8 +2533,17 @@ impl CompressedChunk {
                 .ok_or("Destination too small")?;
             let cparams = normalized_cparams_cow(cparams);
             write_memcpy_header(header, src.len(), &cparams, blocksize, flags);
-            payload.copy_from_slice(src);
+            // Not more than about 64 parts: the blocks can be very small.
+            let part_len = blocksize.max(src.len().div_ceil(64)).max(1);
+            let blocks: Vec<&[u8]> = src.chunks(part_len).collect();
+            gather_blocks(&blocks, payload, cparams.nthreads);
             return Ok(BLOSC_EXTENDED_HEADER_LENGTH + src.len());
+        }
+        if let Self::Blocks { buf, blocks } = &self {
+            let len = blocks[0].start + blocks.iter().map(|block| block.len()).sum::<usize>();
+            let dest = dest.get_mut(..len).ok_or("Destination too small")?;
+            write_blocks(buf, blocks, dest, cparams.nthreads);
+            return Ok(len);
         }
         let chunk = self.into_vec(src, cparams)?;
         dest.get_mut(..chunk.len())
@@ -2511,6 +2551,52 @@ impl CompressedChunk {
             .copy_from_slice(&chunk);
         Ok(chunk.len())
     }
+}
+
+/// Write the chunk of a [`CompressedChunk::Blocks`] to `dest`, which has exactly its size.
+fn write_blocks(buf: &[u8], blocks: &[std::ops::Range<usize>], dest: &mut [u8], nthreads: i16) {
+    let (start, payload) = dest.split_at_mut(blocks[0].start);
+    start.copy_from_slice(&buf[..start.len()]);
+    let blocks: Vec<&[u8]> = blocks.iter().map(|block| &buf[block.clone()]).collect();
+    gather_blocks(&blocks, payload, nthreads);
+}
+
+/// Copy `blocks` one after the other to `dest`, which has room for exactly these, with up to
+/// `nthreads` threads.
+fn gather_blocks(blocks: &[&[u8]], dest: &mut [u8], nthreads: i16) {
+    fn copy(blocks: &[&[u8]], mut dest: &mut [u8]) {
+        for block in blocks {
+            let (start, rest) = dest.split_at_mut(block.len());
+            start.copy_from_slice(block);
+            dest = rest;
+        }
+    }
+
+    let useful_threads = dest.len() / GATHER_MIN_BYTES_PER_THREAD;
+    let pool = if useful_threads > 1 {
+        // Asking for the same number of jobs gives the pool that compressed the blocks.
+        thread_pool_for_jobs(nthreads, blocks.len())
+    } else {
+        None
+    };
+    let Some((pool, threads)) = pool else {
+        return copy(blocks, dest);
+    };
+    let part_len = dest.len().div_ceil(useful_threads.min(threads as usize));
+    pool.in_place_scope(|scope| {
+        let (mut blocks, mut dest) = (blocks, dest);
+        while !blocks.is_empty() {
+            let (mut count, mut len) = (0, 0);
+            while count < blocks.len() && len < part_len {
+                len += blocks[count].len();
+                count += 1;
+            }
+            let (part, rest) = blocks.split_at(count);
+            let (part_dest, rest_dest) = dest.split_at_mut(len);
+            scope.spawn(move |_| copy(part, part_dest));
+            (blocks, dest) = (rest, rest_dest);
+        }
+    });
 }
 
 /// Fall back to a memcpy chunk (header + raw payload) if the budget is sufficient.
@@ -4605,6 +4691,8 @@ fn compress_chunk_impl(
     let mut all_zero_runs;
     let mut any_literal_stream = false;
     let mut output;
+    // Where the blocks are in `output`, if they are not in their place yet.
+    let mut blocks_in_slots = Vec::new();
 
     // The parallel path keeps a slot per block, which is too much memory for tiny blocks.
     let pool = if output_limit.is_some() && has_many_tiny_blocks(blocksize, nblocks) {
@@ -4648,53 +4736,61 @@ fn compress_chunk_impl(
                 let range_start = nblocks * worker_idx / threads_usize;
                 let range_end = nblocks * (worker_idx + 1) / threads_usize;
                 scope.spawn(move |_| {
-                    with_compress_scratch(blocksize, |buf1, buf2, compress_buf, prefilter_buf| {
-                        for block_idx in range_start..range_end {
-                            let start = block_idx * blocksize;
-                            let end = (start + blocksize).min(nbytes as usize);
-                            let is_leftover = block_idx == nblocks - 1 && (end - start) < blocksize;
-                            let compressed = compress_block_with_scratch(
-                                src,
-                                &src[start..end],
-                                delta_ref,
-                                start,
-                                blocksize,
-                                is_leftover,
-                                cparams,
-                                dont_split,
-                                typesize,
-                                schunk_typesize,
-                                buf1,
-                                buf2,
-                                compress_buf,
-                                prefilter_buf,
-                                worker_idx as i32,
-                                None,
-                            )
-                            .map(|(len, all_zero, has_literal)| {
-                                let slot_len = slot_lens[block_idx];
-                                debug_assert!(len <= slot_len);
-                                // SAFETY: the slots lie inside `output`, which has
-                                // `arena_len` bytes, do not overlap, and belong to one
-                                // block each. Every block is handled by one worker, and
-                                // `output` is not used until the scope ends. The slot is
-                                // only written here; copying checks `len`.
-                                unsafe {
-                                    let slot = std::slice::from_raw_parts_mut(
-                                        (output_addr as *mut u8).add(slot_offsets[block_idx]),
-                                        slot_len,
-                                    );
-                                    slot[..len].copy_from_slice(&compress_buf[..len]);
-                                }
-                                ParallelBlockMeta {
-                                    len,
-                                    all_zero,
-                                    has_literal,
-                                }
-                            });
-                            let _ = block_metas[block_idx].set(compressed);
-                        }
-                    });
+                    with_compress_scratch(
+                        cparams,
+                        blocksize,
+                        |buf1, buf2, compress_buf, prefilter_buf| {
+                            for block_idx in range_start..range_end {
+                                let start = block_idx * blocksize;
+                                let end = (start + blocksize).min(nbytes as usize);
+                                let is_leftover =
+                                    block_idx == nblocks - 1 && (end - start) < blocksize;
+                                let compressed = compress_block_with_scratch(
+                                    src,
+                                    &src[start..end],
+                                    delta_ref,
+                                    start,
+                                    blocksize,
+                                    is_leftover,
+                                    cparams,
+                                    dont_split,
+                                    typesize,
+                                    schunk_typesize,
+                                    buf1,
+                                    buf2,
+                                    compress_buf,
+                                    prefilter_buf,
+                                    worker_idx as i32,
+                                    None,
+                                )
+                                .map(
+                                    |(len, all_zero, has_literal)| {
+                                        let slot_len = slot_lens[block_idx];
+                                        debug_assert!(len <= slot_len);
+                                        // SAFETY: the slots lie inside `output`, which has
+                                        // `arena_len` bytes, do not overlap, and belong to one
+                                        // block each. Every block is handled by one worker, and
+                                        // `output` is not used until the scope ends. The slot is
+                                        // only written here; copying checks `len`.
+                                        unsafe {
+                                            let slot = std::slice::from_raw_parts_mut(
+                                                (output_addr as *mut u8)
+                                                    .add(slot_offsets[block_idx]),
+                                                slot_len,
+                                            );
+                                            slot[..len].copy_from_slice(&compress_buf[..len]);
+                                        }
+                                        ParallelBlockMeta {
+                                            len,
+                                            all_zero,
+                                            has_literal,
+                                        }
+                                    },
+                                );
+                                let _ = block_metas[block_idx].set(compressed);
+                            }
+                        },
+                    );
                 });
             }
         });
@@ -4720,15 +4816,14 @@ fn compress_chunk_impl(
         let block_metas = metas;
         output_pos = header_len + bstarts_len;
         all_zero_runs = true;
+        blocks_in_slots.reserve_exact(nblocks);
 
         for (block_idx, block_meta) in block_metas.iter().enumerate() {
             let bstart_offset = header_len + block_idx * 4;
             output[bstart_offset..bstart_offset + 4]
                 .copy_from_slice(&(output_pos as i32).to_le_bytes());
             let slot_start = slot_offsets[block_idx];
-            if slot_start != output_pos && block_meta.len > 0 {
-                output.copy_within(slot_start..slot_start + block_meta.len, output_pos);
-            }
+            blocks_in_slots.push(slot_start..slot_start + block_meta.len);
             output_pos += block_meta.len;
             if !block_meta.all_zero {
                 all_zero_runs = false;
@@ -4737,7 +4832,6 @@ fn compress_chunk_impl(
                 any_literal_stream = true;
             }
         }
-        output.truncate(total_len);
     } else {
         // Serial path: pre-allocate buffers once, write directly to output
         let max_compressed = nbytes as usize + header_len + bstarts_len + nblocks * 32;
@@ -4748,73 +4842,60 @@ fn compress_chunk_impl(
         output_pos = header_len + bstarts_len;
         all_zero_runs = true;
 
-        let single_shuffle =
-            single_shuffle_filter(&cparams.filters, &cparams.filters_meta, typesize);
-        let mut buf1 = if single_shuffle.is_some() {
-            let mut buf = Vec::with_capacity(blocksize);
-            ensure_scratch_len_uninit(&mut buf, blocksize);
-            buf
-        } else {
-            vec![0u8; blocksize]
-        };
-        let mut buf2 = if single_shuffle.is_some() {
-            Vec::new()
-        } else {
-            vec![0u8; blocksize]
-        };
-        let mut compress_buf = Vec::with_capacity(blocksize + (blocksize / 255) + 64);
-        ensure_scratch_len_uninit(&mut compress_buf, blocksize + (blocksize / 255) + 64);
-        let mut prefilter_buf = Vec::new();
+        let encoded = with_compress_scratch(
+            cparams,
+            blocksize,
+            |buf1, buf2, compress_buf, prefilter_buf| {
+                for block_idx in 0..nblocks {
+                    let block_start = block_idx * blocksize;
+                    let block_end = (block_start + blocksize).min(nbytes as usize);
+                    let original_bsize = block_end - block_start;
+                    let is_leftover = block_idx == nblocks - 1 && original_bsize < blocksize;
 
-        for block_idx in 0..nblocks {
-            let block_start = block_idx * blocksize;
-            let block_end = (block_start + blocksize).min(nbytes as usize);
-            let original_bsize = block_end - block_start;
-            let is_leftover = block_idx == nblocks - 1 && original_bsize < blocksize;
+                    let bstart_offset = header_len + block_idx * 4;
+                    output[bstart_offset..bstart_offset + 4]
+                        .copy_from_slice(&(output_pos as i32).to_le_bytes());
 
-            let bstart_offset = header_len + block_idx * 4;
-            output[bstart_offset..bstart_offset + 4]
-                .copy_from_slice(&(output_pos as i32).to_le_bytes());
-
-            let (block_len, block_all_zero, block_has_literal) = match compress_block_with_scratch(
-                src,
-                &src[block_start..block_end],
-                delta_ref,
-                block_start,
-                blocksize,
-                is_leftover,
-                cparams,
-                dont_split,
-                typesize,
-                schunk_typesize,
-                &mut buf1,
-                &mut buf2,
-                &mut compress_buf,
-                &mut prefilter_buf,
-                0,
-                output_limit.map(|limit| limit.saturating_sub(output_pos)),
-            ) {
-                Ok(block) => block,
-                Err("Destination too small") => {
-                    return maybe_memcpy_fallback_for_budget(src, flags, blocksize, output_limit)
-                        .ok_or("Destination too small");
+                    let (block_len, block_all_zero, block_has_literal) =
+                        compress_block_with_scratch(
+                            src,
+                            &src[block_start..block_end],
+                            delta_ref,
+                            block_start,
+                            blocksize,
+                            is_leftover,
+                            cparams,
+                            dont_split,
+                            typesize,
+                            schunk_typesize,
+                            buf1,
+                            buf2,
+                            compress_buf,
+                            prefilter_buf,
+                            0,
+                            output_limit.map(|limit| limit.saturating_sub(output_pos)),
+                        )?;
+                    ensure_len_with_budget(&mut output, output_pos + block_len, output_limit)?;
+                    output[output_pos..output_pos + block_len]
+                        .copy_from_slice(&compress_buf[..block_len]);
+                    output_pos += block_len;
+                    if !block_all_zero {
+                        all_zero_runs = false;
+                    }
+                    if block_has_literal {
+                        any_literal_stream = true;
+                    }
                 }
-                Err(err) => return raw_or_error(err),
-            };
-            if let Err(err) =
-                ensure_len_with_budget(&mut output, output_pos + block_len, output_limit)
-            {
+                Ok(())
+            },
+        );
+        match encoded {
+            Ok(()) => {}
+            Err("Destination too small") => {
                 return maybe_memcpy_fallback_for_budget(src, flags, blocksize, output_limit)
-                    .ok_or(err);
+                    .ok_or("Destination too small");
             }
-            output[output_pos..output_pos + block_len].copy_from_slice(&compress_buf[..block_len]);
-            output_pos += block_len;
-            if !block_all_zero {
-                all_zero_runs = false;
-            }
-            if block_has_literal {
-                any_literal_stream = true;
-            }
+            Err(err) => return raw_or_error(err),
         }
     }
 
@@ -4879,6 +4960,12 @@ fn compress_chunk_impl(
     };
     header.try_write(&mut output[..BLOSC_EXTENDED_HEADER_LENGTH])?;
 
+    if !blocks_in_slots.is_empty() && !all_zero_runs {
+        return Ok(CompressedChunk::Blocks {
+            buf: output,
+            blocks: blocks_in_slots,
+        });
+    }
     output.truncate(output_pos);
     Ok(CompressedChunk::Chunk(output))
 }
@@ -8252,23 +8339,17 @@ fn decompress_chunk_into_with_header(
                     first_block
                 };
 
-                for block_idx in 1..nblocks {
-                    if block_is_masked(maskout, block_idx) {
-                        continue;
-                    }
-                    let block_start = block_idx * blocksize;
-                    let block_end = (block_start + blocksize).min(nbytes);
-                    let bsize = block_end - block_start;
-                    let is_leftover = block_idx == nblocks - 1 && bsize < blocksize;
-                    let rest_start = block_start
-                        .checked_sub(block0_end)
-                        .ok_or("Invalid block offset")?;
-
+                let decode = |block_idx: usize,
+                              block: &mut [u8],
+                              scratch1: &mut [u8],
+                              scratch2: &mut [u8],
+                              tid: i32| {
+                    let is_leftover = block.len() < blocksize;
                     decompress_block_into(
                         chunk,
                         block_idx,
-                        block_start,
-                        &mut rest[rest_start..rest_start + bsize],
+                        block_idx * blocksize,
+                        block,
                         blocksize,
                         is_leftover,
                         header,
@@ -8277,11 +8358,44 @@ fn decompress_chunk_into_with_header(
                         dparams,
                         scratch1,
                         scratch2,
-                        0,
+                        tid,
                         layout.block_limits[block_idx],
-                    )?;
-                }
-                Ok(())
+                    )
+                };
+                let mut rest = (1..nblocks)
+                    .zip(rest.chunks_mut(blocksize))
+                    .filter(|&(block_idx, _)| !block_is_masked(maskout, block_idx));
+                let jobs = if dparams.nthreads <= 1 || has_many_tiny_blocks(blocksize, nblocks) {
+                    1
+                } else {
+                    (1..nblocks)
+                        .filter(|&idx| !block_is_masked(maskout, idx))
+                        .count()
+                };
+                let Some((pool, threads)) = thread_pool_for_jobs(dparams.nthreads, jobs) else {
+                    return rest.try_for_each(|(block_idx, block)| {
+                        decode(block_idx, block, scratch1, scratch2, 0)
+                    });
+                };
+
+                let mut blocks: Vec<_> = rest.collect();
+                let part_len = blocks.len().div_ceil(threads as usize);
+                let mut results = vec![Ok(()); blocks.len().div_ceil(part_len)];
+                pool.in_place_scope(|scope| {
+                    for (part, result) in blocks.chunks_mut(part_len).zip(&mut results) {
+                        let decode = &decode;
+                        scope.spawn(move |_| {
+                            let tid = rayon::current_thread_index().unwrap_or(0) as i32;
+                            *result = with_decompress_scratch(blocksize, |scratch1, scratch2| {
+                                part.iter_mut().try_for_each(|(block_idx, block)| {
+                                    decode(*block_idx, block, scratch1, scratch2, tid)
+                                })
+                            });
+                        });
+                    }
+                });
+                // The error of the first bad block, as with one thread.
+                results.into_iter().collect()
             },
         )?;
     } else if let Some((pool, threads)) = thread_pool_for_jobs(dparams.nthreads, nblocks) {
@@ -10969,6 +11083,198 @@ pub(crate) mod tests {
         }
         if !cfg!(miri) {
             assert!(raw > 300 && too_small > 100, "{raw} {too_small}");
+        }
+    }
+
+    /// Large enough for the blocks to be put together by several threads.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_blocks_are_put_together_as_with_one_thread() {
+        let len = 5 * GATHER_MIN_BYTES_PER_THREAD + 77;
+        let mut raw = 0;
+        let noise = noisy_bytes(len);
+        let mixed: Vec<u8> = noise
+            .iter()
+            .enumerate()
+            .map(|(i, &byte)| if i / 50_000 % 3 == 0 { 7 } else { byte })
+            .collect();
+        for (data, blocksize) in [(&noise, 0), (&mixed, 0), (&mixed, 4096), (&mixed, 1 << 20)] {
+            let cparams = |nthreads| CParams {
+                compcode: BLOSC_LZ4,
+                typesize: 4,
+                blocksize,
+                nthreads,
+                ..Default::default()
+            };
+            let expected = compress(data, &cparams(1)).unwrap();
+            let limits = [
+                expected.len() - 1,
+                expected.len(),
+                len + BLOSC2_MAX_OVERHEAD - 1,
+                len + BLOSC2_MAX_OVERHEAD,
+                len + 5000,
+            ];
+            let write = |nthreads, limit| {
+                let mut dest = vec![0xA5; limit];
+                let context = CContext {
+                    cparams: cparams(nthreads),
+                };
+                (context.compress_into(data, &mut dest), dest)
+            };
+            let serial = limits.map(|limit| write(1, limit));
+            for (_, dest) in &serial {
+                raw += usize::from(ChunkHeader::read(dest).is_ok_and(|h| h.memcpyed()));
+            }
+            for nthreads in [2, 3, 8] {
+                let chunk = compress_chunk_impl(data, &cparams(nthreads), None, false, 0).unwrap();
+                // One thread must not have moved the blocks already.
+                assert!(matches!(chunk, CompressedChunk::Blocks { .. }));
+                assert!(chunk.into_vec(data, &cparams(nthreads)).unwrap() == expected);
+                for (limit, serial) in limits.into_iter().zip(&serial) {
+                    assert!(
+                        write(nthreads, limit) == *serial,
+                        "{nthreads} threads, {limit}"
+                    );
+                }
+            }
+        }
+        assert!(raw >= 2, "{raw}");
+    }
+
+    #[test]
+    fn test_delta_chunks_are_decoded_by_several_threads() {
+        static TIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+        fn postfilter(params: &mut PostfilterParams<'_>) -> i32 {
+            params.output.copy_from_slice(params.input);
+            if params.nblock == 0 {
+                return 0;
+            }
+            // Wait for a second thread, so that one cannot do all the work.
+            let start = std::time::Instant::now();
+            loop {
+                let mut tids = TIDS.lock().unwrap();
+                if !tids.contains(&params.tid) {
+                    tids.push(params.tid);
+                }
+                if tids.len() > 1 || start.elapsed().as_secs() >= 5 {
+                    return 0;
+                }
+                drop(tids);
+                std::thread::yield_now();
+            }
+        }
+        // Not all noise, so that the chunk is not stored uncompressed.
+        let mut data = noisy_bytes(5 * 4096);
+        for (i, byte) in data.iter_mut().enumerate() {
+            if i % 4 != 0 {
+                *byte = 0;
+            }
+        }
+        let cparams = CParams {
+            blocksize: 4096,
+            filters: [0, 0, 0, 0, BLOSC_DELTA, BLOSC_SHUFFLE],
+            typesize: 4,
+            ..Default::default()
+        };
+        let chunk = compress(&data, &cparams).unwrap();
+        assert!(!ChunkHeader::read(&chunk).unwrap().memcpyed());
+        let dparams = DParams {
+            nthreads: 2,
+            postfilter: Some(postfilter),
+            ..Default::default()
+        };
+        assert!(decompress_chunk_with_dparams(&chunk, &dparams).unwrap() == data);
+        assert_eq!(TIDS.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_delta_chunks_decode_the_same_with_threads() {
+        const FILTER_ID: u8 = 217;
+        fn forward(_meta: u8, _typesize: usize, _start: usize, src: &[u8], dest: &mut [u8]) -> i32 {
+            for (dst, src) in dest.iter_mut().zip(src) {
+                *dst = src ^ 0x33;
+            }
+            0
+        }
+        fn backward(meta: u8, typesize: usize, start: usize, src: &[u8], dest: &mut [u8]) -> i32 {
+            forward(meta, typesize, start, src, dest);
+            // Fail for some blocks.
+            i32::from(src.first() == Some(&(b'x' ^ 0x33)))
+        }
+        fn postfilter(params: &mut PostfilterParams<'_>) -> i32 {
+            for (dst, src) in params.output.iter_mut().zip(params.input) {
+                *dst = src ^ params.nblock as u8;
+            }
+            i32::from(params.input.first() == Some(&5))
+        }
+        crate::filters::register_fallible_filter(FILTER_ID, forward, backward).unwrap();
+        let caller_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let mut below = random_below(3);
+        let (mut decoded, mut failures) = (0, std::collections::BTreeSet::new());
+        for round in 0..if cfg!(miri) { 20 } else { 1500 } {
+            let mut cparams = random_cparams(&mut below);
+            cparams.filters[2 + below(4)] = BLOSC_DELTA;
+            if below(3) == 0 {
+                cparams.filters[2 + below(4)] = FILTER_ID;
+            }
+            if cparams
+                .filters
+                .iter()
+                .filter(|&&f| f == BLOSC_DELTA)
+                .count()
+                != 1
+            {
+                continue;
+            }
+            let data = random_data(&mut below);
+            let Ok(mut chunk) = compress(&data, &cparams) else {
+                continue;
+            };
+            for _ in 0..[0, 0, 1, 5][below(4)] {
+                let pos = BLOSC_EXTENDED_HEADER_LENGTH.min(chunk.len() - 1);
+                let pos = pos + below(chunk.len() - pos);
+                chunk[pos] ^= 1 << below(8);
+            }
+            let Ok(header) = ChunkHeader::read(&chunk) else {
+                continue;
+            };
+            let nblocks = header.nblocks();
+            let density = [2, 20][below(2)];
+            let maskout = (0..nblocks).map(|_| below(density) == 0).collect();
+            let mut dparams = DParams {
+                typesize: cparams.typesize,
+                schunk: cparams.schunk,
+                block_maskout: (below(3) == 0).then_some(maskout),
+                postfilter: (below(4) == 0).then_some(postfilter as PostfilterFn),
+                ..Default::default()
+            };
+            // Masked blocks stay as they are.
+            let decode = |dparams: &DParams| {
+                let mut dest = vec![0xA5; data.len()];
+                decompress_chunk_into_with_dparams(&chunk, &mut dest, dparams).map(|_| dest)
+            };
+            let expected = decode(&dparams);
+            dparams.nthreads = [2, 3, 8][below(3)];
+            assert!(decode(&dparams) == expected, "round {round}");
+            if below(10) == 0 {
+                let nested = caller_pool.install(|| decode(&dparams));
+                assert!(nested == expected, "round {round}");
+            }
+            match expected {
+                Ok(_) => decoded += 1,
+                Err(err) => {
+                    failures.insert(err);
+                }
+            }
+        }
+        if !cfg!(miri) {
+            assert!(
+                decoded > 300 && failures.len() > 2,
+                "{decoded} {failures:?}"
+            );
         }
     }
 

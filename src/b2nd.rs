@@ -3864,7 +3864,13 @@ impl B2ndArray {
             return Err("Cannot resize a view of a file-backed array");
         }
         // Fail before any chunk is compressed.
-        self.encoded_meta(&new_meta)?;
+        let encoded = self.encoded_meta(&new_meta)?;
+        // The metalayer differs if the dtype was edited.
+        if new_meta.shape == self.meta.shape
+            && self.schunk.metalayer(B2ND_METALAYER_NAME) == Some(&encoded)
+        {
+            return self.schunk.check_not_outdated();
+        }
 
         self.atomic_mutation(|array| array.resize_chunks(new_meta, &resize, fill))
     }
@@ -3911,31 +3917,24 @@ impl B2ndArray {
                 // Shrinking there only drops chunks at the end.
                 deleted.extend(new_count..old_count);
             } else {
-                let mut stay = Vec::new();
-                for linear_chunk in 0..old_count {
-                    if chunk_origin_in_resize_region(
-                        &unravel_index(linear_chunk, &old_grid),
-                        &self.meta.chunkshape,
-                        resize,
-                        &self.meta.shape,
-                        &shrunk_shape,
-                    )? {
-                        deleted.push(linear_chunk);
-                    } else {
-                        stay.push(linear_chunk);
-                    }
-                }
-                for linear_chunk in 0..new_count {
-                    if chunk_origin_in_resize_region(
-                        &unravel_index(linear_chunk, &new_grid),
-                        &new_meta.chunkshape,
-                        resize,
-                        &new_meta.shape,
-                        &shrunk_shape,
-                    )? {
-                        fresh.push(linear_chunk);
-                    }
-                }
+                deleted = chunks_in_resize_region(
+                    &old_grid,
+                    &self.meta.chunkshape,
+                    resize,
+                    &self.meta.shape,
+                    &shrunk_shape,
+                )?;
+                fresh = chunks_in_resize_region(
+                    &new_grid,
+                    &new_meta.chunkshape,
+                    resize,
+                    &new_meta.shape,
+                    &shrunk_shape,
+                )?;
+                let mut skip = deleted.iter().copied().peekable();
+                let stay = (0..old_count)
+                    .filter(|idx| skip.next_if_eq(idx).is_none())
+                    .collect::<Vec<_>>();
                 kept = Some(stay);
             }
             if old_count - deleted.len() + fresh.len() != new_count {
@@ -4676,29 +4675,49 @@ fn validate_resize_at(
     Ok(B2ndResize { starts })
 }
 
-fn chunk_origin_in_resize_region(
-    chunk_index: &[usize],
+/// Linear indexes of the chunks of `chunk_grid` that begin in the cells which `resize`
+/// adds or removes along any axis.
+fn chunks_in_resize_region(
+    chunk_grid: &[usize],
     chunkshape: &[i32],
     resize: &B2ndResize,
     shape: &[i64],
     shrunk_shape: &[i64],
-) -> Result<bool, &'static str> {
-    for dim in 0..chunk_index.len() {
-        let origin = (chunk_index[dim] as i64)
-            .checked_mul(chunkshape[dim] as i64)
-            .ok_or("B2ND chunk index overflow")?;
-        let start = resize.starts[dim] as i64;
-        let delta = shape[dim]
+) -> Result<Vec<usize>, &'static str> {
+    let mut inside = Vec::new();
+    let count = product_usize(chunk_grid)?;
+    if count == 0 {
+        return Ok(inside);
+    }
+    // The same range of the grid for all chunks, along each axis.
+    let mut ranges = Vec::with_capacity(chunk_grid.len());
+    for (dim, &chunk) in chunkshape.iter().enumerate() {
+        let start = resize.starts[dim];
+        let stop = shape[dim]
             .checked_sub(shrunk_shape[dim])
+            .and_then(|delta| start.checked_add(usize::try_from(delta).ok()?))
             .ok_or("Invalid B2ND resize shape")?;
-        let stop = start
-            .checked_add(delta)
-            .ok_or("Invalid B2ND resize shape")?;
-        if start <= origin && origin < stop {
-            return Ok(true);
+        let chunk = chunk as usize;
+        ranges.push(start.div_ceil(chunk)..stop.div_ceil(chunk));
+    }
+    let mut index = vec![0usize; chunk_grid.len()];
+    for linear_chunk in 0..count {
+        if index
+            .iter()
+            .zip(&ranges)
+            .any(|(idx, range)| range.contains(idx))
+        {
+            inside.push(linear_chunk);
+        }
+        for (idx, &extent) in index.iter_mut().zip(chunk_grid).rev() {
+            *idx += 1;
+            if *idx < extent {
+                break;
+            }
+            *idx = 0;
         }
     }
-    Ok(false)
+    Ok(inside)
 }
 
 /// New cells of a chunk, as one box for each axis that grows inside it: the first
@@ -5352,6 +5371,23 @@ fn byte_strides_i64(shape: &[i64], typesize: usize) -> Result<Vec<usize>, &'stat
     Ok(strides)
 }
 
+/// [`byte_strides_i64`] of at most `B2ND_MAX_DIM` dimensions, without an allocation.
+fn byte_strides_array(
+    shape: &[i64],
+    typesize: usize,
+) -> Result<[usize; B2ND_MAX_DIM], &'static str> {
+    let mut strides = [0; B2ND_MAX_DIM];
+    let mut stride = typesize;
+    let dims = strides.get_mut(..shape.len()).ok_or("Invalid B2ND ndim")?;
+    for (out, &dim) in dims.iter_mut().zip(shape).rev() {
+        *out = stride;
+        stride = stride
+            .checked_mul(dim as usize)
+            .ok_or("B2ND shape too large")?;
+    }
+    Ok(strides)
+}
+
 /// Byte offset of an item at multi-index `starts + idx` in a row-major buffer
 /// with the given byte strides.
 fn dense_offset(starts: &[usize], idx: &[usize], strides: &[usize]) -> Result<usize, &'static str> {
@@ -5379,12 +5415,12 @@ fn dense_region_required_len(
     if extents.is_empty() {
         return Ok(typesize);
     }
-    let strides = byte_strides_i64(shape, typesize)?;
-    let last_idx: Vec<usize> = extents
-        .iter()
-        .map(|&extent| extent.checked_sub(1).ok_or("Invalid B2ND slice bounds"))
-        .collect::<Result<_, _>>()?;
-    dense_offset(&vec![0; extents.len()], &last_idx, &strides)?
+    let strides = byte_strides_array(shape, typesize)?;
+    let mut last_idx = [0; B2ND_MAX_DIM];
+    for (last, &extent) in last_idx.iter_mut().zip(extents) {
+        *last = extent.checked_sub(1).ok_or("Invalid B2ND slice bounds")?;
+    }
+    dense_offset(&[0; B2ND_MAX_DIM], &last_idx, &strides)?
         .checked_add(typesize)
         .ok_or("B2ND dense offset overflow")
 }
@@ -5424,9 +5460,9 @@ pub fn copy_buffer2(
         return Err("Invalid B2ND shape");
     }
 
-    let mut extents = Vec::with_capacity(ndim);
-    let mut src_start_usize = Vec::with_capacity(ndim);
-    let mut dst_start_usize = Vec::with_capacity(ndim);
+    let mut extents = [0usize; B2ND_MAX_DIM];
+    let mut src_start_usize = [0usize; B2ND_MAX_DIM];
+    let mut dst_start_usize = [0usize; B2ND_MAX_DIM];
     for dim in 0..ndim {
         let start = src_start[dim];
         let stop = src_stop[dim];
@@ -5447,23 +5483,24 @@ pub fn copy_buffer2(
         {
             return Err("Invalid B2ND slice bounds");
         }
-        extents.push(extent);
-        src_start_usize.push(usize::try_from(start).map_err(|_| "Invalid B2ND slice bounds")?);
-        dst_start_usize
-            .push(usize::try_from(dst_start_dim).map_err(|_| "Invalid B2ND slice bounds")?);
+        extents[dim] = extent;
+        src_start_usize[dim] = usize::try_from(start).map_err(|_| "Invalid B2ND slice bounds")?;
+        dst_start_usize[dim] =
+            usize::try_from(dst_start_dim).map_err(|_| "Invalid B2ND slice bounds")?;
     }
+    let extents = &extents[..ndim];
 
-    let src_required = dense_region_required_len(src_pad_shape, &extents, itemsize)?;
-    let dst_required = dense_region_required_len(dst_pad_shape, &extents, itemsize)?;
+    let src_required = dense_region_required_len(src_pad_shape, extents, itemsize)?;
+    let dst_required = dense_region_required_len(dst_pad_shape, extents, itemsize)?;
     let src_origin = dense_offset(
         &src_start_usize,
-        &vec![0; ndim],
-        &byte_strides_i64(src_pad_shape, itemsize)?,
+        &[0; B2ND_MAX_DIM],
+        &byte_strides_array(src_pad_shape, itemsize)?,
     )?;
     let dst_origin = dense_offset(
         &dst_start_usize,
-        &vec![0; ndim],
-        &byte_strides_i64(dst_pad_shape, itemsize)?,
+        &[0; B2ND_MAX_DIM],
+        &byte_strides_array(dst_pad_shape, itemsize)?,
     )?;
     if src_origin
         .checked_add(src_required)
@@ -5479,14 +5516,14 @@ pub fn copy_buffer2(
         src,
         DenseRegion {
             shape: src_pad_shape,
-            start: &src_start_usize,
+            start: &src_start_usize[..ndim],
         },
         dst,
         DenseRegion {
             shape: dst_pad_shape,
-            start: &dst_start_usize,
+            start: &dst_start_usize[..ndim],
         },
-        &extents,
+        extents,
         itemsize,
     )
 }
@@ -5632,15 +5669,15 @@ fn copy_dense_region(
     {
         return Err("B2ND dense copy rank mismatch");
     }
-    let src_strides = byte_strides_i64(src_region.shape, typesize)?;
-    let dst_strides = byte_strides_i64(dst_region.shape, typesize)?;
+    let src_strides = byte_strides_array(src_region.shape, typesize)?;
+    let dst_strides = byte_strides_array(dst_region.shape, typesize)?;
     // Items are contiguous along the last axis in both buffers.
     let (row, outer) = match extents.split_last() {
         Some((&items, outer)) => (items, outer),
         None => (1, extents),
     };
     let row_nbytes = row.checked_mul(typesize).ok_or("B2ND copy overflow")?;
-    let mut idx = vec![0usize; extents.len()];
+    let mut idx = [0usize; B2ND_MAX_DIM];
     for _ in 0..product_usize(outer)? {
         let src_pos = dense_offset(src_region.start, &idx, &src_strides)?;
         let dst_pos = dense_offset(dst_region.start, &idx, &dst_strides)?;
@@ -11348,6 +11385,114 @@ mod tests {
             array.schunk.compressed_chunk_bytes(1).unwrap(),
             saved_tail.as_slice()
         );
+    }
+
+    /// Chunks of 2x2 items in a grid of the given shape.
+    fn array_of_small_chunks(rows: i64, cols: i64) -> B2ndArray {
+        let shape = vec![2 * rows, 2 * cols];
+        let meta = B2ndMeta::new(shape, vec![2, 2], vec![1, 2], "|u1", 0).unwrap();
+        let data: Vec<u8> = (0..4 * rows * cols).map(|i| i as u8).collect();
+        let cparams = CParams {
+            typesize: 1,
+            ..Default::default()
+        };
+        B2ndArray::from_dense_buffer(meta, &data, cparams, DParams::default()).unwrap()
+    }
+
+    #[test]
+    fn test_b2nd_resize_of_an_inner_axis_does_not_look_at_other_chunks() {
+        // Of the 5 columns, the one that goes, if any. The last chunk is looked at too.
+        for (cols, start, deleted) in [(4, 4, Some(2)), (4, 8, Some(4)), (6, 4, None)] {
+            let mut array = array_of_small_chunks(6, 5);
+            let mut places = Vec::new();
+            for (idx, chunk) in array.schunk.chunks.iter_mut().enumerate() {
+                if deleted == Some(idx % 5) {
+                    continue;
+                }
+                if idx < 28 {
+                    // Looking at it gives an error.
+                    chunk.truncate(3);
+                }
+                places.push(chunk.as_ptr());
+            }
+            array
+                .resize_with_start(vec![12, 2 * cols], Some(&[0, start]))
+                .unwrap();
+            assert_eq!(array.schunk.nbytes, 6 * cols * 4);
+            let chunks = array.schunk.chunks.iter().enumerate();
+            let kept = chunks.filter(|(idx, _)| deleted.is_some() || idx % 6 != 2);
+            assert!(kept.map(|(_, chunk)| chunk.as_ptr()).eq(places));
+        }
+    }
+
+    #[test]
+    fn test_b2nd_random_resizes_keep_the_totals_right() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |limit: i64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 8) as i64 % limit
+        };
+        for _ in 0..40 {
+            let mut array = array_of_small_chunks(1 + below(6), 1 + below(6));
+            for _ in 0..12 {
+                let mut shape = array.shape().to_vec();
+                let axis = below(2) as usize;
+                let old = shape[axis];
+                shape[axis] = match below(3) {
+                    0 => below(14),
+                    1 => old + 2 * below(4),
+                    _ => (old - 2 * below(4)).max(0),
+                };
+                // Anywhere, if whole chunks come or go there.
+                let delta = (shape[axis] - old).abs();
+                let last = old.min(shape[axis]) / 2;
+                let mut start = [0, 0];
+                start[axis] = 2 * below(last + 1);
+                let is_whole = old % 2 == 0 && delta % 2 == 0 && shape[axis] > 0 && old > 0;
+                let start = (is_whole && delta > 0).then_some(&start[..]);
+                array.resize_with_start(shape.clone(), start).unwrap();
+
+                let schunk = &array.schunk;
+                let cbytes: usize = schunk.chunks.iter().map(Vec::len).sum();
+                let count = (shape[0] + 1) / 2 * ((shape[1] + 1) / 2);
+                assert_eq!(schunk.nchunks(), count);
+                assert_eq!((schunk.nbytes, schunk.cbytes), (4 * count, cbytes as i64));
+                let data = array.to_dense_buffer().unwrap();
+                let frame = array.to_contiguous_frame();
+                let reopened =
+                    B2ndArray::from_schunk(Schunk::from_contiguous_frame(&frame).unwrap());
+                assert_eq!(reopened.unwrap().to_dense_buffer().unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
+    fn test_b2nd_resize_to_the_same_shape_does_nothing() {
+        let mut array = array_of_small_chunks(3, 3);
+        for chunk in &mut array.schunk.chunks {
+            chunk.truncate(3);
+        }
+        array.resize(vec![6, 6]).unwrap();
+        array.resize_with_start(vec![6, 6], Some(&[2, 0])).unwrap();
+        assert!(array.resize(vec![6, 6, 1]).is_err());
+
+        // A file is not written again.
+        let dir = tempfile::tempdir().unwrap();
+        for sparse in [false, true] {
+            let path = dir.path().join(format!("{sparse}"));
+            let source = array_of_small_chunks(3, 3);
+            match sparse {
+                true => source.schunk.write_sparse_frame_dir(&path).unwrap(),
+                false => source.schunk.to_file(path.to_str().unwrap()).unwrap(),
+            }
+            let modified = || std::fs::metadata(&path).unwrap().modified().unwrap();
+            let before = modified();
+            let mut array = B2ndArray::open(&path).unwrap();
+            array.resize(vec![6, 6]).unwrap();
+            assert_eq!(modified(), before);
+        }
     }
 
     #[test]

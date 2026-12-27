@@ -3,7 +3,7 @@
 
 use blosc2_pure_rs::b2nd::{B2ndArray, B2ndMeta};
 use blosc2_pure_rs::compress::{decompress, CContext, CParams, DParams, PostfilterParams};
-use blosc2_pure_rs::constants::{BLOSC_LZ4, BLOSC_ZLIB};
+use blosc2_pure_rs::constants::{BLOSC_LZ4, BLOSC_SHUFFLE, BLOSC_TRUNC_PREC, BLOSC_ZLIB};
 use blosc2_pure_rs::header::ChunkHeader;
 use blosc2_pure_rs::schunk::Schunk;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -335,4 +335,36 @@ fn zfp_does_not_copy_the_dtype_for_every_block() {
     assert!(mb < 30, "create: {mb} MB");
     let (_, mb) = allocated_mb(|| array.to_dense_buffer().unwrap());
     assert!(mb < 30, "read: {mb} MB");
+}
+
+/// Like C with a context, compressing many chunks with one thread uses the same buffers.
+#[test]
+fn compressing_with_one_thread_reuses_its_buffers() {
+    let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    let data: Vec<u8> = (0..64u32 << 10)
+        .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+        .collect();
+    let mut dest = vec![0; data.len() + 32];
+    for filters in [
+        [0; 6],
+        [0, 0, 0, 0, 0, BLOSC_SHUFFLE],
+        [0, 0, 0, 0, BLOSC_TRUNC_PREC, BLOSC_SHUFFLE],
+    ] {
+        let context = CContext::new(CParams {
+            compcode: BLOSC_LZ4,
+            filters,
+            filters_meta: [0, 0, 0, 0, 10, 0],
+            ..cparams(4)
+        });
+        context.compress_into(&data, &mut dest).unwrap();
+        let total = || ALLOCATED.load(Ordering::Relaxed) + ZEROED.load(Ordering::Relaxed);
+        let before = total();
+        for _ in 0..100 {
+            context.compress_into(&data, &mut dest).unwrap();
+        }
+        let per_call = (total() - before) / 100;
+        // The chunk is put together in a new buffer, and LZ4 has a table for every stream.
+        let limit = data.len() + 4 * 16 * 1024 + 1024;
+        assert!(per_call < limit, "{filters:?}: {per_call} bytes");
+    }
 }
