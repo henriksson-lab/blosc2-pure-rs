@@ -82,8 +82,9 @@ fn lock_thread_pools(cache: &Mutex<ThreadPools>) -> MutexGuard<'_, ThreadPools> 
 /// Drop the cached thread pools and the buffers that the calling thread keeps.
 pub(crate) fn free_cached_resources() {
     lock_thread_pools(&THREAD_POOLS).clear();
-    DECOMPRESS_SCRATCH.take();
-    COMPRESS_SCRATCH.take();
+    // They are gone already if this is called while the thread ends.
+    let _ = DECOMPRESS_SCRATCH.try_with(RefCell::take);
+    let _ = COMPRESS_SCRATCH.try_with(RefCell::take);
 }
 
 /// Look up the pool with `nthreads` threads and mark it as the most recently used one.
@@ -14372,6 +14373,40 @@ pub(crate) mod tests {
         let counts: Vec<i16> = lock_thread_pools(&cache).iter().map(|p| p.0).collect();
         assert_eq!(counts, [7, 8, 2, 9]);
         assert_eq!(counts.len(), MAX_CACHED_THREAD_POOLS);
+    }
+
+    #[test]
+    fn test_free_cached_resources_works_while_a_thread_ends() {
+        static OUTCOMES: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        struct FreeOnDrop;
+        impl Drop for FreeOnDrop {
+            fn drop(&mut self) {
+                // Caught, since a panic in here would end the whole process.
+                let result = std::panic::catch_unwind(free_cached_resources);
+                OUTCOMES.lock().unwrap().push(result.is_ok());
+            }
+        }
+        thread_local! {
+            static GUARD: FreeOnDrop = const { FreeOnDrop };
+        }
+        fn use_buffers() {
+            let data = noisy_bytes(4096);
+            let chunk = compress(&data, &CParams::default()).unwrap();
+            assert!(decompress(&chunk).unwrap() == data);
+        }
+        // Thread-local values can be dropped in either order.
+        for guard_first in [true, false] {
+            std::thread::spawn(move || {
+                if guard_first {
+                    GUARD.with(|_| ());
+                }
+                use_buffers();
+                GUARD.with(|_| ());
+            })
+            .join()
+            .unwrap();
+        }
+        assert_eq!(*OUTCOMES.lock().unwrap(), [true, true]);
     }
 
     #[test]
