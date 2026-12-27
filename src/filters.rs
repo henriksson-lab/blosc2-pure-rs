@@ -2570,18 +2570,19 @@ mod simd {
                     ymm[k * 2 + 1] = arch::_mm256_unpackhi_epi8(prev[k], prev[k + 8]);
                 }
             }
+            // Taken once: a second call would invalidate the first pointer.
+            let dest_ptr = dest.as_mut_ptr();
             for (k, reg) in ymm.iter().enumerate() {
                 // SAFETY: the writes end before `src.len() <= dest.len()`, see above.
                 unsafe {
                     if UNDO {
                         arch::_mm256_storeu2_m128i(
-                            dest.as_mut_ptr().add(in_element(k + 16)) as *mut _,
-                            dest.as_mut_ptr().add(in_element(k)) as *mut _,
+                            dest_ptr.add(in_element(k + 16)) as *mut _,
+                            dest_ptr.add(in_element(k)) as *mut _,
                             *reg,
                         );
                     } else {
-                        let start = dest.as_mut_ptr().add(in_plane(k));
-                        arch::_mm256_storeu_si256(start as *mut _, *reg);
+                        arch::_mm256_storeu_si256(dest_ptr.add(in_plane(k)) as *mut _, *reg);
                     }
                 }
             }

@@ -1473,7 +1473,8 @@ const UNKNOWN_CHUNK_SIZE: &str =
 /// when it is used, and the others can still be read. Opening takes a look at every
 /// chunk if they have different sizes or VL-blocks, if some share their bytes, or if
 /// the last one is smaller and either a special one that is not stored or, after C
-/// reordered the chunks, not the smaller one.
+/// reordered the chunks, not the smaller one. If the file of a chunk in a sparse frame
+/// was replaced by another chunk of the same uncompressed size, that may go unnoticed.
 ///
 /// After an operation that failed, C can leave a frame whose header describes
 /// fewer chunks than the file holds. Like C, readers then show what the header
@@ -1552,7 +1553,8 @@ impl LazySchunk {
     ///
     /// The first call may have to read the header of every chunk. Those that cannot be
     /// read or do not fit in the frame get a [`LazyChunkRef::cbytes`] of 0; reading
-    /// such a chunk tells the reason.
+    /// such a chunk tells the reason. The result is kept, also for clones, so a size of
+    /// 0 stays even if the chunk can be read later.
     pub fn chunk_refs(&self) -> &[LazyChunkRef] {
         let chunks = match &self.chunks {
             LazyChunks::Listed(chunks) => return chunks,

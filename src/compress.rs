@@ -79,8 +79,11 @@ fn lock_thread_pools(cache: &Mutex<ThreadPools>) -> MutexGuard<'_, ThreadPools> 
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Drop the cached thread pools and the buffers that the calling thread keeps.
 pub(crate) fn free_cached_resources() {
     lock_thread_pools(&THREAD_POOLS).clear();
+    DECOMPRESS_SCRATCH.take();
+    COMPRESS_SCRATCH.take();
 }
 
 /// Look up the pool with `nthreads` threads and mark it as the most recently used one.
@@ -131,7 +134,10 @@ fn usable_nthreads(requested: i16) -> i16 {
     if requested <= 1 || rayon::current_thread_index().is_some() {
         return 1;
     }
-    let available = std::thread::available_parallelism().map_or(usize::MAX, usize::from);
+    // Asking the system reads several files on Linux, which takes longer than a small chunk.
+    static AVAILABLE: OnceLock<usize> = OnceLock::new();
+    let available = *AVAILABLE
+        .get_or_init(|| std::thread::available_parallelism().map_or(usize::MAX, usize::from));
     requested.min(available.min(i16::MAX as usize) as i16)
 }
 
@@ -867,6 +873,9 @@ pub struct CParams {
     /// Output typesize reported to `prefilter`. `0` means use the input typesize.
     pub prefilter_output_typesize: i32,
     /// Whether the prefilter output may be discarded when the callback returns non-zero.
+    ///
+    /// A callback, like a registered filter, has to write its whole output. Bytes that it
+    /// leaves out have no particular value, and can depend on the number of threads.
     pub prefilter_output_is_disposable: bool,
 }
 
@@ -11142,6 +11151,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Miri can be too slow for the second thread to show up.
     fn test_delta_chunks_are_decoded_by_several_threads() {
         static TIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
         fn postfilter(params: &mut PostfilterParams<'_>) -> i32 {

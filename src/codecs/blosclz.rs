@@ -11,7 +11,7 @@
 //! (16-bit distance, length encoded as a chain of 255-extension bytes).
 //!
 //! The encoder uses a small (≤ 16 KiB) hash table to find matches, performs
-//! a quick *entropy probe* (see [`get_cratio_with_htab`]) to bail out on
+//! a quick *entropy probe* (see `get_cratio_with_htab`) to bail out on
 //! incompressible input, and uses SIMD-accelerated match scanners on x86
 //! when available.
 
