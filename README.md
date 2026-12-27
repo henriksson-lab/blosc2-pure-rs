@@ -43,7 +43,9 @@ Blosc2 is a block-oriented compressor optimized for binary data such as numerica
 ## Current Limitations
 
 - B2ND arrays have up to 16 dimensions, as in C-Blosc2. Array operations are tested against a simple dense model rather than by a port of every C-Blosc2 B2ND test.
-- Changes to a `Schunk` or `B2ndArray` opened from a file or a sparse directory are written back at once. `LazySchunk` is read-only.
+- Changes to a `Schunk` or `B2ndArray` opened from a file or a sparse directory are written back at once. Appending to a file writes only what is new, except for the first time after opening it; every other change writes the whole file again. `LazySchunk` is read-only.
+- In a sparse directory, only new and changed chunks and the index file are written on Unix. An updated chunk gets a new chunk ID, so a `LazySchunk` that was opened before can still read the chunks that did not change, and gives an error for the others. On other systems this is only so for appended chunks; every other change writes the whole directory again.
+- Processes that change the same sparse directory use a lock on its index file (Unix only). A change gives an error if another process holds it for about 10 seconds. Without support for locks the whole directory is written. Some network file systems only lock out processes on the same machine. C-Blosc2 and older versions of this crate do not know the lock, so they must not change a directory at the same time.
 - NDMEAN cannot restore blocks that are smaller than its cell in the first dimension and larger in a later one. C-Blosc2 writes such arrays but cannot read them; here writing them is an error, unless no chunk needs the filter for reading.
 - As in C-Blosc2, writing gives an error for NDCELL with elements over 255 bytes, and for NDMEAN with elements that are not 4 or 8 bytes.
 - Views with added dimensions change the block shape that plugins see. Such views of ZFP arrays, and of some NDCELL and NDMEAN arrays, give errors when read; those of NDLZ arrays can be read but usually not written. C-Blosc2 gives wrong data for some ZFP views.

@@ -119,7 +119,7 @@ fn appends_only_write_what_is_new() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame");
         let (mut schunk, mut chunks) = create(&path, sparse);
-        // The first one replaces the frame, to know exactly what is in it.
+        // The first one replaces a contiguous frame, to know exactly what is in it.
         chunks.push(noise(2, CHUNK));
         schunk.append_buffer(chunks.last().unwrap()).unwrap();
         check(&schunk, &path, 0, &chunks);
@@ -919,7 +919,7 @@ fn lazy_frames_notice_that_they_were_rewritten() {
         for (idx, change) in changes.iter().enumerate() {
             let path = dir.path().join(format!("frame{sparse}{idx}"));
             let (mut schunk, mut chunks) = create(&path, sparse);
-            // The first append after opening writes all of the frame.
+            // The first append after opening writes all of a contiguous frame.
             chunks.push(noise(3, CHUNK));
             schunk.append_buffer(&chunks[2]).unwrap();
             let lazy = Schunk::open_lazy_frame(&path).unwrap();
@@ -949,6 +949,15 @@ fn lazy_frames_notice_that_they_were_rewritten() {
             let lazy = Schunk::open_lazy_frame(&path).unwrap();
             let mut handle = Schunk::open(path.to_str().unwrap()).unwrap();
             change(&mut handle);
+            if sparse {
+                // Changed in place: only the updated chunk is gone.
+                match lazy.decompress_chunk(0) {
+                    Ok(data) => assert!(idx != 2 && data == chunks[0]),
+                    Err(err) => assert!(idx == 2 && err.contains("rewritten"), "{err}"),
+                }
+                assert_eq!(lazy.decompress_chunk(2).unwrap(), chunks[2]);
+                save(&handle);
+            }
             // The inodes of replaced files and directories may be used again.
             for _ in 0..20 {
                 for err in [
@@ -1055,7 +1064,7 @@ fn replaced_frames_keep_their_permissions() {
 static DURING_OPEN: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> = std::sync::Mutex::new(None);
 
 /// Appending keeps the chunk files, so whoever is opening the frame can go on. Only
-/// a new directory makes it start again.
+/// chunks that are gone make it start again.
 #[test]
 fn sparse_frames_can_be_opened_during_endless_appends() {
     use blosc2_pure_rs::codecs::register_codec;
@@ -1086,7 +1095,6 @@ fn sparse_frames_can_be_opened_during_endless_appends() {
             let content = (step as u32).to_le_bytes();
             schunk.update_metalayer("fixed", &content).unwrap();
         }),
-        // Every new directory may get the inode of the one before the last.
         (false, |schunk, step| {
             for seed in [50, 51] {
                 let data = noise(seed + 2 * step as u64, CHUNK);
@@ -1109,7 +1117,6 @@ fn sparse_frames_can_be_opened_during_endless_appends() {
         schunk
             .add_vlmetalayer_with_cparams("vl", &b"contents".repeat(1000), codec)
             .unwrap();
-        // The first one after opening writes all of the frame.
         schunk.append_buffer(&noise(3, CHUNK)).unwrap();
         let before = schunk.decompress_all().unwrap();
         let (calls, handle) = (Arc::new(AtomicUsize::new(0)), schunk.copy_schunk());

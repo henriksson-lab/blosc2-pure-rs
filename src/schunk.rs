@@ -43,6 +43,19 @@ use std::time::{Duration, Instant};
 /// VL-metalayers. It always admits one VL-metalayer of the maximum size.
 const MAX_OPEN_EXPANSION: usize = i32::MAX as usize;
 
+/// Set in the offset of a chunk that a change puts into a sparse frame, until it is
+/// written. The other bits are the ID for a new directory. The present one gets another
+/// file for this chunk, also if the old one seems to have the same content.
+const NEW_SPARSE_CHUNK: u64 = 1 << 62;
+
+/// The offset without the [`NEW_SPARSE_CHUNK`] mark.
+fn unmarked_sparse_offset(offset: u64) -> u64 {
+    match frame::special_type_from_offset(offset) {
+        Some(_) => offset,
+        None => offset & !NEW_SPARSE_CHUNK,
+    }
+}
+
 /// Chooses offsets for chunks that one change puts into a sparse frame.
 #[derive(Default)]
 struct SparseChunkIds {
@@ -53,6 +66,7 @@ struct SparseChunkIds {
 impl SparseChunkIds {
     /// Offset for a new chunk, or for one that replaces the chunk at `old_offset`.
     /// `offsets` are the present ones, and must include the IDs from earlier calls.
+    /// IDs are marked with [`NEW_SPARSE_CHUNK`].
     fn offset_for_chunk(
         &mut self,
         offsets: &[u64],
@@ -64,20 +78,22 @@ impl SparseChunkIds {
         if let Some(special) = frame::special_offset_for_chunk(chunk, 1) {
             return Some(special);
         }
-        if old_offset.is_some_and(|offset| frame::special_type_from_offset(offset).is_none()) {
-            return old_offset;
+        let is_id = |offset: &u64| frame::special_type_from_offset(*offset).is_none();
+        if let Some(old_id) = old_offset.filter(is_id) {
+            return Some(old_id | NEW_SPARSE_CHUNK);
         }
         let id = match self.next {
             Some(id) => id,
             None => offsets
                 .iter()
                 .copied()
-                .filter(|&offset| frame::special_type_from_offset(offset).is_none())
+                .filter(is_id)
+                .map(unmarked_sparse_offset)
                 .max()
                 .map_or(Some(0), |max_id| max_id.checked_add(1))?,
         };
         self.next = Some(id.checked_add(1)?);
-        Some(id)
+        Some(id | NEW_SPARSE_CHUNK)
     }
 }
 
@@ -224,7 +240,8 @@ pub struct Schunk {
     regular_nbytes: usize,
     /// The file that the attached frame was last written to.
     attached_file: Option<FileIdentity>,
-    /// Set while chunks can be added to the attached frame without rewriting it.
+    /// Set while the attached frame can be changed without rewriting it: chunks can be
+    /// added to a contiguous one, and any changes made to a sparse one.
     append_state: Option<AppendState>,
 }
 
@@ -759,7 +776,7 @@ pub(crate) struct FileIdentity {
 
 /// Counts what this process writes to frame files, by inode. Files that share a
 /// counter only cause frames to be written as a whole more often.
-static FRAME_FILE_WRITES: [AtomicUsize; 4096] = [const { AtomicUsize::new(0) }; 4096];
+static FRAME_FILE_WRITES: [AtomicUsize; 1 << 16] = [const { AtomicUsize::new(0) }; 1 << 16];
 
 impl FileIdentity {
     fn of(metadata: &std::fs::Metadata) -> Option<Self> {
@@ -790,8 +807,22 @@ impl FileIdentity {
         })
     }
 
+    /// Whether the file at `path` is still this one, with the same content. Writes that
+    /// may have been to another file do not count.
+    fn is_at(&self, path: &Path) -> bool {
+        let now = std::fs::metadata(path).ok().and_then(|m| Self::of(&m));
+        now.is_some_and(|now| {
+            now.file == self.file
+                && now.created == self.created
+                && now.len == self.len
+                && now.modified == self.modified
+        })
+    }
+
     fn writes_to(inode: u64) -> &'static AtomicUsize {
-        &FRAME_FILE_WRITES[(inode % FRAME_FILE_WRITES.len() as u64) as usize]
+        // File systems number files in groups, so many inodes only differ by a power of 2.
+        let scattered = inode.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        &FRAME_FILE_WRITES[(scattered >> 48) as usize]
     }
 }
 
@@ -819,9 +850,11 @@ impl Drop for FrameWatch {
     }
 }
 
-/// Tells whether a frame is still in the place where it was. Appending to it in
-/// place keeps the contiguous file or the sparse directory, and all chunks in it
-/// stay where they are; everything else that this crate does puts a new one there.
+/// Tells whether a frame is still in the place where it was. Changing it in place
+/// keeps the contiguous file or the sparse directory. All chunks in a file stay where
+/// they are then. A directory can lose chunk files, but never gets one with a chunk ID
+/// that was used before, see [`frame::change_sframe`]. Everything else that this crate
+/// does puts a new file or directory there.
 #[derive(Clone, Debug)]
 struct FrameVersion {
     watch: Arc<FrameWatch>,
@@ -896,7 +929,8 @@ fn inode_of(metadata: &std::fs::Metadata) -> (u64, u64) {
     }
 }
 
-/// The attached frame as this schunk last wrote it, see [`Schunk::append_in_place`].
+/// The attached frame as this schunk last wrote it, or read it if it is a sparse one,
+/// see [`Schunk::append_in_place`] and [`frame::change_sframe`].
 #[derive(Debug)]
 struct AppendState {
     frame: AttachedFrame,
@@ -906,8 +940,11 @@ struct AppendState {
     tail: Vec<u8>,
     offsets: Vec<u64>,
     data_cbytes: u64,
+    /// The frame was only read so far. Files that are missing since then are noticed at
+    /// the first change, as this does not look at all of them each time.
+    is_only_read: bool,
     /// Fingerprints of the chunks, which are public and may be edited any time.
-    fingerprints: Vec<u64>,
+    fingerprints: Vec<Fingerprint>,
 }
 
 /// Fixed-size metalayers, variable-length ones and the compressed latter.
@@ -917,34 +954,105 @@ type FrameMetadata = (
     Vec<Option<EncodedVlMetalayer>>,
 );
 
-/// Hash for noticing edited chunks. Every step is a bijection of its state, so a
-/// change of a single word is always found.
-fn chunk_fingerprint(chunk: &[u8]) -> u64 {
-    const MUL: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mix = |state: u64, word: [u8; 8]| {
-        (state ^ u64::from_le_bytes(word))
-            .wrapping_mul(MUL)
-            .rotate_left(29)
+/// How long to wait while another process changes the same sparse frame. This includes
+/// the time that other threads of this process wait for it.
+const SFRAME_LOCK_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// A brief change by another process does not give an error, even if other threads took
+/// all of that time.
+const SFRAME_LOCK_MIN_TIMEOUT: Duration = Duration::from_millis(100);
+const SFRAME_LOCKED: &str = "Another process keeps the sparse frame locked";
+
+fn sframe_write_error(err: std::io::Error) -> &'static str {
+    match err.kind() {
+        std::io::ErrorKind::TimedOut => SFRAME_LOCKED,
+        _ => "Failed to write attached frame",
+    }
+}
+
+/// Hash for noticing edited chunks, see [`chunk_fingerprint`].
+type Fingerprint = [u64; 2];
+
+/// Random numbers for [`chunk_fingerprint`], other ones in every process.
+struct FingerprintKeys {
+    /// One for each word of a block.
+    words: [u64; FINGERPRINT_BLOCK / 8],
+    /// Where the polynomials are evaluated.
+    points: Fingerprint,
+}
+
+/// Bytes that [`chunk_fingerprint`] first reduces to 16.
+const FINGERPRINT_BLOCK: usize = 1024;
+
+impl FingerprintKeys {
+    fn get() -> &'static Self {
+        static KEYS: std::sync::OnceLock<FingerprintKeys> = std::sync::OnceLock::new();
+        KEYS.get_or_init(|| {
+            use std::hash::BuildHasher;
+            // The only source of random numbers in the standard library.
+            let random = std::collections::hash_map::RandomState::new();
+            Self {
+                words: std::array::from_fn(|idx| random.hash_one(idx)),
+                points: std::array::from_fn(|idx| random.hash_one((idx, "point")) >> 4),
+            }
+        })
+    }
+
+    /// The hash NH of UMAC and VMAC. For any two different blocks of the same size,
+    /// at most one of 2^64 choices of the keys gives the same result.
+    #[inline(always)]
+    fn hash_block(&self, block: &[u8]) -> u128 {
+        let word = |at: usize| u64::from_le_bytes(block[at..at + 8].try_into().unwrap());
+        let mut sum = 0u128;
+        let mut at = 0;
+        // Without `zip`, which is not inlined in builds without LTO.
+        while at + 16 <= block.len() {
+            let left = word(at).wrapping_add(self.words[at / 8]);
+            let right = word(at + 8).wrapping_add(self.words[at / 8 + 1]);
+            sum = sum.wrapping_add(u128::from(left) * u128::from(right));
+            at += 16;
+        }
+        sum
+    }
+}
+
+/// Hash for noticing chunks that were edited directly. It is never stored.
+///
+/// The hashes of all blocks are the coefficients of a polynomial modulo the prime
+/// 2^61 - 1, which is evaluated at two random points. So no edit goes unnoticed for more
+/// than a tiny part of the keys, about one of 2^64, whatever is edited.
+fn chunk_fingerprint(chunk: &[u8]) -> Fingerprint {
+    #[cfg(test)]
+    if SAME_FINGERPRINTS.get() {
+        return [0; 2];
+    }
+    const PRIME: u64 = (1 << 61) - 1;
+    let keys = FingerprintKeys::get();
+    // Chunks of other lengths give polynomials with another first coefficient.
+    let mut hash = [chunk.len() as u64; 2];
+    let mut add = |block_hash: u128| {
+        const PART: u64 = (1 << 43) - 1;
+        let low = block_hash as u64;
+        let middle = (block_hash >> 43) as u64;
+        let high = (block_hash >> 86) as u64;
+        for coefficient in [low & PART, middle & PART, high] {
+            for (hash, point) in hash.iter_mut().zip(keys.points) {
+                let product = u128::from(*hash) * u128::from(point) + u128::from(coefficient);
+                let sum = (product as u64 & PRIME) + (product >> 61) as u64;
+                *hash = if sum >= PRIME { sum - PRIME } else { sum };
+            }
+        }
     };
-    let mut lanes = [1u64, 2, 3, 4];
-    let mut blocks = chunk.chunks_exact(32);
+    let mut blocks = chunk.chunks_exact(FINGERPRINT_BLOCK);
     for block in &mut blocks {
-        // Without `zip`, which is not inlined in builds without LTO (6 times slower).
-        let word = |at: usize| block[at..at + 8].try_into().unwrap();
-        lanes[0] = mix(lanes[0], word(0));
-        lanes[1] = mix(lanes[1], word(8));
-        lanes[2] = mix(lanes[2], word(16));
-        lanes[3] = mix(lanes[3], word(24));
+        add(keys.hash_block(block));
     }
-    let mut hash = chunk.len() as u64;
-    for word in blocks.remainder().chunks(8) {
-        let mut padded = [0u8; 8];
-        padded[..word.len()].copy_from_slice(word);
-        hash = mix(hash, padded);
+    let rest = blocks.remainder();
+    if !rest.is_empty() {
+        let mut padded = [0u8; FINGERPRINT_BLOCK];
+        padded[..rest.len()].copy_from_slice(rest);
+        add(keys.hash_block(&padded[..rest.len().next_multiple_of(16)]));
     }
-    lanes
-        .iter()
-        .fold(hash, |hash, lane| mix(hash, lane.to_le_bytes()))
+    hash
 }
 
 /// Locks for contiguous frame files, chosen by inode. Whoever changes a file in
@@ -1138,9 +1246,33 @@ fn wait_for_sframe_dir(path: &Path, err: &std::io::Error) -> bool {
 thread_local! {
     /// Counts how often this thread looked for the old version of a sparse frame.
     static SFRAME_BACKUP_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Makes all chunks look the same to [`chunk_fingerprint`] on this thread.
+    static SAME_FINGERPRINTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Acts like a file system that does not rename directories with open files.
+    static REFUSE_LOCKED_MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Called after each step of [`frame::publish_sframe_change`], and of replacing a
+    /// sparse frame, on this thread.
+    static AFTER_SFRAME_STEP: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> =
+        const { std::cell::RefCell::new(None) };
     /// Called before this thread opens a chunk file of a sparse frame.
     static BEFORE_SFRAME_CHUNK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Wait until no other thread changes the sparse frame. Returns also how long another
+/// process may be waited for after that.
+fn lock_sframe_writers(slot: usize) -> (MutexGuard<'static, ()>, Duration) {
+    let start = Instant::now();
+    let guard = lock_recovering(&SFRAME_WRITERS[slot]);
+    let left = SFRAME_LOCK_TIMEOUT.saturating_sub(start.elapsed());
+    (guard, left.max(SFRAME_LOCK_MIN_TIMEOUT))
+}
+
+/// Tell a test that `step` of a change of a sparse frame is done.
+fn after_sframe_step(step: &str) {
+    #[cfg(test)]
+    AFTER_SFRAME_STEP.with_borrow_mut(|hook| hook.as_mut().map(|hook| hook(step)));
+    let _ = step;
 }
 
 /// Open a chunk file of a sparse frame, and return its length too. Another process may
@@ -1516,6 +1648,8 @@ pub struct LazySchunk {
     sframe: bool,
     /// Index of the locks of a sparse frame.
     sframe_slot: usize,
+    /// The index file that a sparse frame was read from.
+    sframe_index: Option<FileIdentity>,
     version: FrameVersion,
 }
 
@@ -1801,6 +1935,16 @@ impl LazySchunk {
                 return Err(FRAME_REWRITTEN.into());
             }
             Err(_) => {}
+        }
+        // A change in place removes the files of chunks that are not used any more.
+        if matches!(&file, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+            let index_path = self.path.join("chunks.b2frame");
+            if self
+                .sframe_index
+                .is_some_and(|index| !index.is_at(&index_path))
+            {
+                return Err(FRAME_REWRITTEN.into());
+            }
         }
         file.map(|(file, _)| file)
             .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))
@@ -3610,7 +3754,9 @@ impl Schunk {
     pub fn delete_chunk_c(&mut self, nchunk: i64) -> i64 {
         match self.delete_chunk(nchunk) {
             Ok(nchunks) => nchunks,
-            Err("Failed to write attached frame") => i64::from(BLOSC2_ERROR_CHUNK_UPDATE),
+            Err("Failed to write attached frame" | SFRAME_LOCKED) => {
+                i64::from(BLOSC2_ERROR_CHUNK_UPDATE)
+            }
             Err(_) => -1,
         }
     }
@@ -3864,7 +4010,7 @@ impl Schunk {
         }
         staged.frame_offsets =
             offsets.and_then(|offsets| frame::normalized_sparse_offsets(&staged, &offsets));
-        staged.persist_attached_frame()?;
+        staged.persist_attached_frame(self.append_state.as_ref())?;
 
         self.metalayers = std::mem::take(&mut staged.metalayers);
         self.adopt_staged_chunk_state(staged);
@@ -5149,7 +5295,7 @@ impl Schunk {
             validate_attached_frame_append(check)?;
         }
         self.persist_view_chunks(&staged.chunks)?;
-        staged.persist_attached_frame()?;
+        staged.persist_attached_frame(self.append_state.as_ref())?;
         self.adopt_staged_chunk_state(staged);
         Ok(())
     }
@@ -5394,7 +5540,7 @@ impl Schunk {
         self.counted_chunks = staged.counted_chunks;
         self.regular_nbytes = staged.regular_nbytes;
         self.attached_file = staged.attached_file;
-        self.append_state = None;
+        self.append_state = staged.append_state;
     }
 
     /// Add `new` chunks, and put `metadata` in place, by writing only what is new
@@ -5413,6 +5559,8 @@ impl Schunk {
         let Some(state) = self.append_state.take() else {
             return Ok(false);
         };
+        // It may still tell which files of a sparse frame can stay.
+        let is_sparse = state.frame.storage == FrameStorage::Sparse;
         let is_unchanged = self.attached_frame.as_ref() == Some(&state.frame)
             && self.storage == state.frame.storage
             && self.view_parent_frame.is_none()
@@ -5424,13 +5572,14 @@ impl Schunk {
                 .zip(&state.fingerprints)
                 .all(|(chunk, &fingerprint)| chunk_fingerprint(chunk) == fingerprint);
         if !is_unchanged {
+            self.append_state = is_sparse.then_some(state);
             return Ok(false);
         }
 
         let old_len = self.chunks.len();
         self.chunks.append(new);
         self.swap_metadata(&mut metadata);
-        match self.write_appended_chunks(state, old_len) {
+        match self.write_appended_chunks(&state, old_len) {
             Ok(Some(state)) => {
                 let header = &state.header;
                 self.nbytes = i64::from_be_bytes(header[30..38].try_into().unwrap());
@@ -5450,6 +5599,7 @@ impl Schunk {
             unwritten => {
                 new.extend(self.chunks.drain(old_len..));
                 self.swap_metadata(&mut metadata);
+                self.append_state = is_sparse.then_some(state);
                 unwritten.map(|_| false)
             }
         }
@@ -5467,7 +5617,7 @@ impl Schunk {
     /// new chunks from `old_len` on already. Returns the state after the change.
     fn write_appended_chunks(
         &self,
-        mut state: AppendState,
+        state: &AppendState,
         old_len: usize,
     ) -> Result<Option<AppendState>, &'static str> {
         // The chunk size must stay the same, or the old chunks may have to be
@@ -5496,7 +5646,7 @@ impl Schunk {
             .filter(|&&offset| frame::special_type_from_offset(offset).is_none())
             .max()
             .map_or(0, |max_id| max_id + 1);
-        let mut offsets = std::mem::take(&mut state.offsets);
+        let mut offsets = state.offsets.clone();
         let mut data_cbytes = state.data_cbytes;
         let mut data = Vec::new();
         for chunk in &self.chunks[old_len..] {
@@ -5520,8 +5670,8 @@ impl Schunk {
             return Ok(None);
         }
         let written = match sparse {
-            true => frame::append_to_sframe(
-                &state,
+            true => frame::publish_sframe_change(
+                state,
                 offsets[old_len..]
                     .iter()
                     .filter(|&&offset| frame::special_type_from_offset(offset).is_none())
@@ -5529,21 +5679,32 @@ impl Schunk {
                     .zip(&data),
                 &header,
                 &tail,
+                &[],
+                match state.is_only_read {
+                    true => state
+                        .offsets
+                        .iter()
+                        .filter(|&&offset| frame::special_type_from_offset(offset).is_none())
+                        .copied()
+                        .collect(),
+                    false => std::collections::HashSet::new(),
+                },
             ),
-            false => append_to_contiguous_frame(&state, &data, &header, &tail),
+            false => append_to_contiguous_frame(state, &data, &header, &tail),
         };
-        let Some(file) = written.map_err(|_| "Failed to write attached frame")? else {
+        let Some(file) = written.map_err(sframe_write_error)? else {
             return Ok(None);
         };
-        let mut fingerprints = state.fingerprints;
+        let mut fingerprints = state.fingerprints.clone();
         fingerprints.extend(self.chunks[old_len..].iter().map(|c| chunk_fingerprint(c)));
         Ok(Some(AppendState {
-            frame: state.frame,
+            frame: state.frame.clone(),
             file,
             header,
             tail,
             offsets,
             data_cbytes,
+            is_only_read: false,
             fingerprints,
         }))
     }
@@ -5551,7 +5712,9 @@ impl Schunk {
     /// Let the next [`Self::append_in_place`] add to the attached frame, which
     /// was just written with the present chunks and metadata.
     fn remember_for_append(&mut self) {
-        self.append_state = self.new_append_state();
+        if self.append_state.is_none() {
+            self.append_state = self.new_append_state();
+        }
     }
 
     fn new_append_state(&self) -> Option<AppendState> {
@@ -5584,6 +5747,7 @@ impl Schunk {
             tail,
             offsets,
             data_cbytes,
+            is_only_read: false,
             fingerprints: self.chunks.iter().map(|c| chunk_fingerprint(c)).collect(),
         })
     }
@@ -5604,7 +5768,7 @@ impl Schunk {
         staged.frame_offsets = persistent_offsets
             .and_then(|offsets| frame::normalized_sparse_offsets(&staged, &offsets));
         self.persist_view_chunks(&staged.chunks)?;
-        staged.persist_attached_frame()?;
+        staged.persist_attached_frame(self.append_state.as_ref())?;
         self.adopt_staged_chunk_state(staged);
         Ok(())
     }
@@ -6098,7 +6262,13 @@ impl Schunk {
         if parent.active_chunks_len() != chunks.len() {
             return Err("The frame of the viewed array has another number of chunks");
         }
-        let offsets = parent.frame_offsets.clone();
+        let mut offsets = parent.frame_offsets.clone();
+        for (idx, offset) in offsets.iter_mut().flatten().enumerate() {
+            let is_same = parent.chunks.get(idx) == chunks.get(idx);
+            if !is_same && frame::special_type_from_offset(*offset).is_none() {
+                *offset |= NEW_SPARSE_CHUNK;
+            }
+        }
         let (chunksize, variable_chunks) = (parent.chunksize, parent.variable_chunks);
         parent.commit_chunk_state_with_offsets_preserving_chunksize(
             chunks.to_vec(),
@@ -6108,10 +6278,29 @@ impl Schunk {
         )
     }
 
-    fn persist_attached_frame(&mut self) -> Result<(), &'static str> {
+    /// Write the attached frame. `old` is what may be known about the present one.
+    fn persist_attached_frame(&mut self, old: Option<&AppendState>) -> Result<(), &'static str> {
+        let unmark = |offsets: &mut Vec<u64>| {
+            for offset in offsets {
+                *offset = unmarked_sparse_offset(*offset);
+            }
+        };
         let Some(attached) = self.attached_frame.clone() else {
+            self.frame_offsets.as_mut().map(unmark);
             return Ok(());
         };
+        if let Some(old) = old.filter(|_| attached.storage == FrameStorage::Sparse) {
+            let changed = frame::change_sframe(old, self).map_err(sframe_write_error)?;
+            if let Some(state) = changed {
+                self.attached_frame_len = Some((state.header.len() + state.tail.len()) as i64);
+                self.attached_file = Some(state.file);
+                self.frame_offsets = Some(state.offsets.clone());
+                self.storage = attached.storage;
+                self.cbytes = state.data_cbytes as i64;
+                self.append_state = Some(state);
+                return Ok(());
+            }
+        }
         match attached.storage {
             FrameStorage::Contiguous => {
                 let (frame_len, file) = self
@@ -6122,11 +6311,13 @@ impl Schunk {
                 self.frame_offsets = None;
             }
             FrameStorage::Sparse => {
+                // All chunks get new files.
+                self.frame_offsets.as_mut().map(unmark);
                 // As the writer does, so that they stay equal to those in the frame.
                 self.frame_offsets = Some(frame::sparse_offsets(self));
                 let (index_len, file) = self
                     .write_attached_sparse_frame_at(&attached.path, attached.offset)
-                    .map_err(|_| "Failed to write attached frame")?;
+                    .map_err(sframe_write_error)?;
                 self.attached_frame_len = Some(index_len);
                 self.attached_file = file;
             }
@@ -6134,6 +6325,9 @@ impl Schunk {
         self.storage = attached.storage;
         self.cbytes = frame::frame_data_cbytes(self);
         self.attached_frame = Some(attached);
+        if self.storage == FrameStorage::Sparse {
+            self.append_state = self.new_append_state();
+        }
         Ok(())
     }
 
@@ -6394,7 +6588,7 @@ impl Schunk {
         staged.vlmetalayer_encoded = vlmetalayer_encoded.clone();
         staged.storage = self.storage;
         staged.attached_frame = Some(attached_frame);
-        staged.persist_attached_frame()?;
+        staged.persist_attached_frame(self.append_state.as_ref())?;
 
         self.metalayers = metalayers;
         self.vlmetalayers = vlmetalayers;
@@ -6411,7 +6605,7 @@ impl Schunk {
         self.attached_frame_len = staged.attached_frame_len;
         self.attached_frame = staged.attached_frame;
         self.attached_file = staged.attached_file;
-        self.append_state = None;
+        self.append_state = staged.append_state;
         if is_appending {
             self.remember_for_append();
         }
@@ -7743,6 +7937,7 @@ fn schunk_chunk_mutation_error_code(err: &str, operation_error: i32) -> i32 {
         | "Cannot append after a short frame tail chunk"
         | "Cannot append two short chunks to frame"
         | "Failed to write attached frame"
+        | SFRAME_LOCKED
         | "Sparse frame chunk ID overflow" => operation_error,
         "Chunk truncated" | "Chunk size does not match header" => BLOSC2_ERROR_INVALID_HEADER,
         _ => schunk_error_code(err),
@@ -8357,10 +8552,10 @@ pub mod frame {
     /// Write a sparse frame directory with c-blosc2-compatible chunk files.
     pub fn write_sframe_dir(schunk: &Schunk, path: &Path) -> std::io::Result<()> {
         let path = &resolve_sframe_dir(path);
-        let _change = lock_recovering(&SFRAME_WRITERS[sframe_slot(path)]);
+        let (_change, timeout) = lock_sframe_writers(sframe_slot(path));
         let staging = SframeStagingDir::new(path)?;
         write_sframe_dir_contents(schunk, staging.path())?;
-        staging.publish(path).map(|_| ())
+        staging.publish(path, timeout).map(|_| ())
     }
 
     pub(crate) fn write_sframe_dir_at(
@@ -8372,7 +8567,7 @@ pub mod frame {
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         let path = &resolve_sframe_dir(path);
         let index_path = path.join("chunks.b2frame");
-        let _change = lock_recovering(&SFRAME_WRITERS[sframe_slot(path)]);
+        let (_change, timeout) = lock_sframe_writers(sframe_slot(path));
         // What surrounds the old frame in the index file.
         let surroundings = {
             if offset == 0 && !index_path.try_exists()? {
@@ -8401,7 +8596,7 @@ pub mod frame {
                 std::fs::write(&staged_index, index)?;
             }
         }
-        let identity = staging.publish(path)?;
+        let identity = staging.publish(path, timeout)?;
         let index_len = i64::try_from(index_len).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -8411,21 +8606,142 @@ pub mod frame {
         Ok((index_len, identity))
     }
 
+    /// Turn the sparse frame described by `old` into one of `schunk` by writing only the
+    /// chunks that are not in it, and the index file. Returns its new state, or `None`,
+    /// without any change, if the whole directory has to be written.
+    ///
+    /// This needs a lock against other processes, see [`lock_sframe_index`], and is only done
+    /// on Unix. Elsewhere chunks can only be appended without writing everything.
+    ///
+    /// Chunks that were changed have to be marked with [`NEW_SPARSE_CHUNK`]. Only those
+    /// that were edited directly are found by their [`chunk_fingerprint`].
+    ///
+    /// Chunk files are never overwritten: a new chunk gets a new ID, also in place of
+    /// another one. As the largest ID never gets smaller, none is used a second time as
+    /// long as the directory exists. So a reader with an old index gets the right chunk
+    /// or none, even in another process.
+    pub(super) fn change_sframe(
+        old: &AppendState,
+        schunk: &Schunk,
+    ) -> std::io::Result<Option<AppendState>> {
+        let wanted = schunk.frame_offsets.as_ref();
+        let Some(wanted) = wanted.filter(|ids| ids.len() == schunk.chunks.len()) else {
+            return Ok(None);
+        };
+        let is_attached = schunk.attached_frame.as_ref() == Some(&old.frame);
+        if cfg!(not(unix))
+            || !is_attached
+            || old.frame.storage != FrameStorage::Sparse
+            || !has_data(schunk)
+        {
+            return Ok(None);
+        }
+        validate_for_frame(schunk)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+
+        let special_typesize = special_offset_typesize(schunk, derive_frame_chunksize(schunk));
+        let stored = old.offsets.iter().zip(&old.fingerprints);
+        // Chunks that keep their file are taken out.
+        let mut unused: std::collections::HashMap<u64, Fingerprint> = stored
+            .filter(|(&offset, _)| special_type_from_offset(offset).is_none())
+            .map(|(&id, &fingerprint)| (id, fingerprint))
+            .collect();
+        let old_max = unused.keys().copied().max();
+        let mut new_ids = old_max.map_or(0, |id| id + 1)..=u64::from(u32::MAX);
+
+        let mut offsets = Vec::with_capacity(schunk.chunks.len());
+        let mut fingerprints = Vec::with_capacity(schunk.chunks.len());
+        let mut new_chunks = Vec::new();
+        let mut data_cbytes = 0u64;
+        let mut kept = std::collections::HashSet::new();
+        // Index and size of the smallest chunk that keeps its file.
+        let mut smallest: Option<(usize, usize)> = None;
+        for (idx, (chunk, id)) in schunk.chunks.iter().zip(wanted).enumerate() {
+            let fingerprint = chunk_fingerprint(chunk);
+            fingerprints.push(fingerprint);
+            if let Some(special) = special_offset_for_chunk(chunk, special_typesize) {
+                offsets.push(special);
+                continue;
+            }
+            let is_marked = id & NEW_SPARSE_CHUNK != 0;
+            if !is_marked && unused.get(id) == Some(&fingerprint) {
+                unused.remove(id);
+                let len = stored_frame_chunk_len(chunk, special_typesize);
+                data_cbytes += len as u64;
+                if smallest.is_none_or(|(_, smallest)| len < smallest) {
+                    smallest = Some((idx, len));
+                }
+                offsets.push(*id);
+                kept.insert(*id);
+                continue;
+            }
+            let stored = stored_frame_chunk(chunk, special_typesize)?;
+            let (Some(stored), Some(id)) = (stored, new_ids.next()) else {
+                return Ok(None);
+            };
+            data_cbytes += stored.len() as u64;
+            offsets.push(id);
+            new_chunks.push((id, stored));
+        }
+        if new_chunks.is_empty() && old_max.is_some_and(|max| unused.contains_key(&max)) {
+            // Without a new chunk, the largest ID would be free for another one later.
+            // Moving any chunk keeps it from being used again.
+            let (Some((idx, _)), Some(id)) = (smallest, new_ids.next()) else {
+                return Ok(None);
+            };
+            let Some(stored) = stored_frame_chunk(&schunk.chunks[idx], special_typesize)? else {
+                return Ok(None);
+            };
+            unused.insert(offsets[idx], fingerprints[idx]);
+            offsets[idx] = id;
+            new_chunks.push((id, stored));
+        }
+
+        let (header, tail) = header_and_tail(schunk, &offsets, data_cbytes, true);
+        let new_chunks = new_chunks.iter().map(|(id, chunk)| (*id, chunk));
+        let removed: Vec<u64> = unused.into_keys().collect();
+        let file = publish_sframe_change(old, new_chunks, &header, &tail, &removed, kept)?;
+        Ok(file.map(|file| AppendState {
+            frame: old.frame.clone(),
+            file,
+            header,
+            tail,
+            offsets,
+            data_cbytes,
+            is_only_read: false,
+            fingerprints,
+        }))
+    }
+
     /// Add chunk files to the sparse frame described by `state`, then replace its
-    /// index file. Returns the identity of that file, or `None`, without any
+    /// index file, and then remove the chunk files `removed`. There is a complete frame
+    /// at any time. Returns the identity of the index file, or `None`, without any
     /// change, if the frame is not exactly as `state` says. After an error there
-    /// are no new files.
-    pub(super) fn append_to_sframe<'a>(
+    /// are no new files. Files that cannot be removed do not matter.
+    ///
+    /// Nothing is changed either if a file of the chunk IDs `kept` is missing. Their lengths
+    /// are not compared, which would take longer than all the rest. Files that no
+    /// index refers to, left there by a crash, stay until all of the frame is written. They
+    /// could belong to a change by C or an older version, which do not know the lock.
+    pub(super) fn publish_sframe_change<'a>(
         state: &AppendState,
         chunks: impl Iterator<Item = (u64, &'a Cow<'a, [u8]>)>,
         header: &[u8],
         tail: &[u8],
+        removed: &[u64],
+        mut kept: std::collections::HashSet<u64>,
     ) -> std::io::Result<Option<FileIdentity>> {
         let dir = &state.frame.path;
         let index_path = dir.join("chunks.b2frame");
         // Nobody may replace the directory meanwhile.
         let slot = sframe_slot(dir);
-        let _change = lock_recovering(&SFRAME_WRITERS[slot]);
+        let (_change, timeout) = lock_sframe_writers(slot);
+        // Without a lock, two processes could remove files that the other one needs. Other
+        // systems only get here for chunks that are appended.
+        let index_lock = lock_sframe_index(&index_path, Instant::now() + timeout)?;
+        if cfg!(unix) && !matches!(index_lock, SframeLock::Locked(_)) {
+            return Ok(None);
+        }
         let _lock = lock_sframe_for_writing(slot);
         let unchanged = state.frame.offset == 0
             && std::fs::symlink_metadata(&index_path)
@@ -8435,6 +8751,16 @@ pub mod frame {
             });
         if !unchanged {
             return Ok(None);
+        }
+        if !kept.is_empty() {
+            for entry in std::fs::read_dir(dir)? {
+                if let Some(id) = sframe_chunk_id(&entry?.file_name()) {
+                    kept.remove(&id);
+                }
+            }
+            if !kept.is_empty() {
+                return Ok(None);
+            }
         }
 
         let mut options = std::fs::OpenOptions::new();
@@ -8453,33 +8779,133 @@ pub mod frame {
                 #[cfg(unix)]
                 let _ = file.set_permissions(permissions.clone());
                 file.write_all(data)?;
+                after_sframe_step("chunk");
             }
             let (staging, mut file) = ContiguousFrameStagingFile::create(&index_path)?;
             file.write_all(header)?;
             file.write_all(tail)?;
-            drop(file);
+            if !removed.is_empty() {
+                // The old one is not at its place any more while files are removed.
+                #[cfg(unix)]
+                file.try_lock()
+                    .map_err(|_| std::io::ErrorKind::Unsupported)?;
+            }
+            after_sframe_step("new index");
             let identity = staging.publish(&index_path)?;
-            Ok(Some(identity.unwrap_or(state.file)))
+            Ok(Some((identity.unwrap_or(state.file), file)))
         };
         let result: std::io::Result<_> = write();
+        if result.is_ok() {
+            after_sframe_step("index");
+            for &id in removed {
+                if let Ok(path) = sframe_chunk_path_for_id(dir, id) {
+                    let _ = std::fs::remove_file(path);
+                    after_sframe_step("removed");
+                }
+            }
+        }
         if result.is_err() {
             for path in &added {
                 let _ = std::fs::remove_file(path);
             }
         }
         match result {
-            // Somebody else's file has the name of a new chunk, or the directory is
-            // read-only. Replacing the directory may still work.
+            // Somebody else's file has the name of a new chunk, the directory is read-only,
+            // or there are no locks. Replacing the directory may still work.
             Err(err)
                 if matches!(
                     err.kind(),
-                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                    std::io::ErrorKind::AlreadyExists
+                        | std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::Unsupported
                 ) =>
             {
                 Ok(None)
             }
-            result => result,
+            // This also unlocks the file.
+            result => result.map(|written| written.map(|(identity, _)| identity)),
         }
+    }
+
+    /// What [`lock_sframe_index`] found.
+    enum SframeLock {
+        /// Nobody else changes or replaces the frame until this file is closed.
+        Locked(std::fs::File),
+        /// The file system or the operating system has no locks, so nobody changes the
+        /// frame in place. Or we may not open the file, and others who may are not noticed.
+        Unsupported,
+        /// There is something else in place of the file, such as a FIFO.
+        NotAFile,
+        /// There is no index file, and maybe no directory.
+        Missing,
+    }
+
+    /// Keep other processes from changing a sparse frame in place, or from replacing its
+    /// directory meanwhile. C does not know this lock, nor do older versions of this crate.
+    /// Some network file systems only lock out processes on the same machine.
+    ///
+    /// If somebody else holds the lock until `deadline`, the error is `TimedOut`.
+    fn lock_sframe_index(index_path: &Path, deadline: Instant) -> std::io::Result<SframeLock> {
+        use std::io::ErrorKind;
+        // Elsewhere the lock would be in the way of readers, and of replacing the file.
+        while cfg!(unix) {
+            // Opening a FIFO would wait.
+            match std::fs::metadata(index_path) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => return Ok(SframeLock::NotAFile),
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => break,
+                // A link that leads nowhere is there, too.
+                Err(_) if std::fs::symlink_metadata(index_path).is_ok_and(|m| !m.is_file()) => {
+                    return Ok(SframeLock::NotAFile);
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(SframeLock::Missing),
+                Err(err) => return Err(err),
+            }
+            match open_for_locking(index_path) {
+                Ok(file) => match file.try_lock() {
+                    Ok(()) => {
+                        let now = std::fs::metadata(index_path);
+                        let is_same = now.is_ok_and(|now| {
+                            file.metadata()
+                                .is_ok_and(|m| inode_of(&m) == inode_of(&now))
+                        });
+                        if is_same {
+                            return Ok(SframeLock::Locked(file));
+                        }
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {}
+                    Err(std::fs::TryLockError::Error(err)) => {
+                        if err.kind() != ErrorKind::Interrupted {
+                            break;
+                        }
+                    }
+                },
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => break,
+                // It is looked for again.
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                // Such as too many open files. Others may well have a lock.
+                Err(err) => return Err(err),
+            }
+            wait_for_sframe_change(deadline)?;
+        }
+        Ok(SframeLock::Unsupported)
+    }
+
+    fn open_for_locking(path: &Path) -> std::io::Result<std::fs::File> {
+        // Network file systems need a file that is open for writing.
+        let mut options = std::fs::OpenOptions::new();
+        let file = options.read(true).write(true).open(path);
+        file.or_else(|_| std::fs::File::open(path))
+    }
+
+    /// Before looking again at what another process changes.
+    fn wait_for_sframe_change(deadline: Instant) -> std::io::Result<()> {
+        if Instant::now() > deadline {
+            let kind = std::io::ErrorKind::TimedOut;
+            return Err(std::io::Error::new(kind, SFRAME_LOCKED));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        Ok(())
     }
 
     fn write_sframe_dir_contents(schunk: &Schunk, path: &Path) -> std::io::Result<()> {
@@ -8544,13 +8970,14 @@ pub mod frame {
 
     /// Whether `name` is a file name used inside sparse frame directories.
     fn is_sframe_file_name(name: &std::ffi::OsStr) -> bool {
-        let Some(name) = name.to_str() else {
-            return false;
-        };
-        name == "chunks.b2frame"
-            || name
-                .strip_suffix(".chunk")
-                .is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        name == "chunks.b2frame" || sframe_chunk_id(name).is_some()
+    }
+
+    /// The ID of a chunk file.
+    fn sframe_chunk_id(name: &std::ffi::OsStr) -> Option<u64> {
+        let id = name.to_str()?.strip_suffix(".chunk")?;
+        let is_id = id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit());
+        u64::from_str_radix(id, 16).ok().filter(|_| is_id)
     }
 
     /// Refuse to replace a directory that does not hold a sparse frame.
@@ -8695,57 +9122,197 @@ pub mod frame {
         }
 
         /// Put the directory in place. Returns the identity of its index file.
-        fn publish(mut self, target: &Path) -> std::io::Result<Option<FileIdentity>> {
-            #[cfg(unix)]
-            self.take_file_permissions(target)?;
-            let _lock = lock_sframe_for_writing(sframe_slot(target));
+        ///
+        /// Another process may be changing the present frame in place. It finds all files
+        /// by their paths, so it would change or remove those of the new one. Therefore a
+        /// frame is only moved away with its lock, or if there are no locks at all.
+        /// An error leaves the present one there if somebody has the lock for too long.
+        fn publish(
+            mut self,
+            target: &Path,
+            timeout: Duration,
+        ) -> std::io::Result<Option<FileIdentity>> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let lock = lock_sframe_index(&target.join("chunks.b2frame"), deadline)?;
+                after_sframe_step("looked for index");
+                let published = match lock {
+                    SframeLock::Missing => self.put_in_free_place(target)?,
+                    lock => self.replace(target, lock)?,
+                };
+                if let Some(identity) = published {
+                    self.cleanup = false;
+                    return Ok(identity);
+                }
+                wait_for_sframe_change(deadline)?;
+            }
+        }
+
+        /// Make lazy handles notice that this is another frame.
+        fn new_identity(&self) -> std::io::Result<Option<FileIdentity>> {
             let index = std::fs::metadata(self.path.join("chunks.b2frame"))?;
             let identity = FileIdentity::of_written(&index);
             FrameVersion::publish(&std::fs::metadata(&self.path)?);
-            if !target.exists() {
-                std::fs::rename(&self.path, target)?;
-                self.cleanup = false;
-                return Ok(identity);
-            }
+            Ok(identity)
+        }
 
-            ensure_replaceable_sframe_dir(target)?;
+        /// Put the directory in place if there is none, or an empty one. Returns `None` if
+        /// there is a frame now.
+        fn put_in_free_place(
+            &self,
+            target: &Path,
+        ) -> std::io::Result<Option<Option<FileIdentity>>> {
+            use std::io::ErrorKind;
+            let _lock = lock_sframe_for_writing(sframe_slot(target));
+            if let Ok(metadata) = std::fs::metadata(target) {
+                let _ = std::fs::set_permissions(&self.path, metadata.permissions());
+            }
+            let identity = self.new_identity()?;
+            // This never replaces a directory with anything in it.
+            match std::fs::rename(&self.path, target) {
+                Ok(()) => return Ok(Some(identity)),
+                Err(err) => match err.kind() {
+                    ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists => {}
+                    _ => return Err(err),
+                },
+            }
+            match ensure_replaceable_sframe_dir(target) {
+                Err(err) if err.kind() != ErrorKind::NotFound => {
+                    // Directories of frames always come with their index file.
+                    let index = std::fs::symlink_metadata(target.join("chunks.b2frame"));
+                    index.map(|_| None).map_err(|_| err)
+                }
+                _ => Ok(None),
+            }
+        }
+
+        /// Put the directory in the place of another one. Returns `None` if that one is
+        /// still there and has to be locked first.
+        fn replace(
+            &self,
+            target: &Path,
+            lock: SframeLock,
+        ) -> std::io::Result<Option<Option<FileIdentity>>> {
+            #[cfg(unix)]
+            self.take_file_permissions(target)?;
+            let _lock = lock_sframe_for_writing(sframe_slot(target));
+            let identity = self.new_identity()?;
+            let has_no_locks = matches!(lock, SframeLock::Unsupported);
+            if has_no_locks && !target.exists() {
+                std::fs::rename(&self.path, target)?;
+                return Ok(Some(identity));
+            }
+            if !matches!(lock, SframeLock::Locked(_)) {
+                ensure_replaceable_sframe_dir(target)?;
+            }
             if let Ok(metadata) = std::fs::metadata(target) {
                 let _ = std::fs::set_permissions(&self.path, metadata.permissions());
             }
             // An empty directory is replaced at once. So a backup is never empty, and no
             // other process can put its own one in the place of it.
             #[cfg(unix)]
-            if std::fs::rename(&self.path, target).is_ok() {
-                self.cleanup = false;
-                return Ok(identity);
+            if has_no_locks && std::fs::rename(&self.path, target).is_ok() {
+                return Ok(Some(identity));
             }
-            let backup = Self::move_to_backup(target)?;
-            let published = std::fs::rename(&self.path, target).and_then(|()| {
+
+            // Nobody else may use the new frame before it is certain that it stays.
+            let mut new_lock = open_for_locking(&self.path.join("chunks.b2frame"))
+                .ok()
+                .filter(|file| cfg!(unix) && file.try_lock().is_ok());
+
+            let mut old_lock = None;
+            let moved = match lock {
+                SframeLock::Unsupported => Some(Self::move_to_backup(target)?),
+                SframeLock::Locked(file) => match Self::move_locked_to_backup(target) {
+                    Ok(backup) => {
+                        old_lock = Some(file);
+                        Some(backup)
+                    }
+                    // Some file systems do not rename a directory with an open file.
+                    Err(_) => {
+                        drop(file);
+                        after_sframe_step("unlocked");
+                        // Who has the lock now had it before the directory was moved, and
+                        // goes on using the path. Others find out that it is gone.
+                        Self::move_to_backup_if(target, |index| {
+                            open_for_locking(index).is_ok_and(|file| file.try_lock().is_ok())
+                        })?
+                    }
+                },
+                // Frames are only changed in place if the index is a file.
+                SframeLock::NotAFile | SframeLock::Missing => {
+                    Self::move_to_backup_if(target, |index| {
+                        !std::fs::metadata(index).is_ok_and(|metadata| metadata.is_file())
+                    })?
+                }
+            };
+            let Some(backup) = moved else {
+                return Ok(None);
+            };
+            let mut renamed = std::fs::rename(&self.path, target);
+            if renamed.is_err() && new_lock.take().is_some() {
+                renamed = std::fs::rename(&self.path, target);
+            }
+            let published = renamed.and_then(|()| {
+                after_sframe_step("directory");
                 move_foreign_entries(&backup, target).inspect_err(|_| {
                     let _ = std::fs::rename(target, &self.path);
                 })
             });
+            drop(new_lock);
             match published {
                 Ok(()) => {
                     // The new frame is in place and stays there. Leftovers of the
                     // old one are harmless, so a failed cleanup is not an error.
-                    self.cleanup = false;
+                    // Some file systems do not remove a file that is open. It is not closed
+                    // earlier, as there is no directory between the two renames.
+                    drop(old_lock);
                     remove_sframe_dir(&backup);
-                    Ok(identity)
+                    Ok(Some(identity))
                 }
                 Err(err) => {
-                    let rollback = std::fs::rename(&backup, target);
-                    if let Err(rollback_err) = rollback {
-                        return Err(std::io::Error::new(
-                            err.kind(),
-                            format!(
-                                "failed to publish sparse frame: {err}; failed to restore previous frame: {rollback_err}"
-                            ),
-                        ));
-                    }
+                    Self::move_back(&backup, target, &err)?;
                     Err(err)
                 }
             }
+        }
+
+        /// Undo [`Self::move_to_backup`] because of `err`.
+        fn move_back(backup: &Path, target: &Path, err: &std::io::Error) -> std::io::Result<()> {
+            // This never replaces a directory with anything in it either.
+            std::fs::rename(backup, target).map_err(|rollback_err| {
+                std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to publish sparse frame: {err}; failed to restore previous frame: {rollback_err}"
+                    ),
+                )
+            })
+        }
+
+        /// Move the old directory out of the way without its lock, and back again if
+        /// `is_unused` tells from the path of its index file there that somebody may be
+        /// changing it in place. Meanwhile there is no directory, which only gives that
+        /// process an error, unless a third one puts a new directory there just then.
+        fn move_to_backup_if(
+            target: &Path,
+            is_unused: impl FnOnce(&Path) -> bool,
+        ) -> std::io::Result<Option<PathBuf>> {
+            let backup = Self::move_to_backup(target)?;
+            if is_unused(&backup.join("chunks.b2frame")) {
+                return Ok(Some(backup));
+            }
+            let err = std::io::Error::new(std::io::ErrorKind::TimedOut, SFRAME_LOCKED);
+            Self::move_back(&backup, target, &err)?;
+            Ok(None)
+        }
+
+        fn move_locked_to_backup(target: &Path) -> std::io::Result<PathBuf> {
+            #[cfg(test)]
+            if REFUSE_LOCKED_MOVES.get() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Self::move_to_backup(target)
         }
 
         /// Move the old directory out of the way, to the first name that is free.
@@ -8846,6 +9413,7 @@ pub mod frame {
     /// one: even if the chunks are equal, C would change or delete all of them with
     /// one. Special offsets are only valid for chunks that are not stored. Returns
     /// `None` when the IDs cannot be reused and the caller has to number from zero.
+    /// Marks with [`NEW_SPARSE_CHUNK`] are kept, and added to IDs that are chosen here.
     pub(super) fn normalized_sparse_offsets(schunk: &Schunk, offsets: &[u64]) -> Option<Vec<u64>> {
         if schunk.storage != FrameStorage::Sparse || offsets.len() != schunk.chunks.len() {
             return None;
@@ -8854,6 +9422,7 @@ pub mod frame {
         let mut next_id = offsets
             .iter()
             .filter(|&&offset| special_type_from_offset(offset).is_none())
+            .map(|&offset| unmarked_sparse_offset(offset))
             .max()
             .map_or(Some(0), |max_id| max_id.checked_add(1))?;
         let mut used = std::collections::HashSet::with_capacity(offsets.len());
@@ -8861,10 +9430,12 @@ pub mod frame {
         for (chunk, &offset) in schunk.chunks.iter().zip(offsets) {
             if let Some(special) = special_offset_for_chunk(chunk, special_typesize) {
                 normalized.push(special);
-            } else if special_type_from_offset(offset).is_none() && used.insert(offset) {
+            } else if special_type_from_offset(offset).is_none()
+                && used.insert(unmarked_sparse_offset(offset))
+            {
                 normalized.push(offset);
             } else {
-                normalized.push(next_id);
+                normalized.push(next_id | NEW_SPARSE_CHUNK);
                 next_id = next_id.checked_add(1)?;
             }
         }
@@ -8877,7 +9448,8 @@ pub mod frame {
         let kept = schunk
             .frame_offsets
             .as_ref()
-            .and_then(|offsets| normalized_sparse_offsets(schunk, offsets));
+            .and_then(|offsets| normalized_sparse_offsets(schunk, offsets))
+            .map(|ids| ids.into_iter().map(unmarked_sparse_offset).collect());
         kept.unwrap_or_else(|| {
             let special_typesize = special_offset_typesize(schunk, derive_frame_chunksize(schunk));
             let mut ids = 0u64..;
@@ -10352,6 +10924,8 @@ pub mod frame {
         header_size: usize,
         offsets: Vec<u64>,
         offsets_end: usize,
+        /// The file that it was read from.
+        file: Option<FileIdentity>,
         /// What the caller decoded from it.
         decoded: T,
     }
@@ -10423,8 +10997,9 @@ pub mod frame {
     /// Decoding may run user codecs, which can use the frame as well, so there is no
     /// lock meanwhile. `read_chunks` runs with a lock and must not call any. Other
     /// processes do not know the lock. If the directory was replaced in between, all is
-    /// read again. Appending in place only replaces the index file and keeps all chunk
-    /// files, so what was read stays right. Starting again for that might never end.
+    /// read again. A change in place replaces the index file and may remove chunk files,
+    /// but does not change any, so what could be read is right. Starting again for that
+    /// might never end; it is only done if a file is missing.
     fn read_sframe_at<T, U>(
         path: &Path,
         offset: u64,
@@ -10448,7 +11023,8 @@ pub mod frame {
             };
             let index = read_sframe_index_at(path, offset);
             drop(lock);
-            let result = index.and_then(|(bytes, header_size)| {
+            let file = index.as_ref().ok().and_then(|(_, _, file)| *file);
+            let result = index.and_then(|(bytes, header_size, file)| {
                 let (offsets, offsets_end) = parse_sframe_offsets(&bytes, header_size)?;
                 let index = SframeIndex {
                     decoded: decode(&bytes, header_size, offsets_end)?,
@@ -10456,6 +11032,7 @@ pub mod frame {
                     header_size,
                     offsets,
                     offsets_end,
+                    file,
                 };
                 let _lock = lock_sframe_for_reading(slot);
                 if !dir.is_at(path) {
@@ -10466,7 +11043,9 @@ pub mod frame {
             // Errors may come from files of different versions as well.
             let is_same = {
                 let _lock = lock_sframe_for_reading(slot);
-                dir.is_at(path)
+                let index_path = path.join("chunks.b2frame");
+                let is_index_same = || file.is_none_or(|file| file.is_at(&index_path));
+                dir.is_at(path) && (result.is_ok() || is_index_same())
             };
             if is_same {
                 return result;
@@ -10479,15 +11058,19 @@ pub mod frame {
         Err("Sparse frame keeps being replaced".into())
     }
 
-    /// Bytes of the index of a sparse frame, and the size of its header.
-    fn read_sframe_index_at(path: &Path, offset: u64) -> Result<(Vec<u8>, usize), String> {
+    /// Bytes of the index of a sparse frame, the size of its header, and its file.
+    fn read_sframe_index_at(
+        path: &Path,
+        offset: u64,
+    ) -> Result<(Vec<u8>, usize, Option<FileIdentity>), String> {
         let index_path = path.join("chunks.b2frame");
         let mut file = open_frame_file(&index_path)
             .map_err(|e| format!("Failed to read sframe index: {e}"))?;
-        let file_len = file
+        let metadata = file
             .metadata()
-            .map_err(|e| format!("Failed to read sframe index metadata: {e}"))?
-            .len();
+            .map_err(|e| format!("Failed to read sframe index metadata: {e}"))?;
+        let identity = FileIdentity::of(&metadata);
+        let file_len = metadata.len();
         if offset > file_len {
             return Err("Sparse frame offset beyond end of index".into());
         }
@@ -10540,7 +11123,7 @@ pub mod frame {
                 "Failed to read sframe index",
             )?;
         }
-        Ok((full_index, header_size))
+        Ok((full_index, header_size, identity))
     }
 
     /// Chunk IDs and special offsets in the index of a sparse frame, and the end of
@@ -10842,6 +11425,7 @@ pub mod frame {
 
     pub fn read_sframe_dir_at(path: &Path, offset: u64) -> Result<Schunk, String> {
         let read_chunks = |index: SframeIndex<()>, _: &FrameVersion| {
+            after_sframe_step("read index");
             let frame = contiguous_frame_from_sframe_index(
                 &index.bytes,
                 index.header_size,
@@ -10849,17 +11433,69 @@ pub mod frame {
                 index.offsets_end,
                 path,
             )?;
-            Ok((frame, index.offsets, index.bytes.len()))
+            Ok((frame, index))
         };
-        let (frame, mut offsets, index_len) =
-            read_sframe_at(path, offset, |_, _, _| Ok(()), read_chunks)?;
+        let (frame, index) = read_sframe_at(path, offset, |_, _, _| Ok(()), read_chunks)?;
         let mut schunk = read_frame(&frame)?;
+        drop(frame);
         schunk.storage = FrameStorage::Sparse;
+        let index_len = index.bytes.len();
+        // Else there is more in the index file than this frame.
+        if offset == 0 && index.file.is_some_and(|file| file.len == index_len as u64) {
+            schunk.append_state = opened_sframe_state(&schunk, path, &index);
+        }
+        let mut offsets = index.offsets;
         // Without the empty chunks at the end that were left out.
         offsets.truncate(schunk.chunks.len());
         schunk.frame_offsets = Some(offsets);
         schunk.attached_frame_len = i64::try_from(index_len).ok();
         Ok(schunk)
+    }
+
+    /// What [`change_sframe`] has to know about a sparse frame that was just read into
+    /// `schunk`. `None` if it has to be rewritten at the first change, because C or
+    /// somebody else gave several chunks the same file, or it holds no data.
+    fn opened_sframe_state(
+        schunk: &Schunk,
+        path: &Path,
+        index: &SframeIndex<()>,
+    ) -> Option<AppendState> {
+        let is_complete = index.offsets.len() == schunk.chunks.len();
+        if cfg!(not(unix)) || !is_complete || !has_data(schunk) {
+            return None;
+        }
+        let mut used = std::collections::HashSet::with_capacity(index.offsets.len());
+        let mut data_cbytes = 0u64;
+        for (chunk, &offset) in schunk.chunks.iter().zip(&index.offsets) {
+            if special_type_from_offset(offset).is_none() {
+                // C cannot read a special chunk from a file, so that one is replaced too.
+                if !used.insert(offset) || materialized_nbytes(chunk).is_some() {
+                    return None;
+                }
+                data_cbytes += chunk.len() as u64;
+            }
+        }
+        let (header, tail) = index.bytes.split_at(index.header_size);
+        Some(AppendState {
+            frame: AttachedFrame {
+                path: path.to_path_buf(),
+                storage: FrameStorage::Sparse,
+                offset: 0,
+            },
+            file: index.file?,
+            header: header.to_vec(),
+            tail: tail.to_vec(),
+            offsets: index.offsets.clone(),
+            data_cbytes,
+            is_only_read: true,
+            fingerprints: schunk.chunks.iter().map(|c| chunk_fingerprint(c)).collect(),
+        })
+    }
+
+    /// Whether a frame of `schunk` has any chunks, see [`chunkless_view`].
+    fn has_data(schunk: &Schunk) -> bool {
+        let has_data = |chunk: &Vec<u8>| ChunkHeader::read(chunk).map_or(true, |h| h.nbytes != 0);
+        schunk.chunks.iter().any(has_data)
     }
 
     /// Read a sparse frame directory lazily.
@@ -10872,8 +11508,29 @@ pub mod frame {
             path,
             offset,
             parse_sframe_index_metadata,
-            |index, version| read_lazy_sframe_chunks(path, index, version.clone()),
+            |index, version| {
+                // It would only give errors for the chunks that are gone.
+                if !has_sframe_chunks(path, offset, &index) {
+                    return Err(FRAME_REWRITTEN.into());
+                }
+                read_lazy_sframe_chunks(path, index, version.clone())
+            },
         )
+    }
+
+    /// Whether the index file is still the one that was read, or a later one that has all
+    /// of its chunks as well.
+    fn has_sframe_chunks<T>(path: &Path, offset: u64, index: &SframeIndex<T>) -> bool {
+        let index_path = path.join("chunks.b2frame");
+        if index.file.is_none_or(|file| file.is_at(&index_path)) {
+            return true;
+        }
+        let now = read_sframe_index_at(path, offset)
+            .and_then(|(bytes, header_size, _)| parse_sframe_offsets(&bytes, header_size));
+        now.is_ok_and(|(offsets, _)| {
+            let offsets: std::collections::HashSet<u64> = offsets.into_iter().collect();
+            index.offsets.iter().all(|offset| offsets.contains(offset))
+        })
     }
 
     /// The part of [`read_lazy_sframe_dir_at`] that looks at the chunk files.
@@ -10882,7 +11539,7 @@ pub mod frame {
         index: SframeIndex<FrameMetadata>,
         version: FrameVersion,
     ) -> Result<LazySchunk, String> {
-        let (offsets, meta) = (index.offsets, index.decoded);
+        let (offsets, meta, sframe_index) = (index.offsets, index.decoded, index.file);
         let chunk_spec = FrameChunkSpec {
             typesize: meta.cparams.typesize,
         };
@@ -10914,6 +11571,7 @@ pub mod frame {
                     chunks: LazyChunks::OnUse(Arc::new(chunks)),
                     sframe: true,
                     sframe_slot: sframe_slot(path),
+                    sframe_index,
                     version,
                 });
             }
@@ -11045,6 +11703,7 @@ pub mod frame {
             chunks: LazyChunks::Listed(chunks),
             sframe: true,
             sframe_slot: sframe_slot(path),
+            sframe_index,
             version,
         })
     }
@@ -11528,6 +12187,7 @@ pub mod frame {
             },
             sframe: false,
             sframe_slot: 0,
+            sframe_index: None,
             version,
         })
     }
@@ -16602,12 +17262,14 @@ mod tests {
         assert_opened_frame_mutations_persisted(Schunk::open_sparse_frame(&path).unwrap());
         assert!(path.join("chunks.b2frame").is_file());
         let index = std::fs::read(path.join("chunks.b2frame")).unwrap();
-        assert_eq!(frame_offsets_from_bytes(&index, 0), vec![2, 4, 1, 3]);
+        assert_eq!(frame_offsets_from_bytes(&index, 0), vec![2, 4, 5, 3]);
         assert!(!path.join("00000000.chunk").exists());
-        assert!(path.join("00000001.chunk").is_file());
+        // An updated chunk gets a new file.
+        assert!(!path.join("00000001.chunk").exists());
         assert!(path.join("00000002.chunk").is_file());
         assert!(path.join("00000003.chunk").is_file());
         assert!(path.join("00000004.chunk").is_file());
+        assert!(path.join("00000005.chunk").is_file());
     }
 
     #[test]
@@ -16622,12 +17284,14 @@ mod tests {
         assert_opened_frame_mutations_persisted(Schunk::open_sparse_frame(&path).unwrap());
         assert!(path.join("chunks.b2frame").is_file());
         let index = std::fs::read(path.join("chunks.b2frame")).unwrap();
-        assert_eq!(frame_offsets_from_bytes(&index, 0), vec![2, 4, 1, 3]);
+        assert_eq!(frame_offsets_from_bytes(&index, 0), vec![2, 4, 5, 3]);
         assert!(!path.join("00000000.chunk").exists());
-        assert!(path.join("00000001.chunk").is_file());
+        // An updated chunk gets a new file.
+        assert!(!path.join("00000001.chunk").exists());
         assert!(path.join("00000002.chunk").is_file());
         assert!(path.join("00000003.chunk").is_file());
         assert!(path.join("00000004.chunk").is_file());
+        assert!(path.join("00000005.chunk").is_file());
     }
 
     #[test]
@@ -16665,7 +17329,7 @@ mod tests {
     }
 
     #[test]
-    fn test_opened_sparse_set_slice_preserves_regular_chunk_ids() {
+    fn test_opened_sparse_set_slice_gives_changed_chunks_new_ids() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("attached-sparse-set-slice.b2frame");
         let mut schunk = Schunk::new(
@@ -16708,9 +17372,11 @@ mod tests {
         opened.set_slice(12, b"01234567").unwrap();
 
         let index = std::fs::read(path.join("chunks.b2frame")).unwrap();
-        assert_eq!(frame_offsets_from_bytes(&index, 0), vec![3, 7]);
-        assert!(path.join("00000003.chunk").is_file());
-        assert!(path.join("00000007.chunk").is_file());
+        assert_eq!(frame_offsets_from_bytes(&index, 0), vec![8, 9]);
+        assert!(path.join("00000008.chunk").is_file());
+        assert!(path.join("00000009.chunk").is_file());
+        assert!(!path.join("00000003.chunk").exists());
+        assert!(!path.join("00000007.chunk").exists());
         assert!(!path.join("00000000.chunk").exists());
         assert!(!path.join("00000001.chunk").exists());
         assert_eq!(
@@ -20397,15 +21063,16 @@ mod tests {
         let chunk = &schunk.chunks[0];
         let zero = frame::encoded_special_offset(BLOSC2_SPECIAL_ZERO);
         let mut ids = SparseChunkIds::default();
-        assert_eq!(ids.offset_for_chunk(&[zero, 4, 2], chunk, Some(2)), Some(2));
+        let new = |id: u64| Some(id | NEW_SPARSE_CHUNK);
+        assert_eq!(ids.offset_for_chunk(&[zero, 4, 2], chunk, Some(2)), new(2));
         assert_eq!(
             ids.offset_for_chunk(&[zero, 4, 2], chunk, Some(zero)),
-            Some(5)
+            new(5)
         );
-        assert_eq!(ids.offset_for_chunk(&[], chunk, None), Some(6));
+        assert_eq!(ids.offset_for_chunk(&[], chunk, None), new(6));
         assert_eq!(
             SparseChunkIds::default().offset_for_chunk(&[], chunk, None),
-            Some(0)
+            new(0)
         );
     }
 
@@ -20442,7 +21109,6 @@ mod tests {
     }
 
     /// A sparse frame of `len` chunks that are filled with `value`.
-    #[cfg(unix)]
     fn write_filled_sframe(path: &Path, value: u8, len: usize) {
         let mut schunk = Schunk::new(CParams::default(), DParams::default());
         for idx in 0..len {
@@ -20626,6 +21292,508 @@ mod tests {
             // A lazy one only looks at the last chunk.
             let expected = if lazy { 1 } else { 3 };
             assert_eq!((result, calls), (Ok(3), expected));
+        }
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+
+    /// Changes of a sparse frame of four chunks.
+    const SFRAME_CHANGES: [fn(&mut Schunk); 7] = [
+        |schunk| assert!(schunk.update_chunk(1, &mixed_data(400)).is_ok()),
+        |schunk| assert!(schunk.insert_buffer(1, &mixed_data(400)).is_ok()),
+        |schunk| assert!(schunk.delete_chunk(1).is_ok()),
+        |schunk| assert!(schunk.delete_chunk(3).is_ok()),
+        |schunk| assert!(schunk.reorder_chunks(&[3, 1, 0, 2]).is_ok()),
+        |schunk| assert!(schunk.set_slice(350, &mixed_data(500)).is_ok()),
+        |schunk| assert!(schunk.add_vlmetalayer("vl", &mixed_data(400)).is_ok()),
+    ];
+
+    /// Tests that wait for a locked frame. Other frames can have the same mutex, and would
+    /// have less time left.
+    #[cfg(unix)]
+    static SFRAME_LOCK_TESTS: Mutex<()> = Mutex::new(());
+
+    /// Without the lock the change could destroy the frame of another process.
+    #[cfg(unix)]
+    #[test]
+    fn locked_sparse_frames_are_not_changed() {
+        let _alone = lock_recovering(&SFRAME_LOCK_TESTS);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        write_filled_sframe(&path, 1, 4);
+        let mut schunk = Schunk::open_sparse_frame(&path).unwrap();
+        let names = || -> std::collections::BTreeSet<_> {
+            let entries = std::fs::read_dir(&path).unwrap();
+            entries.map(|entry| entry.unwrap().file_name()).collect()
+        };
+        let before = (names(), schunk.decompress_all().unwrap());
+        let lock = std::fs::File::open(path.join("chunks.b2frame")).unwrap();
+        lock.lock().unwrap();
+        for change in SFRAME_CHANGES {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                change(&mut schunk);
+            }));
+            assert!(result.is_err());
+            assert_eq!(names(), before.0);
+            assert_eq!(schunk.decompress_all().unwrap(), before.1);
+        }
+        assert_eq!(schunk.append_buffer(&mixed_data(400)), Err(SFRAME_LOCKED));
+        let start = std::time::Instant::now();
+        assert!(schunk.write_sparse_frame_dir(&path).is_err());
+        assert!(start.elapsed() < 5 * SFRAME_LOCK_TIMEOUT);
+        assert_eq!(names(), before.0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // Somebody who only needs it for a moment is waited for.
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(SFRAME_LOCK_TIMEOUT / 5);
+                drop(lock);
+            });
+            schunk.append_buffer(&mixed_data(400)).unwrap();
+        });
+        let saved = Schunk::open_sparse_frame(&path).unwrap();
+        assert_eq!(saved.nchunks(), 5);
+    }
+
+    /// Calls `action` the first time that this thread gets to `step`.
+    #[cfg(unix)]
+    fn at_sframe_step(step: &'static str, action: impl FnOnce() + 'static) {
+        let mut action = Some(action);
+        AFTER_SFRAME_STEP.set(Some(Box::new(move |now| {
+            if let Some(action) = action.take_if(|_| now == step) {
+                action();
+            }
+        })));
+    }
+
+    /// The lock that another process has while it changes the frame in place.
+    #[cfg(unix)]
+    fn lock_of_other_process(frame: &Path) -> std::fs::File {
+        let file = std::fs::File::open(frame.join("chunks.b2frame")).unwrap();
+        file.try_lock().unwrap();
+        file
+    }
+
+    /// Between looking for the lock and moving the directory, another frame can get there,
+    /// which somebody is changing. It must not be replaced before that is done.
+    #[cfg(unix)]
+    #[test]
+    fn sparse_frame_that_appears_while_replacing_it_is_locked_first() {
+        let _alone = lock_recovering(&SFRAME_LOCK_TESTS);
+        for was_missing in [true, false] {
+            for is_released in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let [path, aside, old, new] =
+                    ["frame", "aside", "old", "new"].map(|name| dir.path().join(name));
+                write_filled_sframe(&aside, 1, 3);
+                write_filled_sframe(&new, 2, 3);
+                let schunk = Schunk::open_sparse_frame(&new).unwrap();
+                if !was_missing {
+                    // Nobody could lock this one.
+                    std::fs::create_dir(&path).unwrap();
+                    std::os::unix::fs::symlink("nowhere", path.join("chunks.b2frame")).unwrap();
+                }
+                let directory = inode_of(&std::fs::metadata(&aside).unwrap());
+                let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let (target, holder) = (path.clone(), held.clone());
+                at_sframe_step("looked for index", move || {
+                    if !was_missing {
+                        std::fs::rename(&target, &old).unwrap();
+                    }
+                    std::fs::rename(&aside, &target).unwrap();
+                    let lock = lock_of_other_process(&target);
+                    if is_released {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(SFRAME_LOCK_TIMEOUT / 5);
+                            drop(lock);
+                        });
+                    } else {
+                        *holder.borrow_mut() = Some(lock);
+                    }
+                });
+                let result = schunk.write_sparse_frame_dir(&path);
+                AFTER_SFRAME_STEP.set(None);
+                let what = format!("missing {was_missing}, released {is_released}");
+                let value = if is_released { 2 } else { 1 };
+                assert_eq!(result.is_ok(), is_released, "{what}: {result:?}");
+                assert_eq!(sframe_filling(&path, false), Ok((3, vec![value])), "{what}");
+                let now = inode_of(&std::fs::metadata(&path).unwrap());
+                assert_eq!(now == directory, !is_released, "{what}");
+                drop(held);
+            }
+        }
+    }
+
+    /// Some file systems do not rename a directory with an open file, so the lock is given
+    /// up before.
+    #[cfg(unix)]
+    #[test]
+    fn sparse_frame_is_only_moved_unlocked_if_nobody_else_has_the_lock() {
+        let _alone = lock_recovering(&SFRAME_LOCK_TESTS);
+        for is_changed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let [path, new] = ["frame", "new"].map(|name| dir.path().join(name));
+            write_filled_sframe(&path, 1, 3);
+            write_filled_sframe(&new, 2, 3);
+            let schunk = Schunk::open_sparse_frame(&new).unwrap();
+            let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let (target, holder) = (path.clone(), held.clone());
+            at_sframe_step("unlocked", move || {
+                if is_changed {
+                    *holder.borrow_mut() = Some(lock_of_other_process(&target));
+                }
+            });
+            REFUSE_LOCKED_MOVES.set(true);
+            let result = schunk.write_sparse_frame_dir(&path);
+            REFUSE_LOCKED_MOVES.set(false);
+            AFTER_SFRAME_STEP.set(None);
+            assert_eq!(result.is_ok(), !is_changed, "{result:?}");
+            let value = if is_changed { 1 } else { 2 };
+            assert_eq!(sframe_filling(&path, false), Ok((3, vec![value])));
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+
+    /// Until then the new directory may be moved away again.
+    #[cfg(unix)]
+    #[test]
+    fn new_sparse_frame_is_locked_until_foreign_files_are_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let [path, new] = ["frame", "new"].map(|name| dir.path().join(name));
+        write_filled_sframe(&path, 1, 3);
+        write_filled_sframe(&new, 2, 3);
+        std::fs::write(path.join("notes"), "text").unwrap();
+        let is_locked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (target, found) = (path.clone(), is_locked.clone());
+        at_sframe_step("directory", move || {
+            assert!(!target.join("notes").exists());
+            let index = std::fs::File::open(target.join("chunks.b2frame")).unwrap();
+            found.set(index.try_lock().is_err());
+        });
+        let schunk = Schunk::open_sparse_frame(&new).unwrap();
+        schunk.write_sparse_frame_dir(&path).unwrap();
+        AFTER_SFRAME_STEP.set(None);
+        assert!(is_locked.get());
+        assert_eq!(sframe_filling(&path, false), Ok((3, vec![2])));
+        assert!(path.join("notes").exists());
+        lock_of_other_process(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directories_without_an_index_file_are_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut schunk = schunk_with_typesize(1);
+        schunk.append_buffer(&[2; 400]).unwrap();
+        let start = Instant::now();
+        let path = dir.path().join("foreign");
+        std::fs::create_dir(&path).unwrap();
+        schunk.write_sparse_frame_dir(&path).unwrap();
+        // Another directory gets there after looking for an index file.
+        let foreign = path.clone();
+        std::fs::rename(&path, dir.path().join("frame")).unwrap();
+        at_sframe_step("looked for index", move || {
+            std::fs::create_dir(&foreign).unwrap();
+            std::fs::write(foreign.join("notes"), "text").unwrap();
+        });
+        assert!(schunk.write_sparse_frame_dir(&path).is_err());
+        AFTER_SFRAME_STEP.set(None);
+        assert!(schunk.write_sparse_frame_dir(&path).is_err());
+        assert_eq!(std::fs::read(path.join("notes")).unwrap(), b"text");
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert!(start.elapsed() < SFRAME_LOCK_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn threads_do_not_wait_for_a_locked_sparse_frame_one_after_the_other() {
+        let _alone = lock_recovering(&SFRAME_LOCK_TESTS);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        write_filled_sframe(&path, 1, 3);
+        let handles: Vec<_> = (0..4)
+            .map(|_| Schunk::open_sparse_frame(&path).unwrap())
+            .collect();
+        let _lock = lock_of_other_process(&path);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for (idx, mut schunk) in handles.into_iter().enumerate() {
+                let path = &path;
+                scope.spawn(move || match idx {
+                    0 => assert!(schunk.write_sparse_frame_dir(path).is_err()),
+                    _ => assert_eq!(schunk.append_buffer(&[2; 400]), Err(SFRAME_LOCKED)),
+                });
+            }
+        });
+        let elapsed = start.elapsed();
+        assert!(elapsed >= SFRAME_LOCK_TIMEOUT, "{elapsed:?}");
+        assert!(elapsed < 2 * SFRAME_LOCK_TIMEOUT, "{elapsed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_append_after_opening_writes_missing_files_again() {
+        let changes: [fn(&mut Schunk); 2] = [
+            |schunk| assert!(schunk.append_buffer(&mixed_data(400)).is_ok()),
+            |schunk| assert!(schunk.add_vlmetalayer("vl", b"content").is_ok()),
+        ];
+        for change in changes {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("frame");
+            let mut schunk = schunk_with_typesize(1);
+            for value in 1..4u8 {
+                let data: Vec<u8> = mixed_data(400).iter().map(|byte| byte ^ value).collect();
+                schunk.append_buffer(&data).unwrap();
+            }
+            schunk.write_sparse_frame_dir(&path).unwrap();
+            let mut schunk = Schunk::open_sparse_frame(&path).unwrap();
+            std::fs::remove_file(path.join("00000001.chunk")).unwrap();
+            change(&mut schunk);
+            let saved = Schunk::open_sparse_frame(&path).unwrap();
+            assert_eq!(saved.chunks, schunk.chunks);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_files_of_kept_chunks_are_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        write_filled_sframe(&path, 1, 4);
+        let mut schunk = Schunk::open_sparse_frame(&path).unwrap();
+        schunk.set_slice(0, &mixed_data(1600)).unwrap();
+        let id = schunk.frame_offsets.as_ref().unwrap()[2];
+        std::fs::remove_file(path.join(format!("{id:08X}.chunk"))).unwrap();
+        schunk.update_chunk(0, &[3; 400]).unwrap();
+        let saved = Schunk::open_sparse_frame(&path).unwrap();
+        assert_eq!(
+            saved.decompress_all().unwrap(),
+            schunk.decompress_all().unwrap()
+        );
+    }
+
+    /// All chunks look the same to the hash here, so that it cannot find any change.
+    #[test]
+    fn changes_of_sparse_frames_do_not_depend_on_a_hash() {
+        use crate::b2nd::{B2ndArray, B2ndMeta};
+        type Change = fn(&mut Schunk);
+        let changes: [Change; 10] = [
+            |schunk| assert!(schunk.update_chunk(1, &mixed_data(400)).is_ok()),
+            |schunk| {
+                let mut other = schunk_with_typesize(1);
+                other.append_buffer(&mixed_data(400)).unwrap();
+                assert_eq!(
+                    schunk.update_compressed_chunk_c(1, &other.chunks[0], true),
+                    4
+                );
+            },
+            |schunk| assert!(schunk.set_slice(350, &mixed_data(500)).is_ok()),
+            |schunk| {
+                let mut other = schunk_with_typesize(1);
+                other.append_buffer(&mixed_data(400)).unwrap();
+                let updates = vec![(0, other.chunks[0].clone()), (3, other.chunks.remove(0))];
+                assert!(schunk.replace_chunks(updates).is_ok());
+            },
+            |schunk| assert!(schunk.insert_buffer(1, &mixed_data(400)).is_ok()),
+            |schunk| assert!(schunk.insert_buffer(4, &mixed_data(400)).is_ok()),
+            |schunk| assert!(schunk.delete_chunk(1).is_ok()),
+            |schunk| assert!(schunk.delete_chunk(3).is_ok()),
+            |schunk| assert!(schunk.reorder_chunks(&[3, 1, 0, 2]).is_ok()),
+            |schunk| assert!(schunk.append_buffer(&mixed_data(400)).is_ok()),
+        ];
+        SAME_FINGERPRINTS.set(true);
+        let dir = tempfile::tempdir().unwrap();
+        for (nth, change) in changes.into_iter().enumerate() {
+            let path = dir.path().join(format!("frame{nth}"));
+            let mut schunk = schunk_with_typesize(1);
+            for idx in 0..4u8 {
+                let data: Vec<u8> = mixed_data(400).iter().map(|b| b ^ (idx + 1)).collect();
+                schunk.append_buffer(&data).unwrap();
+            }
+            schunk.write_sparse_frame_dir(&path).unwrap();
+            let directory = inode_of(&std::fs::metadata(&path).unwrap());
+            let mut memory = schunk;
+            let mut schunk = Schunk::open_sparse_frame(&path).unwrap();
+            for round in 0..2 {
+                if schunk.nchunks() < 4 {
+                    break;
+                }
+                change(&mut schunk);
+                change(&mut memory);
+                let expected = memory.decompress_all().unwrap();
+                let saved = Schunk::open_sparse_frame(&path).unwrap();
+                assert!(saved.decompress_all().unwrap() == expected, "{nth} {round}");
+                let ids = schunk.frame_offsets.as_ref().unwrap();
+                assert!(ids.iter().all(|&id| id < NEW_SPARSE_CHUNK), "{nth}");
+            }
+            if cfg!(unix) {
+                let now = inode_of(&std::fs::metadata(&path).unwrap());
+                assert_eq!(now, directory, "change {nth} wrote everything again");
+            }
+        }
+
+        let path = dir.path().join("array");
+        let meta = B2ndMeta::new(vec![20, 20], vec![4, 4], vec![2, 2], "|u1", 0).unwrap();
+        let cparams = schunk_with_typesize(1).cparams;
+        let data: Vec<u8> = (0..400).map(|i| (i % 251 + 1) as u8).collect();
+        let mut memory =
+            B2ndArray::from_dense_buffer(meta, &data, cparams, DParams::default()).unwrap();
+        memory.schunk.write_sparse_frame_dir(&path).unwrap();
+        let mut array = B2ndArray::open(&path).unwrap();
+        let changes: [fn(&mut B2ndArray); 6] = [
+            |array| array.set_slice(&[3, 3], &[9, 9], &[77; 36]).unwrap(),
+            |array| {
+                let mut view = array.expand_dims_view(&[true, false, false]).unwrap();
+                view.set_slice(&[0, 2, 2], &[1, 7, 7], &[78; 25]).unwrap();
+            },
+            |array| array.resize(vec![22, 23]).unwrap(),
+            |array| array.set_slice(&[18, 18], &[22, 23], &[79; 20]).unwrap(),
+            // Cuts chunks, whose other items become zeros.
+            |array| array.resize(vec![13, 14]).unwrap(),
+            |array| {
+                array
+                    .resize_with_start(vec![17, 14], Some(&[4, 0]))
+                    .unwrap()
+            },
+        ];
+        for (nth, change) in changes.into_iter().enumerate() {
+            for array in [&mut memory, &mut array] {
+                change(array);
+            }
+            let expected = memory.to_dense_buffer().unwrap();
+            assert!(array.to_dense_buffer().unwrap() == expected, "{nth}");
+            let saved = B2ndArray::open(&path).unwrap();
+            assert!(saved.to_dense_buffer().unwrap() == expected, "{nth}");
+        }
+        SAME_FINGERPRINTS.set(false);
+    }
+
+    /// Also over the end of a block, and in the part after the last whole one.
+    #[test]
+    fn fingerprints_differ_for_all_pairs_of_flipped_bits() {
+        let chunk = mixed_data(FINGERPRINT_BLOCK + 8 * 9 + 5);
+        let fingerprint = chunk_fingerprint(&chunk);
+        let mut edited = chunk.clone();
+        for word in [0, 1, 7, FINGERPRINT_BLOCK / 8 - 2, FINGERPRINT_BLOCK / 8] {
+            for distance in [0, 1, 2, 4, 8] {
+                for (one, two) in (0..64).flat_map(|one| (0..64).map(move |two| (one, two))) {
+                    if distance == 0 && one >= two {
+                        continue;
+                    }
+                    for bit in [word * 64 + one, (word + distance) * 64 + two] {
+                        edited[bit / 8] ^= 1 << (bit % 8);
+                    }
+                    let what = (word, distance, one, two);
+                    assert_ne!(chunk_fingerprint(&edited), fingerprint, "{what:?}");
+                    edited.copy_from_slice(&chunk);
+                }
+            }
+        }
+        for bit in 0..chunk.len() * 8 {
+            edited[bit / 8] ^= 1 << (bit % 8);
+            assert_ne!(chunk_fingerprint(&edited), fingerprint, "{bit}");
+            edited[bit / 8] ^= 1 << (bit % 8);
+        }
+        let zeros = [0; 3 * FINGERPRINT_BLOCK];
+        let all: std::collections::HashSet<_> = (0..=zeros.len())
+            .map(|len| chunk_fingerprint(&zeros[..len]))
+            .collect();
+        assert_eq!(all.len(), zeros.len() + 1);
+    }
+
+    /// What is there after a crash at any moment is the old or the new frame, and it
+    /// can be changed again.
+    #[test]
+    fn sparse_frame_is_complete_after_every_step_of_a_change() {
+        for (nth, change) in SFRAME_CHANGES.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("frame");
+            write_filled_sframe(&path, 1, 4);
+            let mut schunk = Schunk::open_sparse_frame(&path).unwrap();
+            let content = |schunk: &Schunk| {
+                (
+                    schunk.decompress_all().unwrap(),
+                    schunk.vlmetalayers.clone(),
+                )
+            };
+            let old = content(&schunk);
+            let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let (seen, source, copies) = (steps.clone(), path.clone(), dir.path().to_path_buf());
+            AFTER_SFRAME_STEP.set(Some(Box::new(move |step| {
+                let mut seen = seen.borrow_mut();
+                copy_dir(&source, &copies.join(format!("copy{}", seen.len())));
+                seen.push(step.to_string());
+            })));
+            change(&mut schunk);
+            AFTER_SFRAME_STEP.set(None);
+            let new = content(&schunk);
+            assert_eq!(content(&Schunk::open_sparse_frame(&path).unwrap()), new);
+
+            let steps = steps.borrow();
+            let published = steps.iter().position(|step| step == "index");
+            let published = published.expect("it was not changed in place");
+            for (idx, step) in steps.iter().enumerate() {
+                let what = format!("change {nth}, step {idx} {step}");
+                let copy = dir.path().join(format!("copy{idx}"));
+                let expected = if idx < published { &old } else { &new };
+                let mut found = Schunk::open_sparse_frame(&copy).unwrap();
+                assert_eq!(&content(&found), expected, "{what}");
+                let lazy = Schunk::open_lazy_frame(&copy).unwrap();
+                assert_eq!(lazy.decompress_all().unwrap(), expected.0, "{what}");
+                // Leftover files are not in the way.
+                for step in 0..3 {
+                    found.update_chunk(0, &[9 + step; 400]).unwrap();
+                    found.append_buffer(&mixed_data(400)).unwrap();
+                    let reopened = Schunk::open_sparse_frame(&copy).unwrap();
+                    assert_eq!(content(&reopened), content(&found), "{what}");
+                }
+            }
+        }
+    }
+
+    /// Another process changes the frame after its index was read.
+    #[cfg(unix)]
+    #[test]
+    fn sparse_frame_that_is_changed_in_place_while_it_is_opened_is_read_again() {
+        for lazy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let [path, new] = ["frame", "new"].map(|name| dir.path().join(name));
+            write_filled_sframe(&path, 1, 3);
+            copy_dir(&path, &new);
+            let mut schunk = Schunk::open_sparse_frame(&new).unwrap();
+            for idx in 0..3 {
+                schunk.update_chunk(idx, &[2; 400]).unwrap();
+            }
+            let target = path.clone();
+            let change = move |call| {
+                if call > 0 {
+                    return;
+                }
+                let ids = |dir: &Path| -> Vec<_> {
+                    let entries = std::fs::read_dir(dir).unwrap();
+                    let names = entries.map(|entry| entry.unwrap().file_name());
+                    names.filter(|name| name != "chunks.b2frame").collect()
+                };
+                let old_ids = ids(&target);
+                for name in ids(&new) {
+                    assert!(!old_ids.contains(&name));
+                    std::fs::copy(new.join(&name), target.join(&name)).unwrap();
+                }
+                std::fs::rename(new.join("chunks.b2frame"), target.join("chunks.b2frame")).unwrap();
+                for name in old_ids {
+                    std::fs::remove_file(target.join(name)).unwrap();
+                }
+            };
+            let (filling, _) = with_chunk_hook(change, || sframe_filling(&path, lazy));
+            assert_eq!(filling, Ok((3, vec![2])), "lazy {lazy}");
         }
     }
 
