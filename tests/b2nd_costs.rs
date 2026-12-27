@@ -3,6 +3,7 @@
 
 use blosc2_pure_rs::b2nd::*;
 use blosc2_pure_rs::compress::{CParams, DParams};
+use blosc2_pure_rs::schunk::blosc2_get_slice_nchunks;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -92,4 +93,37 @@ fn whole_arrays_are_not_unpacked_or_copied() {
     assert_eq!(dest[3..5], [0, 0]);
     assert_eq!(dest[8..10], [0, 0]);
     assert_eq!(dest[5..8], data[SIDE..SIDE + 3]);
+
+    // Questions about the layout do not copy the compressed chunks, 1 MB here.
+    let mut state = 1u32;
+    let noise: Vec<u8> = (0..1 << 20)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let meta = B2ndMeta::with_default_dtype(vec![1024; 2], vec![256; 2], vec![64; 2], 1).unwrap();
+    let cparams = CParams {
+        typesize: 1,
+        ..Default::default()
+    };
+    let array = B2ndArray::from_dense_buffer(meta, &noise, cparams, DParams::default()).unwrap();
+    let nchunks = || blosc2_get_slice_nchunks(&array.schunk, &[0, 300], &[300, 600]);
+    let expected = (4, Some(vec![1, 2, 5, 6]));
+    assert_eq!(
+        b2nd_get_slice_nchunks(&array, &[0, 300], &[300, 600]),
+        expected
+    );
+    let (result, bytes) = allocated(nchunks);
+    assert!(bytes < 10_000, "blosc2_get_slice_nchunks: {bytes}");
+    assert_eq!(result, expected);
+    let offsets = array.schunk.chunk_offsets();
+    // The chunks are now shared with a view.
+    let _view = array.expand_dims_view(&[true, false, false]).unwrap();
+    let (result, bytes) = allocated(nchunks);
+    assert!(bytes < 10_000, "with a view: {bytes}");
+    assert_eq!(result, expected);
+    let (result, bytes) = allocated(|| array.schunk.chunk_offsets());
+    assert!(bytes < 10_000, "chunk_offsets: {bytes}");
+    assert_eq!(result, offsets);
 }

@@ -9,10 +9,10 @@
 
 pub mod blosclz;
 
-#[cfg(any(feature = "plugin-ndlz", all(test, feature = "plugin-zfp")))]
+#[cfg(all(test, feature = "plugin-zfp"))]
 use crate::b2nd::B2ndMeta;
 use crate::constants::*;
-#[cfg(feature = "plugin-zfp")]
+#[cfg(any(feature = "plugin-ndlz", feature = "plugin-zfp"))]
 use crate::filters::parse_b2nd_filter_meta;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1947,18 +1947,15 @@ fn compress_ndlz_plugin_block(
     let Some(b2nd_metalayer) = context.b2nd_metalayer else {
         return -1;
     };
-    let Ok(b2nd_meta) = B2ndMeta::deserialize(b2nd_metalayer) else {
+    let Some(b2nd_meta) = parse_b2nd_filter_meta(b2nd_metalayer) else {
         return -1;
     };
-    if b2nd_meta.shape.len() != 2 || b2nd_meta.blockshape.len() != 2 {
+    if b2nd_meta.ndim != 2 {
         return -1;
     }
-    compress_ndlz_2d_block(
-        meta,
-        [b2nd_meta.blockshape[0], b2nd_meta.blockshape[1]],
-        src,
-        dest,
-    )
+    // The sizes were read as `i32`.
+    let [rows, cols] = [b2nd_meta.blockshape[0], b2nd_meta.blockshape[1]];
+    compress_ndlz_2d_block(meta, [rows as i32, cols as i32], src, dest)
 }
 
 #[cfg(feature = "plugin-ndlz")]
@@ -3281,7 +3278,7 @@ mod tests {
         src.len() as i32
     }
 
-    #[cfg(any(feature = "plugin-zfp", feature = "plugin-ndlz"))]
+    #[cfg(feature = "plugin-ndlz")]
     fn codec_test_context<'a>(b2nd_metalayer: Option<&'a [u8]>) -> CodecCallbackContext<'a> {
         CodecCallbackContext {
             compcode: BLOSC_CODEC_NDLZ,

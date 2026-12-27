@@ -961,6 +961,25 @@ fn frame_file_slot(file: &std::fs::File) -> usize {
     (inode % FRAME_FILE_LOCKS.len() as u64) as usize
 }
 
+/// Fail unless `metadata` is that of a regular file. Opening a FIFO waits for a writer,
+/// maybe forever, and no frame can be read from other special files either, since
+/// their size is not known.
+fn check_is_regular_file(metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    match metadata.is_file() {
+        true => Ok(()),
+        false => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )),
+    }
+}
+
+/// Open a file of a frame for reading, see [`check_is_regular_file`].
+fn open_frame_file(path: &Path) -> std::io::Result<std::fs::File> {
+    check_is_regular_file(&std::fs::metadata(path)?)?;
+    std::fs::File::open(path)
+}
+
 /// Open the frame file at `path` for a change that keeps what else is in it, and
 /// keep other threads from making one until the guard is dropped.
 ///
@@ -971,6 +990,10 @@ fn open_frame_file_for_change(
     options: &std::fs::OpenOptions,
 ) -> std::io::Result<(std::fs::File, MutexGuard<'static, ()>)> {
     for _ in 0..1000 {
+        // It may not exist yet.
+        if let Ok(metadata) = std::fs::metadata(path) {
+            check_is_regular_file(&metadata)?;
+        }
         let file = options.open(path)?;
         let guard = lock_recovering(&FRAME_FILE_WRITERS[frame_file_slot(&file)]);
         let id = |m: std::fs::Metadata| FileIdentity::of(&m).map(|identity| identity.file);
@@ -1118,11 +1141,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Open a chunk file of a sparse frame. Another process may have replaced the directory.
-fn open_sframe_chunk(path: &Path) -> std::io::Result<std::fs::File> {
+/// Open a chunk file of a sparse frame, and return its length too. Another process may
+/// have replaced the directory.
+fn open_sframe_chunk(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
     #[cfg(test)]
     BEFORE_SFRAME_CHUNK.with_borrow_mut(|hook| hook.as_mut().map(|hook| hook()));
-    std::fs::File::open(path)
+    let metadata = std::fs::metadata(path)?;
+    check_is_regular_file(&metadata)?;
+    Ok((std::fs::File::open(path)?, metadata.len()))
 }
 
 /// Write chunk data and a new tail and header to the frame described by `state`.
@@ -1437,7 +1463,7 @@ impl LazySchunk {
         if self.sframe {
             return Ok(None);
         }
-        std::fs::File::open(&self.path)
+        open_frame_file(&self.path)
             .map(Some)
             .map_err(|e| format!("Failed to open frame file: {e}"))
     }
@@ -1608,7 +1634,8 @@ impl LazySchunk {
             }
             Err(_) => {}
         }
-        file.map_err(|e| format!("Failed to open sparse frame chunk: {e}"))
+        file.map(|(file, _)| file)
+            .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))
     }
 
     fn check_frame_file(&self, file: &std::fs::File) -> Result<(), String> {
@@ -1969,7 +1996,7 @@ impl LazySchunk {
 }
 
 fn read_declared_frame_from_file(path: &Path, offset: u64) -> Result<Vec<u8>, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let mut file = open_frame_file(path).map_err(|e| format!("Failed to read file: {e}"))?;
     read_declared_frame(&mut file, offset)
 }
 
@@ -4709,11 +4736,19 @@ impl Schunk {
 
     /// Return compressed chunk offsets relative to the frame data section.
     pub fn chunk_offsets(&self) -> Vec<u64> {
-        let chunks = self.active_chunks();
+        self.publish_direct_edits(None, false);
+        let table = self
+            .shared_chunks_handle()
+            .map(|handle| Arc::clone(&lock_recovering(&handle.backing.state).table));
+        // Borrowed also from the shared table, since only their headers matter.
+        let chunks: Vec<&[u8]> = match &table {
+            Some(table) => table.iter().map(|chunk| chunk.as_slice()).collect(),
+            None => self.chunks.iter().map(Vec::as_slice).collect(),
+        };
         let mut offsets = Vec::with_capacity(chunks.len());
         let special_typesize = frame::special_offset_typesize(self, self.chunksize as i32);
         let mut offset = 0u64;
-        for chunk in chunks.iter() {
+        for chunk in chunks {
             if let Some(special) = frame::special_offset_for_chunk(chunk, special_typesize) {
                 offsets.push(special);
                 continue;
@@ -7025,11 +7060,7 @@ pub fn blosc2_get_slice_nchunks(
     stop: &[i64],
 ) -> (i32, Option<Vec<i64>>) {
     if schunk_has_b2nd_slice_dispatch_metalayer(schunk) {
-        let array = match crate::b2nd::B2ndArray::from_schunk(schunk.clone()) {
-            Ok(array) => array,
-            Err(_) => return (BLOSC2_ERROR_INVALID_PARAM, None),
-        };
-        return crate::b2nd::b2nd_get_slice_nchunks(&array, start, stop);
+        return crate::b2nd::b2nd_schunk_get_slice_nchunks(schunk, start, stop);
     }
 
     let (Some(&start), Some(&stop)) = (start.first(), stop.first()) else {
@@ -8095,7 +8126,7 @@ pub mod frame {
             if offset == 0 && !index_path.try_exists()? {
                 None
             } else {
-                let mut source = std::fs::File::open(&index_path)?;
+                let mut source = open_frame_file(&index_path)?;
                 let old_frame_len = declared_frame_len(&mut source, offset)?;
                 let (mut before, mut after) = (Vec::new(), Vec::new());
                 source.rewind()?;
@@ -9969,6 +10000,14 @@ pub mod frame {
 
     impl SframeDir {
         fn open(path: &Path) -> std::io::Result<Self> {
+            // Opening something else might wait forever.
+            #[cfg(unix)]
+            if !std::fs::metadata(path)?.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a directory",
+                ));
+            }
             // It may be allowed to use the directory, but not to list it.
             #[cfg(unix)]
             let open = std::fs::File::open(path).ok();
@@ -10074,7 +10113,7 @@ pub mod frame {
     /// Bytes of the index of a sparse frame, and the size of its header.
     fn read_sframe_index_at(path: &Path, offset: u64) -> Result<(Vec<u8>, usize), String> {
         let index_path = path.join("chunks.b2frame");
-        let mut file = std::fs::File::open(&index_path)
+        let mut file = open_frame_file(&index_path)
             .map_err(|e| format!("Failed to read sframe index: {e}"))?;
         let file_len = file
             .metadata()
@@ -10355,12 +10394,8 @@ pub mod frame {
                 continue;
             }
             let chunk_path = sframe_chunk_path_for_id(path, chunk_id)?;
-            let mut file = open_sframe_chunk(&chunk_path)
+            let (mut file, file_len) = open_sframe_chunk(&chunk_path)
                 .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))?;
-            let file_len = file
-                .metadata()
-                .map_err(|e| format!("Failed to stat sparse frame chunk: {e}"))?
-                .len();
             let header = read_chunk_header_at(&mut file, 0, file_len)?;
             let chunk_cbytes = usize::try_from(header.cbytes)
                 .map_err(|_| "Invalid frame: sparse chunk too large".to_string())?;
@@ -10549,10 +10584,7 @@ pub mod frame {
                 continue;
             }
             let chunk_path = sframe_chunk_path_for_id(path, chunk_id)?;
-            let file_len = std::fs::metadata(&chunk_path)
-                .map_err(|e| format!("Failed to stat sparse frame chunk: {e}"))?
-                .len();
-            let mut file = open_sframe_chunk(&chunk_path)
+            let (mut file, file_len) = open_sframe_chunk(&chunk_path)
                 .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))?;
             let header = read_chunk_header_at(&mut file, 0, file_len)?;
             validate_embedded_chunk_header(&header, &chunk_spec)?;
@@ -10667,7 +10699,7 @@ pub mod frame {
     /// Read a frame lazily from a byte offset and return file-backed chunk references.
     pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, String> {
         let mut file =
-            std::fs::File::open(path).map_err(|e| format!("Failed to open frame file: {e}"))?;
+            open_frame_file(path).map_err(|e| format!("Failed to open frame file: {e}"))?;
         let lock = lock_frame_for_reading(&file);
         let metadata = file
             .metadata()

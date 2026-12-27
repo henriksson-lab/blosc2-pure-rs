@@ -1744,6 +1744,51 @@ fn test_shuffle_various_sizes() {
     }
 }
 
+/// C refuses to shuffle elements over 256 bytes.
+#[test]
+fn test_shuffles_match_c_for_all_typesizes_and_tails() {
+    type RustFn = fn(i32, i32, &[u8], &mut [u8]) -> i32;
+    type CFn =
+        unsafe extern "C" fn(i32, i32, *const std::ffi::c_void, *mut std::ffi::c_void) -> i32;
+    let _b = init_blosc2();
+    let data: Vec<u8> = (0..70_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let filters: [(&str, RustFn, CFn); 4] = [
+        ("shuffle", blosc2_shuffle, ffi::blosc2_shuffle),
+        ("unshuffle", blosc2_unshuffle, ffi::blosc2_unshuffle),
+        ("bitshuffle", blosc2_bitshuffle, ffi::blosc2_bitshuffle),
+        (
+            "bitunshuffle",
+            blosc2_bitunshuffle,
+            ffi::blosc2_bitunshuffle,
+        ),
+    ];
+    for typesize in 1..=256usize {
+        for nelements in [1, 8, 15, 16, 33, 40, 128, 136, 264] {
+            for tail in [0, typesize - 1] {
+                let len = nelements * typesize + tail;
+                let src = &data[tail % 3..][..len];
+                for (name, rust, c) in filters {
+                    let mut rust_out = vec![0xA5; len];
+                    let mut c_out = vec![0xA5; len];
+                    let rust_rc = rust(typesize as i32, len as i32, src, &mut rust_out);
+                    let c_rc = unsafe {
+                        c(
+                            typesize as i32,
+                            len as i32,
+                            src.as_ptr().cast(),
+                            c_out.as_mut_ptr().cast(),
+                        )
+                    };
+                    assert_eq!(rust_rc, c_rc, "{name} typesize {typesize} len {len}");
+                    assert!(rust_out == c_out, "{name} typesize {typesize} len {len}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn test_bitshuffle_matches_c() {
     let _b = init_blosc2();

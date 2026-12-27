@@ -288,6 +288,29 @@ fn ndlz_does_not_allocate_for_every_cell() {
     }
 }
 
+/// NDLZ needs the block shape for every block, but not the dtype.
+#[cfg(feature = "plugin-ndlz")]
+#[test]
+fn ndlz_does_not_copy_the_dtype_for_every_block() {
+    let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    const SIDE: usize = 256;
+    let data: Vec<u8> = (0..SIDE * SIDE).map(|i| (i / 40) as u8).collect();
+    let dtype = "x".repeat(1 << 20);
+    let shape = vec![SIDE as i64; 2];
+    let meta = B2ndMeta::new(shape, vec![SIDE as i32; 2], vec![16; 2], dtype, 0).unwrap();
+    let cparams = CParams {
+        compcode: blosc2_pure_rs::constants::BLOSC_CODEC_NDLZ,
+        compcode_meta: 4,
+        filters: [0; 6],
+        ..cparams(1)
+    };
+    let (array, mb) =
+        allocated_mb(|| B2ndArray::from_dense_buffer(meta, &data, cparams, DParams::default()));
+    let array = array.unwrap();
+    assert!(mb < 30, "create: {mb} MB");
+    assert!(array.to_dense_buffer().unwrap() == data);
+}
+
 /// ZFP needs the block shape for every block, but not the dtype.
 #[cfg(feature = "plugin-zfp")]
 #[test]

@@ -443,3 +443,97 @@ fn replace_aligned_blocks_drops_bytes_after_the_chunk() {
     data[3..5].copy_from_slice(&[1, 2]);
     assert_eq!(decompress(&updated).unwrap(), data);
 }
+
+/// Opening a FIFO waits for a writer, here forever.
+#[cfg(unix)]
+#[test]
+fn fifos_in_place_of_frame_files_are_refused() {
+    use blosc2_pure_rs::b2nd::{b2nd_open_offset_c, b2nd_save_append, B2ndArray, B2ndMeta};
+    use blosc2_pure_rs::schunk::{blosc2_schunk_append_file, blosc2_schunk_open_c};
+    use std::path::Path;
+
+    /// Fail instead of waiting if `f` does not return.
+    #[track_caller]
+    fn soon<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(f()));
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("this should return soon")
+    }
+    fn replace_by_fifo(path: &Path) {
+        if path.exists() {
+            std::fs::rename(path, path.with_extension("old")).unwrap();
+        }
+        let status = std::process::Command::new("mkfifo").arg(path).status();
+        assert!(status.unwrap().success());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut schunk = Schunk::new(CParams::default(), DParams::default());
+    for start in 0..3 {
+        schunk.append_buffer(&ramp(1000 + start)[start..]).unwrap();
+    }
+    let data = schunk.decompress_all().unwrap();
+
+    let fifo = dir.path().join("fifo");
+    replace_by_fifo(&fifo);
+    let opens: [fn(&Path) -> bool; 9] = [
+        |path| Schunk::open(path.to_str().unwrap()).is_err(),
+        |path| Schunk::open_frame_at(path, 8).is_err(),
+        |path| Schunk::open_lazy_frame(path).is_err(),
+        |path| Schunk::open_lazy_frame_at(path, 8).is_err(),
+        |path| Schunk::open_sparse_frame(path).is_err(),
+        |path| Schunk::open_lazy_sparse_frame(path).is_err(),
+        |path| blosc2_schunk_open_c(path.to_str().unwrap()).0 < 0,
+        |path| B2ndArray::open(path).is_err(),
+        |path| b2nd_open_offset_c(path, 0).0 < 0,
+    ];
+    for open in opens {
+        let fifo = fifo.clone();
+        assert!(soon(move || open(&fifo)));
+    }
+    let (path, copy) = (fifo.clone(), schunk.clone());
+    assert!(soon(move || blosc2_schunk_append_file(&copy, path)) < 0);
+    let path = fifo.clone();
+    assert!(soon(move || {
+        let meta = B2ndMeta::new(vec![4], vec![2], vec![2], "|u1", 0).unwrap();
+        let cparams = CParams {
+            typesize: 1,
+            ..Default::default()
+        };
+        let array = B2ndArray::zeros(meta, cparams, DParams::default()).unwrap();
+        b2nd_save_append(&array, path) < 0
+    }));
+
+    for file in ["chunks.b2frame", "00000001.chunk"] {
+        let path = dir.path().join(format!("sparse {file}"));
+        schunk.write_sparse_frame_dir(&path).unwrap();
+        let lazy = Schunk::open_lazy_frame(&path).unwrap();
+        let mut attached = Schunk::open(path.to_str().unwrap()).unwrap();
+        replace_by_fifo(&path.join(file));
+        for open in opens {
+            let path = path.clone();
+            assert!(soon(move || open(&path)), "{file}");
+        }
+        let is_index = file == "chunks.b2frame";
+        let read = soon(move || lazy.decompress_chunk(1));
+        assert_eq!(read.is_ok(), is_index);
+        // Without the chunk file the whole frame is written anew.
+        let appended = soon(move || attached.append_buffer(&ramp(1000)));
+        assert_eq!(appended.is_err(), is_index);
+    }
+
+    let path = dir.path().join("frame");
+    schunk.to_file(path.to_str().unwrap()).unwrap();
+    let mut attached = Schunk::open(path.to_str().unwrap()).unwrap();
+    let lazy = Schunk::open_lazy_frame(&path).unwrap();
+    replace_by_fifo(&path);
+    assert!(soon(move || lazy.open_reusable_frame_file()).is_err());
+    let attached = soon(move || {
+        assert!(attached.append_buffer(&ramp(1000)).is_err());
+        assert!(attached.delete_chunk(0).is_err());
+        attached
+    });
+    assert_eq!(attached.decompress_all().unwrap(), data);
+}

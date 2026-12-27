@@ -1113,6 +1113,11 @@ pub fn b2nd_copy_ctx_c(ctx: &mut B2ndContext, array: &B2ndArray) -> (i32, Option
 
 /// C-name alias for [`B2ndArray::concatenate_with_meta`] and
 /// [`B2ndArray::concatenate_in_place`].
+///
+/// With `copy == false`, `array` itself grows, and what is returned is a copy of it with
+/// all compressed chunks. In C it is the same array. The copy does not belong to a file,
+/// so later changes of it are not saved. Unless it is needed, use
+/// [`B2ndArray::concatenate_in_place`], which makes no copy.
 pub fn b2nd_concatenate(
     array: &mut B2ndArray,
     other: &B2ndArray,
@@ -1134,6 +1139,8 @@ pub fn b2nd_concatenate(
 }
 
 /// C-style status adapter for [`b2nd_concatenate`].
+///
+/// With `copy == false` this returns a copy, see [`b2nd_concatenate`].
 pub fn b2nd_concatenate_c(
     array: &mut B2ndArray,
     other: &B2ndArray,
@@ -1156,6 +1163,8 @@ pub fn b2nd_concatenate_c(
 }
 
 /// Signed-axis C-style status adapter for [`b2nd_concatenate`].
+///
+/// With `copy == false` this returns a copy, see [`b2nd_concatenate`].
 pub fn b2nd_concatenate_axis_c(
     array: &mut B2ndArray,
     other: &B2ndArray,
@@ -1173,6 +1182,8 @@ pub fn b2nd_concatenate_axis_c(
 }
 
 /// C-style context adapter for [`b2nd_concatenate`].
+///
+/// With `copy == false` this returns a copy, see [`b2nd_concatenate`].
 pub fn b2nd_concatenate_ctx_c(
     ctx: &mut B2ndContext,
     array: &mut B2ndArray,
@@ -1200,6 +1211,8 @@ pub fn b2nd_concatenate_ctx_c(
 }
 
 /// Signed-axis C-style context adapter for [`b2nd_concatenate`].
+///
+/// With `copy == false` this returns a copy, see [`b2nd_concatenate`].
 pub fn b2nd_concatenate_ctx_axis_c(
     ctx: &mut B2ndContext,
     array: &mut B2ndArray,
@@ -1389,13 +1402,113 @@ pub fn b2nd_get_slice_nchunks(
     start: &[i64],
     stop: &[i64],
 ) -> (i32, Option<Vec<i64>>) {
-    match array.get_slice_nchunks(start, stop) {
+    slice_nchunks_to_c(array.get_slice_nchunks(start, stop))
+}
+
+fn slice_nchunks_to_c(result: Result<Vec<i64>, &'static str>) -> (i32, Option<Vec<i64>>) {
+    match result {
         Ok(chunks) if chunks.is_empty() => (0, None),
         Ok(chunks) => (
             i32::try_from(chunks.len()).unwrap_or(BLOSC2_ERROR_INVALID_PARAM),
             Some(chunks),
         ),
         Err(_) => (BLOSC2_ERROR_INVALID_PARAM, None),
+    }
+}
+
+/// [`b2nd_get_slice_nchunks`] for the super-chunk of an array. Making an array of it
+/// would take a copy of all compressed chunks.
+pub(crate) fn b2nd_schunk_get_slice_nchunks(
+    schunk: &Schunk,
+    start: &[i64],
+    stop: &[i64],
+) -> (i32, Option<Vec<i64>>) {
+    slice_nchunks_to_c(
+        meta_of_schunk(schunk).and_then(|meta| slice_nchunks(&meta, schunk, start, stop)),
+    )
+}
+
+/// [`B2ndArray::get_slice_nchunks`] for the parts of an array.
+fn slice_nchunks(
+    meta: &B2ndMeta,
+    schunk: &Schunk,
+    start: &[i64],
+    stop: &[i64],
+) -> Result<Vec<i64>, &'static str> {
+    let ndim = meta.ndim();
+    if start.len() != ndim || stop.len() != ndim {
+        return Err("B2ND slice rank does not match array rank");
+    }
+    if meta.nitems()? == 0 {
+        return Ok(Vec::new());
+    }
+    let slice = validate_slice_bounds(meta, start, stop)?;
+    // Damaged metadata may claim far more chunks than there are.
+    preflight_chunk_count(meta, schunk)?;
+    let chunk_grid = chunk_grid(meta)?;
+    let mut first = vec![0usize; ndim];
+    let mut shape = vec![0usize; ndim];
+    for dim in 0..meta.ndim() {
+        let chunk = meta.chunkshape[dim] as usize;
+        let slice_stop = slice.starts[dim]
+            .checked_add(slice.extents[dim])
+            .ok_or("Invalid B2ND slice bounds")?;
+        first[dim] = slice.starts[dim] / chunk;
+        shape[dim] = slice_stop.div_ceil(chunk).max(first[dim] + 1) - first[dim];
+    }
+    product_usize(&shape)?;
+    let mut out = Vec::new();
+    collect_slice_chunks_c_filtered(
+        0,
+        &first,
+        &shape,
+        &mut vec![0usize; ndim],
+        &chunk_grid,
+        meta,
+        &slice,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Number of chunks that `meta` asks for, all of which `schunk` has.
+fn preflight_chunk_count(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, &'static str> {
+    schunk.sync_shared_chunks()?;
+    let chunk_grid = chunk_grid(meta)?;
+    let chunk_count = product_usize(&chunk_grid)?;
+    if (schunk.nchunks() as usize) < chunk_count {
+        return Err("B2ND chunk count does not match metadata");
+    }
+    if chunk_count > 0 {
+        checked_chunk_nbytes(meta, schunk)?;
+    }
+    Ok(chunk_count)
+}
+
+/// Padded chunk size in bytes. The metadata may come from a damaged frame,
+/// so check it against the super-chunk before anything is allocated from it.
+fn checked_chunk_nbytes(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, &'static str> {
+    let chunk_nbytes = extchunk_nitems(meta)?
+        .checked_mul(b2nd_cparams_typesize(&schunk.cparams)?)
+        .ok_or("B2ND chunk too large")?;
+    if chunk_nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
+        return Err("B2ND chunk too large");
+    }
+    if schunk.nchunks() > 0 && schunk.chunksize != 0 && schunk.chunksize != chunk_nbytes {
+        return Err("B2ND chunk size does not match metadata");
+    }
+    Ok(chunk_nbytes)
+}
+
+/// The shapes and dtype that the b2nd or caterva metalayer of `schunk` holds.
+fn meta_of_schunk(schunk: &Schunk) -> Result<B2ndMeta, &'static str> {
+    let typesize = b2nd_cparams_typesize(&schunk.cparams)?;
+    if let Some(content) = schunk.metalayer(B2ND_METALAYER_NAME) {
+        B2ndMeta::deserialize_legacy_optional_dtype(content, typesize)
+    } else if let Some(content) = schunk.metalayer(CATERVA_METALAYER_NAME) {
+        B2ndMeta::deserialize_caterva(content, typesize)
+    } else {
+        Err("Schunk does not contain a B2ND metalayer")
     }
 }
 
@@ -2724,14 +2837,7 @@ impl B2ndArray {
     /// Reinterpret a super-chunk as a b2nd array by reading its `b2nd`
     /// metalayer. Chunk count and chunk byte sizes are checked by data accessors.
     pub fn from_schunk(schunk: Schunk) -> Result<Self, &'static str> {
-        let typesize = b2nd_cparams_typesize(&schunk.cparams)?;
-        let meta = if let Some(content) = schunk.metalayer(B2ND_METALAYER_NAME) {
-            B2ndMeta::deserialize_legacy_optional_dtype(content, typesize)?
-        } else if let Some(content) = schunk.metalayer(CATERVA_METALAYER_NAME) {
-            B2ndMeta::deserialize_caterva(content, typesize)?
-        } else {
-            return Err("Schunk does not contain a B2ND metalayer");
-        };
+        let meta = meta_of_schunk(&schunk)?;
         Ok(Self::from_parts(meta, schunk))
     }
 
@@ -2941,40 +3047,7 @@ impl B2ndArray {
     /// Return the linear chunk indexes touched by the half-open item slice
     /// `start..stop`, matching C-Blosc2 `b2nd_get_slice_nchunks`.
     pub fn get_slice_nchunks(&self, start: &[i64], stop: &[i64]) -> Result<Vec<i64>, &'static str> {
-        let ndim = self.meta.ndim();
-        if start.len() != ndim || stop.len() != ndim {
-            return Err("B2ND slice rank does not match array rank");
-        }
-        if self.meta.nitems()? == 0 {
-            return Ok(Vec::new());
-        }
-        let slice = validate_slice_bounds(&self.meta, start, stop)?;
-        // Damaged metadata may claim far more chunks than there are.
-        self.preflight_chunk_count()?;
-        let chunk_grid = chunk_grid(&self.meta)?;
-        let mut first = vec![0usize; ndim];
-        let mut shape = vec![0usize; ndim];
-        for dim in 0..self.meta.ndim() {
-            let chunk = self.meta.chunkshape[dim] as usize;
-            let slice_stop = slice.starts[dim]
-                .checked_add(slice.extents[dim])
-                .ok_or("Invalid B2ND slice bounds")?;
-            first[dim] = slice.starts[dim] / chunk;
-            shape[dim] = slice_stop.div_ceil(chunk).max(first[dim] + 1) - first[dim];
-        }
-        product_usize(&shape)?;
-        let mut out = Vec::new();
-        collect_slice_chunks_c_filtered(
-            0,
-            &first,
-            &shape,
-            &mut vec![0usize; ndim],
-            &chunk_grid,
-            &self.meta,
-            &slice,
-            &mut out,
-        )?;
-        Ok(out)
+        slice_nchunks(&self.meta, &self.schunk, start, stop)
     }
 
     /// Return the half-open item slice `start..stop` as a new b2nd array.
@@ -3446,34 +3519,11 @@ impl B2ndArray {
     }
 
     fn preflight_chunk_count(&self) -> Result<usize, &'static str> {
-        self.schunk.sync_shared_chunks()?;
-        let chunk_grid = chunk_grid(&self.meta)?;
-        let chunk_count = product_usize(&chunk_grid)?;
-        if (self.schunk.nchunks() as usize) < chunk_count {
-            return Err("B2ND chunk count does not match metadata");
-        }
-        if chunk_count > 0 {
-            self.checked_chunk_nbytes()?;
-        }
-        Ok(chunk_count)
+        preflight_chunk_count(&self.meta, &self.schunk)
     }
 
-    /// Padded chunk size in bytes. The metadata may come from a damaged frame,
-    /// so check it against the super-chunk before anything is allocated from it.
     fn checked_chunk_nbytes(&self) -> Result<usize, &'static str> {
-        let chunk_nbytes = extchunk_nitems(&self.meta)?
-            .checked_mul(b2nd_cparams_typesize(&self.schunk.cparams)?)
-            .ok_or("B2ND chunk too large")?;
-        if chunk_nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
-            return Err("B2ND chunk too large");
-        }
-        if self.schunk.nchunks() > 0
-            && self.schunk.chunksize != 0
-            && self.schunk.chunksize != chunk_nbytes
-        {
-            return Err("B2ND chunk size does not match metadata");
-        }
-        Ok(chunk_nbytes)
+        checked_chunk_nbytes(&self.meta, &self.schunk)
     }
 
     fn preflight_slice_cbuffer_len_c(
