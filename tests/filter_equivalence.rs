@@ -1994,3 +1994,131 @@ fn test_c_decodes_rust_delta_first_and_filter_tails() {
         assert_eq!(decode(&chunk)[20000..], data[20000..], "filter {filter}");
     }
 }
+
+/// Compress with C, one thread and LZ4.
+fn c_compress(data: &[u8], cparams: &CParams) -> Vec<u8> {
+    let mut chunk = vec![0; data.len() + 1024];
+    // SAFETY: the buffers have the given lengths, and all fields are valid as zero or set.
+    unsafe {
+        let mut c_params: ffi::blosc2_cparams = std::mem::zeroed();
+        c_params.compcode = cparams.compcode;
+        c_params.clevel = cparams.clevel;
+        c_params.typesize = cparams.typesize;
+        c_params.blocksize = cparams.blocksize;
+        c_params.splitmode = cparams.splitmode;
+        c_params.nthreads = 1;
+        c_params.filters = cparams.filters;
+        c_params.filters_meta = cparams.filters_meta;
+        let context = ffi::blosc2_create_cctx(c_params);
+        let size = ffi::blosc2_compress_ctx(
+            context,
+            data.as_ptr().cast(),
+            data.len() as i32,
+            chunk.as_mut_ptr().cast(),
+            chunk.len() as i32,
+        );
+        ffi::blosc2_free_ctx(context);
+        assert!(size > 0, "C error {size}");
+        chunk.truncate(size as usize);
+    }
+    chunk
+}
+
+fn c_decompress(chunk: &[u8], len: usize) -> Vec<u8> {
+    let mut data = vec![0xA5; len];
+    // SAFETY: the buffers have the given lengths, and the parameters are valid as zero.
+    unsafe {
+        let mut dparams: ffi::blosc2_dparams = std::mem::zeroed();
+        dparams.nthreads = 1;
+        let context = ffi::blosc2_create_dctx(dparams);
+        let size = ffi::blosc2_decompress_ctx(
+            context,
+            chunk.as_ptr().cast(),
+            chunk.len() as i32,
+            data.as_mut_ptr().cast(),
+            len as i32,
+        );
+        ffi::blosc2_free_ctx(context);
+        assert_eq!(size, len as i32);
+    }
+    data
+}
+
+/// Pipelines that take a short cut in Rust or C, and similar ones that must not. After
+/// test_shuffle_bytedelta.c of C-Blosc2.
+#[test]
+fn test_shuffle_pipelines_match_c() {
+    let _b = init_blosc2();
+    const DELTA: u8 = BLOSC_FILTER_BYTEDELTA;
+
+    for typesize in [1usize, 2, 3, 4, 8, 12, 16, 255] {
+        let ts = typesize as u8;
+        // Pairs of a filter and its meta.
+        let mut pipelines = vec![
+            vec![(BLOSC_SHUFFLE, 0)],
+            vec![(BLOSC_SHUFFLE, 1)],
+            vec![(BLOSC_BITSHUFFLE, 0)],
+            vec![(BLOSC_SHUFFLE, 1), (BLOSC_BITSHUFFLE, 0)],
+            vec![(BLOSC_BITSHUFFLE, 0), (0, 0), (BLOSC_SHUFFLE, 1)],
+            vec![(BLOSC_SHUFFLE, 0), (BLOSC_BITSHUFFLE, 0)],
+        ];
+        if cfg!(feature = "plugin-bytedelta") {
+            pipelines.extend([
+                vec![(BLOSC_SHUFFLE, 0), (DELTA, ts)],
+                vec![(BLOSC_SHUFFLE, ts), (DELTA, ts)],
+                vec![(BLOSC_SHUFFLE, 1), (DELTA, ts)],
+                vec![(BLOSC_SHUFFLE, 1), (DELTA, 1)],
+                vec![(BLOSC_SHUFFLE, 4), (DELTA, 4)],
+                vec![(BLOSC_SHUFFLE, 3), (DELTA, 3)],
+                vec![(BLOSC_SHUFFLE, 0), (0, 0), (DELTA, ts)],
+                vec![(BLOSC_SHUFFLE, 0), (DELTA, ts), (BLOSC_BITSHUFFLE, 0)],
+                vec![(BLOSC_BITSHUFFLE, 0), (BLOSC_SHUFFLE, 0), (DELTA, ts)],
+                vec![(DELTA, ts), (BLOSC_SHUFFLE, 0)],
+            ]);
+        }
+        for tail in [0, typesize - 1] {
+            let data: Vec<u8> = (0..1032u32)
+                .flat_map(|i| {
+                    let bytes = (f64::from(i) / 1031.0).to_le_bytes();
+                    (0..typesize).map(move |k| bytes[(k + 8 - typesize % 8) % 8])
+                })
+                .chain((0..tail).map(|k| k as u8 ^ 0x5A))
+                .collect();
+            for pipeline in &pipelines {
+                for (first_slot, clevel, splitmode) in [(0, 9, 1), (3, 9, 2), (3, 0, 2)] {
+                    let mut cparams = CParams {
+                        compcode: BLOSC_LZ4,
+                        clevel,
+                        typesize: typesize as i32,
+                        blocksize: 137 * typesize as i32,
+                        splitmode,
+                        nthreads: 1,
+                        filters: [0; BLOSC2_MAX_FILTERS],
+                        ..CParams::default()
+                    };
+                    for (i, &(filter, meta)) in pipeline.iter().enumerate() {
+                        cparams.filters[first_slot + i] = filter;
+                        cparams.filters_meta[first_slot + i] = meta;
+                    }
+                    let case = format!("{typesize} {tail} {pipeline:?} {first_slot} {clevel}");
+                    let chunk = compress(&data, &cparams).unwrap();
+                    let c_chunk = c_compress(&data, &cparams);
+                    // LZ4 of C can write other bytes for small blocks, because it keeps its table.
+                    let filtered = |chunk: &[u8]| {
+                        let mut chunk = chunk.to_vec();
+                        chunk[BLOSC2_CHUNK_FILTER_CODES..][..BLOSC2_MAX_FILTERS].fill(0);
+                        c_decompress(&chunk, data.len())
+                    };
+                    assert!(filtered(&chunk) == filtered(&c_chunk), "{case}");
+                    assert!(chunk[..12] == c_chunk[..12] && chunk[16..32] == c_chunk[16..32]);
+                    assert!(c_decompress(&chunk, data.len()) == data, "C: {case}");
+                    for nthreads in [1, 4] {
+                        let decoded =
+                            blosc2_pure_rs::compress::decompress_with_threads(&c_chunk, nthreads);
+                        assert!(decoded.unwrap() == data, "Rust: {case}");
+                    }
+                }
+            }
+        }
+    }
+}

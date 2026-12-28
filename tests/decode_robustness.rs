@@ -683,3 +683,49 @@ fn delta_after_a_filter_of_the_user_round_trips() {
         }
     }
 }
+
+/// The chunk of test_blosc1_bitshuffle_leftover.c of C-Blosc2, made by C-Blosc 1: 129 bytes of
+/// one-byte elements, so that one is left after the groups of eight.
+#[test]
+fn blosc1_bitshuffle_keeps_leftover_bytes() {
+    #[rustfmt::skip]
+    let chunk = [
+        0x02, 0x01, 0x34, 0x02, 0x81, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x6c, 0x00, 0x00, 0x00,
+        0x18, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x00, 0x4b, 0x00, 0x00, 0x00, 0x13, 0x00, 0x01, 0x00,
+        0x13, 0xaa, 0x01, 0x00, 0x13, 0xcc, 0x01, 0x00, 0x13, 0xf0, 0x01, 0x00, 0x23, 0x00, 0xff, 0x02,
+        0x00, 0x23, 0x00, 0xff, 0x04, 0x00, 0x40, 0x00, 0x00, 0xff, 0xff, 0x0c, 0x00, 0x02, 0x02, 0x00,
+        0x00, 0x0c, 0x00, 0x00, 0x02, 0x00, 0x03, 0x3f, 0x00, 0x13, 0xaa, 0x3f, 0x00, 0x13, 0xcc, 0x3f,
+        0x00, 0x13, 0xf0, 0x3e, 0x00, 0x03, 0x3c, 0x00, 0x02, 0x38, 0x00, 0x00, 0x30, 0x00, 0x80, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x80,
+    ];
+    let expected: Vec<u8> = (0..129).collect();
+    assert_eq!(decompress(&chunk).unwrap(), expected);
+}
+
+/// From test_bytedelta.c of C-Blosc2: bytes after the last whole element are kept.
+#[cfg(feature = "plugin-bytedelta")]
+#[test]
+fn bytedelta_keeps_partial_elements() {
+    let data: Vec<u8> = (0..4096u32).map(|i| (i * 7 + 3) as u8).collect();
+    for typesize in 2..=9usize {
+        for len in (32..data.len())
+            .filter(|len| len % typesize != 0)
+            .step_by(5)
+        {
+            for slots in [
+                vec![(4, BLOSC_SHUFFLE), (5, BLOSC_FILTER_BYTEDELTA)],
+                vec![(5, BLOSC_FILTER_BYTEDELTA)],
+            ] {
+                let mut cparams = CParams {
+                    typesize: typesize as i32,
+                    filters: filters(&slots),
+                    ..CParams::default()
+                };
+                cparams.filters_meta[5] = typesize as u8;
+                let chunk = compress(&data[..len], &cparams).unwrap();
+                let decoded = decompress(&chunk).unwrap();
+                assert!(decoded == data[..len], "{typesize} {len} {slots:?}");
+            }
+        }
+    }
+}
