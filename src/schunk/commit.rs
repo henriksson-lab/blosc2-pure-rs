@@ -1,7 +1,6 @@
 //! The one way in which changes of chunks and metadata get done.
 
 use super::*;
-use frame_file::PART_BYTES;
 
 /// What [`Schunk::apply`] does.
 #[derive(Default)]
@@ -142,34 +141,16 @@ impl Schunk {
     ///
     /// The caller must have the claim of [`Self::begin_write`].
     ///
-    /// If the replaced chunks of an attached frame take more than [`PART_BYTES`], they are
-    /// written in parts, so that the file does not grow by the size of all of them. After
-    /// an error some parts can be done then. This is only possible if the chunks keep
-    /// their size and kind, as a frame says these for all of them.
-    pub(super) fn apply(&mut self, mut change: ChunkChange) -> Result<(), &'static str> {
-        if matches!(self.stored_frame(), Some(Stored::InPlace(_))) {
-            let replaced = change.edit.replaced.iter();
-            let size: u64 = replaced.map(|(_, chunk)| chunk.len() as u64).sum();
-            // This also checks all of it before a part is written.
-            let can_split = size > PART_BYTES && {
-                let contents = self.contents()?;
-                let (old, new) = (
-                    contents.totals(),
-                    contents.totals_after(&change.edit)?.totals,
-                );
-                (old.regular_nbytes, old.vlblocks) == (new.regular_nbytes, new.vlblocks)
-            };
-            if can_split {
-                while let Some(part) = change.edit.split_off_part(PART_BYTES) {
-                    self.apply_at_once(ChunkChange {
-                        edit: ChunkEdit::replace(part),
-                        chunksize: ChunksizeRule::Keep,
-                        ..ChunkChange::default()
-                    })?;
-                }
-            }
+    /// Callers with much new data do several changes, see [`Self::part_bytes`]. If one still
+    /// has too much for the file at once, and that fails half way, some chunks are replaced.
+    /// The error then is [`PARTLY_WRITTEN`], and this schunk is as the file.
+    pub(super) fn apply(&mut self, change: ChunkChange) -> Result<(), &'static str> {
+        let result = self.apply_at_once(change);
+        if result == Err(PARTLY_WRITTEN) {
+            // The next change does it otherwise.
+            let _ = self.follow_file();
         }
-        self.apply_at_once(change)
+        result
     }
 
     fn apply_at_once(&mut self, change: ChunkChange) -> Result<(), &'static str> {

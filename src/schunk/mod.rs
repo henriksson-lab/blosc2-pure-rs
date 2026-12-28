@@ -37,6 +37,7 @@ mod frame_lock;
 mod lazy;
 mod locks;
 mod metalayers;
+mod new_schunk;
 mod on_disk;
 mod read;
 mod shared;
@@ -74,8 +75,10 @@ pub use self::lazy::{LazyChunkRef, LazySchunk, SchunkLazyChunkAccessor};
 use self::locks::*;
 pub use self::metalayers::Metalayer;
 use self::metalayers::*;
+pub(crate) use self::new_schunk::*;
 pub use self::on_disk::*;
 use self::read::*;
+pub(crate) use self::read::{ChunkReader, ChunkSnapshot, ChunkWriter};
 pub(crate) use self::shared::Present;
 use self::shared::*;
 pub(crate) use self::storage::FrameStorage;
@@ -320,7 +323,8 @@ impl Schunk {
         cparams: CParams,
         dparams: DParams,
     ) -> Result<Self, &'static str> {
-        self.copy_with_b2nd_metadata(cparams, dparams, None)
+        let copied = self.copy_with_b2nd_metadata(cparams, dparams, None, None);
+        copied.map_err(BuildError::in_memory)
     }
 
     pub(crate) fn copy_with_b2nd_metadata(
@@ -328,7 +332,8 @@ impl Schunk {
         mut cparams: CParams,
         dparams: DParams,
         b2nd: Option<Vec<u8>>,
-    ) -> Result<Self, &'static str> {
+        file: Option<NewFile<'_>>,
+    ) -> Result<Self, BuildError> {
         if cparams.blocksize == 0 {
             cparams.blocksize = self.cparams.blocksize;
         }
@@ -352,34 +357,38 @@ impl Schunk {
         }
         copied.vlmetalayers = self.vlmetalayers.clone();
         copied.vlmetalayer_encoded = vec![None; copied.vlmetalayers.len()];
+        // C needs the size to add chunks to a copy without any.
+        copied.chunksize = self.chunksize;
 
-        if self.has_vlblocks()
+        let is_stored = self.has_vlblocks()
             || (schunk_cparams_raw_copy_compatible(&self.cparams, &copied.cparams)
-                && self.dparams.postfilter.is_none())
-        {
+                && self.dparams.postfilter.is_none());
+        if is_stored && file.is_none() {
             // The chunks may be in a file that is larger than the memory.
             let contents = self.last_contents();
             let totals = *contents.totals();
-            let rule = match totals.regular_nbytes {
-                0 if totals.nchunks > 0 => ChunksizeRule::Variable,
-                size => ChunksizeRule::DerivedOr(size),
-            };
-            (copied.chunksize, copied.variable_chunks) = rule.chunksize_after(0, false, &totals);
+            if totals.nchunks > 0 {
+                let rule = match totals.regular_nbytes {
+                    0 => ChunksizeRule::Variable,
+                    size => ChunksizeRule::DerivedOr(size),
+                };
+                (copied.chunksize, copied.variable_chunks) =
+                    rule.chunksize_after(0, false, &totals);
+            }
             copied.set_totals(&totals);
             copied.backing = Backing::new(contents, None);
-        } else {
-            let chunks = self.chunk_snapshot()?;
-            let mut reader = chunks.unmasked_reader();
-            let mut writer = copied.chunk_writer();
-            for idx in 0..chunks.len() {
-                copied.append_buffer_with(&reader.read(idx)?, &mut writer)?;
-            }
+            return Ok(copied);
         }
-        if copied.nchunks() == 0 {
-            // C needs the size to add chunks to a copy that was saved.
-            copied.chunksize = self.chunksize;
+        let chunks = self.chunk_snapshot()?;
+        let mut reader = chunks.unmasked_reader();
+        let mut copied = SchunkBuilder::new(copied, file)?;
+        let mut writer = copied.chunk_writer();
+        for idx in 0..chunks.len() {
+            copied.append(match is_stored {
+                true => chunks.chunk(idx)?,
+                false => writer.compress(idx, &reader.read(idx)?)?.into(),
+            })?;
         }
-
-        Ok(copied)
+        copied.finish()
     }
 }

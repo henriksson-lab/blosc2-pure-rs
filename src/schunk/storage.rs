@@ -282,6 +282,7 @@ pub(super) fn store_frame(
         StoreError::Changed => FRAME_CHANGED,
         StoreError::NoRoom => NO_ROOM,
         StoreError::TooLarge => TOO_LARGE,
+        StoreError::PartlyWritten => PARTLY_WRITTEN,
         StoreError::Unreadable(err) => err,
         StoreError::Io(_) => "Failed to write attached frame",
     })
@@ -745,7 +746,7 @@ impl Schunk {
     /// nothing. So the file has free space, which `cbytes` and [`Self::frame_len`]
     /// include, and which later changes use. If the process is killed or a write fails,
     /// the file has the frame from before or after the change. Only replacing more than
-    /// 64 MB of chunks at once is done in parts, if they keep their size. After a power
+    /// 48 MB of chunks at once is done in parts, if they keep their size. After a power
     /// failure the file may not be readable.
     ///
     /// Up to 64 MB the file is written as a whole and then replaced if metalayers get

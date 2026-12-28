@@ -8,24 +8,33 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+static FREED: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn count(allocated: usize, freed: usize) {
+    let allocated = ALLOCATED.fetch_add(allocated, Ordering::Relaxed) + allocated;
+    let freed = FREED.fetch_add(freed, Ordering::Relaxed) + freed;
+    PEAK.fetch_max(allocated.saturating_sub(freed), Ordering::Relaxed);
+}
 
 struct Counting;
 
 // SAFETY: everything is passed on to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+        count(layout.size(), 0);
         System.alloc(layout)
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+        count(layout.size(), 0);
         System.alloc_zeroed(layout)
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        ALLOCATED.fetch_add(size, Ordering::Relaxed);
+        count(size, layout.size());
         System.realloc(ptr, layout, size)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count(0, layout.size());
         System.dealloc(ptr, layout)
     }
 }
@@ -186,4 +195,53 @@ fn edits_cost_what_they_change() {
             }
         }
     }
+}
+
+/// Bytes in use at the same time on top of those before `f`.
+fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = ALLOCATED.load(Ordering::Relaxed) - FREED.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let result = f();
+    (result, PEAK.load(Ordering::Relaxed) - before)
+}
+
+#[test]
+fn new_arrays_do_not_unpack_all_items() {
+    let _alone = ALONE.lock();
+    const SIDE: i64 = 8192;
+    let cparams = CParams {
+        typesize: 1,
+        nthreads: 1,
+        ..Default::default()
+    };
+    let layout = |chunk: i32| {
+        B2ndMeta::with_default_dtype(vec![SIDE; 2], vec![chunk; 2], vec![chunk / 4; 2], 1).unwrap()
+    };
+    let row: Vec<u8> = (0..SIDE).map(|i| (i / 40) as u8).collect();
+    let data = row.repeat(SIDE as usize);
+    let dparams = DParams::default();
+    let array =
+        B2ndArray::from_dense_buffer(layout(512), &data, cparams.clone(), dparams.clone()).unwrap();
+    drop(data);
+    // 64 MB of items. In memory are 16 MB of them, a few chunks and the result.
+    let limit = 26_000_000;
+    let (_, bytes) = peak(|| {
+        let copy = array.copy_with_meta(layout(640), cparams.clone(), dparams.clone());
+        copy.unwrap()
+    });
+    assert!(bytes < limit, "copy: {bytes}");
+    let (part, bytes) = peak(|| array.slice(&[7, 9], &[SIDE, SIDE]).unwrap());
+    assert!(bytes < limit, "slice: {bytes}");
+    let (_, bytes) = peak(|| {
+        let both = part.concatenate_with_meta(&part, 0, layout(640), cparams, dparams);
+        both.unwrap()
+    });
+    assert!(bytes < limit, "concatenate: {bytes}");
+    let mut grown = part.copy_array().unwrap();
+    let (_, bytes) = peak(|| grown.concatenate_in_place(&part, 1).unwrap());
+    assert!(bytes < limit / 4, "concatenate_in_place: {bytes}");
+
+    // A slice of whole chunks takes them as they are.
+    let (_, bytes) = peak(|| array.slice(&[512, 0], &[SIDE, 4096]).unwrap());
+    assert!(bytes < 2_000_000, "aligned slice: {bytes}");
 }

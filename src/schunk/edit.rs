@@ -586,13 +586,30 @@ impl Schunk {
     ///
     /// The replacement length defines the slice length; chunk boundaries and
     /// uncompressed chunk sizes are preserved.
+    ///
+    /// This is one change: if it fails, everything is as before. Only in a file, a change of
+    /// more than 48 MB of compressed chunks is done in parts, so that they need not all be
+    /// in memory. If it fails after the first part, some chunks have the new bytes and
+    /// others the old ones, and the error says so.
     pub fn set_slice(&mut self, start: usize, data: &[u8]) -> Result<(), &'static str> {
         let _claim = self.begin_write()?;
+        let mut done = self.set_first_bytes(start, data)?;
+        while done < data.len() {
+            // The sizes of the chunks stay as they are.
+            let next = self.set_first_bytes(start + done, &data[done..]);
+            done += next.map_err(|_| PARTLY_WRITTEN)?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite the bytes from `start` on with as many of `data` as one change can have,
+    /// and return how many that are.
+    fn set_first_bytes(&mut self, start: usize, data: &[u8]) -> Result<usize, &'static str> {
         let chunks = self.chunk_snapshot()?;
         let slice = chunks.locate_slice(start, data.len())?;
         let end = slice.end;
         if data.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         if self.has_vlblocks() {
             return Err("Cannot set byte slices on VL-block chunks");
@@ -600,7 +617,8 @@ impl Schunk {
 
         let mut reader = chunks.unmasked_reader();
         let mut writer = self.chunk_writer();
-        let mut replacements = Vec::new();
+        let mut replacements: Vec<(usize, ChunkBytes)> = Vec::new();
+        let mut nbytes = 0;
         let mut replacement_pos = 0usize;
         let mut chunk_start = slice.first_start;
 
@@ -631,14 +649,15 @@ impl Schunk {
                     chunk_data[local_start..local_end].copy_from_slice(replacement);
                     replacements.push((idx, writer.compress(idx, &chunk_data)?.into()));
                 }
+                nbytes += replacements.last().map_or(0, |(_, chunk)| chunk.len());
             }
-            if chunk_end >= end {
+            if chunk_end >= end || nbytes >= self.part_bytes() {
                 break;
             }
             chunk_start = chunk_end;
         }
 
-        if replacement_pos != data.len() {
+        if replacement_pos != data.len() && nbytes < self.part_bytes() {
             return Err("Slice range out of bounds");
         }
 
@@ -647,7 +666,8 @@ impl Schunk {
         self.apply(ChunkChange {
             edit: ChunkEdit::replace(replacements),
             ..ChunkChange::default()
-        })
+        })?;
+        Ok(replacement_pos)
     }
 
     /// Overwrite an item slice `[start, stop)` using `self.cparams.typesize`.

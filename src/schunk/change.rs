@@ -134,25 +134,6 @@ impl ChunkEdit {
         }
     }
 
-    /// Take the first chunks to replace, up to `max_bytes` or a single one, unless they are
-    /// the last.
-    pub(super) fn split_off_part(&mut self, max_bytes: u64) -> Option<Vec<(usize, ChunkBytes)>> {
-        let mut bytes = 0;
-        let fits = |(_, chunk): &&(usize, ChunkBytes)| {
-            let is_first = bytes == 0;
-            bytes += chunk.len() as u64;
-            is_first || bytes <= max_bytes
-        };
-        let count = self.replaced.iter().take_while(fits).count();
-        let rest = self.replaced.split_off(count);
-        let part = std::mem::replace(&mut self.replaced, rest);
-        if self.replaced.is_empty() {
-            self.replaced = part;
-            return None;
-        }
-        Some(part)
-    }
-
     /// Whether the chunks stay as they are, so that only metadata may change.
     pub(super) fn is_empty(&self) -> bool {
         self.replaced.is_empty() && !self.changes_layout()
@@ -363,6 +344,8 @@ pub(super) enum StoreError {
     NoRoom,
     /// The file has to be written again, and is too large for that.
     TooLarge,
+    /// Only some chunks were replaced.
+    PartlyWritten,
     /// A chunk that stays cannot be read.
     Unreadable(&'static str),
     /// Callers only get to know that something failed.

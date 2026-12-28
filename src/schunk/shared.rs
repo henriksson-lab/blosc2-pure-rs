@@ -415,7 +415,7 @@ impl Schunk {
         Ok(is_same)
     }
 
-    fn follow_file(&mut self) -> Result<(), &'static str> {
+    pub(super) fn follow_file(&mut self) -> Result<(), &'static str> {
         let Some(fresh) = self.look_at_file()? else {
             return Ok(());
         };

@@ -471,13 +471,53 @@ fn write_sframe_dir_contents(parts: &FrameParts<'_>, path: &Path) -> std::io::Re
     Ok(layout)
 }
 
+/// A new sparse frame whose chunks are written one by one.
+pub(in crate::schunk) struct SframeStreamWriter {
+    index: StreamIndex,
+    staging: SframeStagingDir,
+    target: PathBuf,
+}
+
+impl SframeStreamWriter {
+    /// `template` has the metadata, its chunks do not matter.
+    pub(in crate::schunk) fn new(template: &Schunk, path: &Path) -> std::io::Result<Self> {
+        let target = resolve_sframe_dir(path);
+        Ok(Self {
+            index: StreamIndex::new(template, true),
+            staging: SframeStagingDir::new(&target)?,
+            target,
+        })
+    }
+
+    pub(in crate::schunk) fn append_compressed_chunk(
+        &mut self,
+        chunk: &[u8],
+    ) -> std::io::Result<()> {
+        let Some((id, stored)) = self.index.add(chunk)? else {
+            return Ok(());
+        };
+        let path = sframe_chunk_path_for_id(self.staging.path(), id)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        std::fs::write(path, &stored)
+    }
+
+    /// Put the frame in its place.
+    pub(in crate::schunk) fn finish(self) -> std::io::Result<()> {
+        let (header, tail) = self.index.header_and_tail();
+        let index = [header, tail].concat();
+        std::fs::write(self.staging.path().join("chunks.b2frame"), index)?;
+        let (_change, timeout) = lock_sframe_writers(sframe_slot(&self.target));
+        self.staging.publish(&self.target, timeout).map(|_| ())
+    }
+}
+
 /// Whether `name` is a file name used inside sparse frame directories.
 fn is_sframe_file_name(name: &std::ffi::OsStr) -> bool {
     name == "chunks.b2frame" || name == frame_lock::SUFFIX || sframe_chunk_id(name).is_some()
 }
 
 /// The ID of a chunk file.
-pub(super) fn sframe_chunk_id(name: &std::ffi::OsStr) -> Option<u64> {
+pub(in crate::schunk) fn sframe_chunk_id(name: &std::ffi::OsStr) -> Option<u64> {
     let id = name.to_str()?.strip_suffix(".chunk")?;
     let is_id = id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit());
     u64::from_str_radix(id, 16).ok().filter(|_| is_id)

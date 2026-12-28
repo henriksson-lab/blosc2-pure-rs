@@ -20,6 +20,8 @@
     clippy::type_complexity
 )]
 
+mod build;
+
 use crate::compress::{self, CParams, ChunkBlocks, DParams};
 use crate::constants::{
     BLOSC2_ERROR_DATA, BLOSC2_ERROR_FAILURE, BLOSC2_ERROR_FILE_OPEN, BLOSC2_ERROR_FILE_WRITE,
@@ -32,8 +34,12 @@ use crate::constants::{
 };
 use crate::filters::filter_can_be_lossy;
 use crate::header::ChunkHeader;
-use crate::schunk::{blosc2_schunk_to_buffer, ChunkBytes, FrameStorage, Schunk, StdioParams};
+use crate::schunk::{
+    blosc2_schunk_to_buffer, ChunkBytes, FrameStorage, Schunk, SchunkBuilder, StdioParams,
+    PARTLY_WRITTEN,
+};
 use crate::utils::normalized_path;
+use build::{build_array, schunk_for_array, BuildError, NewFile, Part, StoredChunks};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -739,6 +745,19 @@ pub fn b2nd_from_cbuffer_ctx_c(
         Ok(array) => array,
         Err(err) => return (b2nd_array_error_code(err), None),
     };
+    let has_file = ctx.storage.as_ref().is_some_and(|s| s.urlpath.is_some());
+    let required = array.preflight_dense_cbuffer_len().ok();
+    let given = usize::try_from(buffersize)
+        .ok()
+        .and_then(|len| data.get(..len));
+    let data_for_file =
+        given.filter(|data| required.is_some_and(|len| 0 < len && len <= data.len()));
+    if let Some(data) = data_for_file.filter(|_| has_file) {
+        return b2nd_ctx_build_to_c(ctx, |file| {
+            let (cparams, dparams) = (ctx.cparams.clone(), ctx.dparams.clone());
+            B2ndArray::from_cbuffer_in(ctx.meta.clone(), data, cparams, dparams, &metalayers, file)
+        });
+    }
     match b2nd_fill_created_array_from_cbuffer_c(array, data, buffersize) {
         (BLOSC2_ERROR_SUCCESS, Some(array)) => b2nd_ctx_array_result_to_c(ctx, Ok(array)),
         result => result,
@@ -1162,10 +1181,16 @@ pub fn b2nd_copy_c(
 /// C-style context adapter for [`B2ndArray::copy_with_meta`].
 pub fn b2nd_copy_ctx_c(ctx: &mut B2ndContext, array: &B2ndArray) -> (i32, Option<B2ndArray>) {
     ctx.meta.shape = array.meta.shape.clone();
-    b2nd_ctx_array_result_to_c(
-        ctx,
-        array.copy_with_meta(ctx.meta.clone(), ctx.cparams.clone(), ctx.dparams.clone()),
-    )
+    if array.schunk.chunksize == 0 || array.schunk.has_vlblocks() {
+        // A file cannot get such chunks one by one.
+        let (cparams, dparams) = (ctx.cparams.clone(), ctx.dparams.clone());
+        let copied = array.copy_with_meta(ctx.meta.clone(), cparams, dparams);
+        return b2nd_ctx_array_result_to_c(ctx, copied);
+    }
+    b2nd_ctx_build_to_c(ctx, |file| {
+        let (cparams, dparams) = (ctx.cparams.clone(), ctx.dparams.clone());
+        array.copy_in(ctx.meta.clone(), cparams, dparams, file)
+    })
 }
 
 /// C-name alias for [`B2ndArray::concatenate_with_meta`] and
@@ -1261,10 +1286,10 @@ pub fn b2nd_concatenate_ctx_c(
     ctx.meta.shape = array.meta.shape.clone();
     let mut meta = ctx.meta.clone();
     meta.shape = shape;
-    b2nd_ctx_array_result_to_c(
-        ctx,
-        array.concatenate_with_meta(other, axis, meta, ctx.cparams.clone(), ctx.dparams.clone()),
-    )
+    b2nd_ctx_build_to_c(ctx, |file| {
+        let (cparams, dparams) = (ctx.cparams.clone(), ctx.dparams.clone());
+        array.concatenate_in(other, axis, meta, cparams, dparams, file)
+    })
 }
 
 /// Signed-axis C-style context adapter for [`b2nd_concatenate`].
@@ -1336,17 +1361,17 @@ pub fn b2nd_get_slice_ctx_c(
         Err(_) => return (BLOSC2_ERROR_INVALID_PARAM, None),
     }
     let metalayers = ctx.metalayer_refs();
-    b2nd_ctx_array_result_to_c(
-        ctx,
-        array.slice_with_meta_and_metalayers(
+    b2nd_ctx_build_to_c(ctx, |file| {
+        array.slice_in(
             start,
             stop,
             ctx.meta.clone(),
             ctx.cparams.clone(),
             ctx.dparams.clone(),
             &metalayers,
-        ),
-    )
+            file,
+        )
+    })
 }
 
 /// C-name alias for [`B2ndArray::slice_to_dense_buffer`].
@@ -2244,6 +2269,36 @@ fn b2nd_ctx_array_result_to_c(
     }
 }
 
+/// Build an array where the context wants it. A new file gets the chunks one by one.
+fn b2nd_ctx_build_to_c(
+    ctx: &B2ndContext,
+    build: impl FnOnce(Option<NewFile<'_>>) -> Result<B2ndArray, BuildError>,
+) -> (i32, Option<B2ndArray>) {
+    let storage = ctx.storage.as_ref();
+    let target = storage.and_then(|storage| Some((storage.contiguous, storage.urlpath.as_ref()?)));
+    // Without items there are no chunks for a file.
+    let target = target.filter(|_| !ctx.meta.shape.contains(&0));
+    let Some((contiguous, path)) = target else {
+        return b2nd_ctx_array_result_to_c(ctx, build(None).map_err(BuildError::in_memory));
+    };
+    let path = normalized_path(path.as_path());
+    if path.as_ref().exists() {
+        return (b2nd_ctx_storage_error_code(DESTINATION_EXISTS), None);
+    }
+    let file = NewFile {
+        path: path.as_ref(),
+        storage: match contiguous {
+            true => FrameStorage::Contiguous,
+            false => FrameStorage::Sparse,
+        },
+    };
+    match build(Some(file)) {
+        Ok(array) => (BLOSC2_ERROR_SUCCESS, Some(array)),
+        Err(BuildError::Data(err)) => (b2nd_array_error_code(err), None),
+        Err(BuildError::File(err)) => (b2nd_ctx_storage_error_code(&err), None),
+    }
+}
+
 fn b2nd_get_slice_array_with_meta_c(
     array: &B2ndArray,
     start: &[i64],
@@ -2265,6 +2320,8 @@ fn b2nd_get_slice_array_with_meta_c(
     array.slice_with_meta_and_metalayers(start, stop, meta, cparams, dparams, metalayers)
 }
 
+const DESTINATION_EXISTS: &str = "B2ND destination already exists";
+
 fn finish_ctx_array_storage(ctx: &B2ndContext, mut array: B2ndArray) -> Result<B2ndArray, String> {
     let Some(storage) = &ctx.storage else {
         return Ok(array);
@@ -2280,7 +2337,7 @@ fn finish_ctx_array_storage(ctx: &B2ndContext, mut array: B2ndArray) -> Result<B
 
     let path = normalized_path(urlpath.as_path());
     if path.as_ref().exists() {
-        return Err("B2ND destination already exists".to_string());
+        return Err(DESTINATION_EXISTS.to_string());
     }
     if storage.contiguous {
         array
@@ -2347,7 +2404,7 @@ fn b2nd_array_error_code(err: &str) -> i32 {
 }
 
 fn b2nd_ctx_storage_error_code(err: &str) -> i32 {
-    if err == "B2ND destination already exists" {
+    if err == DESTINATION_EXISTS {
         BLOSC2_ERROR_FILE_WRITE
     } else if err.contains("Failed to read file")
         || err.contains("Failed to open")
@@ -2920,42 +2977,14 @@ impl B2ndArray {
 
     fn from_special(
         meta: B2ndMeta,
-        mut cparams: CParams,
+        cparams: CParams,
         dparams: DParams,
         special: u8,
         metalayers: &[(&str, &[u8])],
     ) -> Result<Self, &'static str> {
-        meta.validate()?;
-        let typesize = b2nd_cparams_typesize(&cparams)?;
-        b2nd_validate_cparams_for_array(&cparams)?;
-        let chunk_nbytes = extchunk_nitems(&meta)?
-            .checked_mul(typesize)
-            .ok_or("B2ND chunk too large")?;
-        if chunk_nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
-            return Err("B2ND chunk too large");
-        }
-        let block_nbytes = product_i32(&meta.blockshape)?
-            .checked_mul(typesize)
-            .ok_or("B2ND block too large")?;
-        if block_nbytes > BLOSC2_MAXBLOCKSIZE {
-            return Err("B2ND block too large");
-        }
-        cparams.blocksize = block_nbytes as i32;
-
-        let chunk_grid = chunk_grid(&meta)?;
-        let chunk_count = product_usize(&chunk_grid)?;
-        let stored_nitems = chunk_count
-            .checked_mul(extchunk_nitems(&meta)?)
-            .ok_or("B2ND buffer too large")?;
-
-        let mut schunk = Schunk::new(cparams, dparams);
-        schunk.set_storage(FrameStorage::Sparse);
-        schunk.chunksize = chunk_nbytes;
-        let encoded_meta = meta.serialize()?;
-        schunk.cparams.b2nd_metalayer = Some(encoded_meta.clone());
-        schunk.dparams.b2nd_metalayer = Some(encoded_meta.clone());
-        schunk.add_metalayer(B2ND_METALAYER_NAME, &encoded_meta)?;
-        add_fixed_metalayers(&mut schunk, metalayers)?;
+        let mut schunk = schunk_for_array(&meta, cparams, dparams, metalayers)?;
+        let stored_nitems = stored_nitems(&meta)?;
+        let chunk_nbytes = schunk.chunksize;
         schunk.fill_special(stored_nitems, special, chunk_nbytes)?;
 
         Ok(Self::from_parts(meta, schunk))
@@ -2964,44 +2993,13 @@ impl B2ndArray {
     fn from_repeatval(
         meta: B2ndMeta,
         value: &[u8],
-        mut cparams: CParams,
+        cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
     ) -> Result<Self, &'static str> {
-        meta.validate()?;
-        let typesize = b2nd_cparams_typesize(&cparams)?;
-        b2nd_validate_cparams_for_array(&cparams)?;
-        if value.len() != typesize {
-            return Err("B2ND fill value size does not match typesize");
-        }
-        let chunk_nbytes = extchunk_nitems(&meta)?
-            .checked_mul(typesize)
-            .ok_or("B2ND chunk too large")?;
-        if chunk_nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
-            return Err("B2ND chunk too large");
-        }
-        let block_nbytes = product_i32(&meta.blockshape)?
-            .checked_mul(typesize)
-            .ok_or("B2ND block too large")?;
-        if block_nbytes > BLOSC2_MAXBLOCKSIZE {
-            return Err("B2ND block too large");
-        }
-        cparams.blocksize = block_nbytes as i32;
-
-        let chunk_grid = chunk_grid(&meta)?;
-        let chunk_count = product_usize(&chunk_grid)?;
-        let stored_nitems = chunk_count
-            .checked_mul(extchunk_nitems(&meta)?)
-            .ok_or("B2ND buffer too large")?;
-
-        let mut schunk = Schunk::new(cparams, dparams);
-        schunk.set_storage(FrameStorage::Sparse);
-        schunk.chunksize = chunk_nbytes;
-        let encoded_meta = meta.serialize()?;
-        schunk.cparams.b2nd_metalayer = Some(encoded_meta.clone());
-        schunk.dparams.b2nd_metalayer = Some(encoded_meta.clone());
-        schunk.add_metalayer(B2ND_METALAYER_NAME, &encoded_meta)?;
-        add_fixed_metalayers(&mut schunk, metalayers)?;
+        let mut schunk = schunk_for_array(&meta, cparams, dparams, metalayers)?;
+        let stored_nitems = stored_nitems(&meta)?;
+        let chunk_nbytes = schunk.chunksize;
         schunk.fill_repeatval(stored_nitems, value, chunk_nbytes)?;
 
         Ok(Self::from_parts(meta, schunk))
@@ -3027,10 +3025,22 @@ impl B2ndArray {
     pub fn from_cbuffer_with_metalayers(
         meta: B2ndMeta,
         data: &[u8],
-        mut cparams: CParams,
+        cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
     ) -> Result<Self, &'static str> {
+        Self::from_cbuffer_in(meta, data, cparams, dparams, metalayers, None)
+            .map_err(BuildError::in_memory)
+    }
+
+    fn from_cbuffer_in(
+        meta: B2ndMeta,
+        data: &[u8],
+        cparams: CParams,
+        dparams: DParams,
+        metalayers: &[(&str, &[u8])],
+        file: Option<NewFile<'_>>,
+    ) -> Result<Self, BuildError> {
         meta.validate()?;
         let typesize = b2nd_cparams_typesize(&cparams)?;
         b2nd_validate_cparams_for_array(&cparams)?;
@@ -3039,50 +3049,22 @@ impl B2ndArray {
             .checked_mul(typesize)
             .ok_or("B2ND buffer too large")?;
         if data.len() < expected_len {
-            return Err("B2ND buffer size does not match shape and typesize");
+            return Err("B2ND buffer size does not match shape and typesize".into());
         }
 
-        let chunk_nbytes = extchunk_nitems(&meta)?
-            .checked_mul(typesize)
-            .ok_or("B2ND chunk too large")?;
-        if chunk_nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
-            return Err("B2ND chunk too large");
-        }
-        let block_nbytes = product_i32(&meta.blockshape)?
-            .checked_mul(typesize)
-            .ok_or("B2ND block too large")?;
-        if block_nbytes > BLOSC2_MAXBLOCKSIZE {
-            return Err("B2ND block too large");
-        }
-        cparams.blocksize = block_nbytes as i32;
-
-        let mut schunk = Schunk::new(cparams, dparams);
-        schunk.set_storage(FrameStorage::Sparse);
-        schunk.chunksize = chunk_nbytes;
-        let encoded_meta = meta.serialize()?;
-        schunk.cparams.b2nd_metalayer = Some(encoded_meta.clone());
-        schunk.dparams.b2nd_metalayer = Some(encoded_meta.clone());
-        schunk.add_metalayer(B2ND_METALAYER_NAME, &encoded_meta)?;
-        add_fixed_metalayers(&mut schunk, metalayers)?;
-
+        let schunk = schunk_for_array(&meta, cparams, dparams, metalayers)?;
+        let chunk_nbytes = schunk.chunksize;
+        let layout = B2ndLayout::new(&meta, typesize)?;
         let chunk_grid = chunk_grid(&meta)?;
-        let chunk_count = product_usize(&chunk_grid)?;
-        if chunk_count > 0 {
-            let layout = B2ndLayout::new(&meta, typesize)?;
-            let mut writer = schunk.chunk_writer();
-            for linear_chunk in 0..chunk_count {
-                let chunk_index = unravel_index(linear_chunk, &chunk_grid);
-                let mut chunk = vec![0u8; chunk_nbytes];
-                copy_dense_to_chunk(&meta, data, &layout, &chunk_index, &mut chunk)?;
-                schunk.append_buffer_with(&chunk, &mut writer)?;
-            }
+        let mut array = SchunkBuilder::new(schunk, file)?;
+        let mut writer = array.chunk_writer();
+        for linear_chunk in 0..product_usize(&chunk_grid)? {
+            let chunk_index = unravel_index(linear_chunk, &chunk_grid);
+            let mut chunk = vec![0u8; chunk_nbytes];
+            copy_dense_to_chunk(&meta, data, &layout, &chunk_index, &mut chunk)?;
+            array.append(writer.compress(linear_chunk, &chunk)?.into())?;
         }
-
-        if let Some(encoded_meta) = schunk.metalayer(B2ND_METALAYER_NAME).map(<[u8]>::to_vec) {
-            schunk.cparams.b2nd_metalayer = Some(encoded_meta.clone());
-            schunk.dparams.b2nd_metalayer = Some(encoded_meta);
-        }
-        Ok(Self::from_parts(meta, schunk))
+        Ok(Self::from_parts(meta, array.finish()?))
     }
 
     /// Reinterpret a super-chunk as a b2nd array by reading its `b2nd`
@@ -3143,7 +3125,7 @@ impl B2ndArray {
         if path.as_ref().exists() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                "B2ND destination already exists",
+                DESTINATION_EXISTS,
             ));
         }
         match self.schunk.storage() {
@@ -3344,18 +3326,10 @@ impl B2ndArray {
         if let Some(array) = &present.other {
             return array.slice(start, stop);
         }
-        let slice = validate_slice_bounds(&self.meta, start, stop)?;
-        let data = self.slice_to_dense_buffer(start, stop, &slice.extents_as_i64)?;
-        let meta = B2ndMeta::new(
-            slice.extents_as_i64,
-            self.meta.chunkshape.clone(),
-            self.meta.blockshape.clone(),
-            self.meta.dtype.clone(),
-            self.meta.dtype_format,
-        )?;
-        Self::from_dense_buffer(
-            meta,
-            &data,
+        self.slice_with_meta(
+            start,
+            stop,
+            self.meta.clone(),
             self.schunk.cparams.clone(),
             self.schunk.dparams.clone(),
         )
@@ -3384,7 +3358,24 @@ impl B2ndArray {
     ///
     /// `meta.shape` is overwritten with `stop - start`; `metalayers` are
     /// attached after the managed `b2nd` descriptor.
+    ///
+    /// Only the chunks being copied are unpacked at one time. They are taken over as they
+    /// are where the slice has the same chunks as this array.
     pub fn slice_with_meta_and_metalayers(
+        &self,
+        start: &[i64],
+        stop: &[i64],
+        meta: B2ndMeta,
+        cparams: CParams,
+        dparams: DParams,
+        metalayers: &[(&str, &[u8])],
+    ) -> Result<Self, &'static str> {
+        self.slice_in(start, stop, meta, cparams, dparams, metalayers, None)
+            .map_err(BuildError::in_memory)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn slice_in(
         &self,
         start: &[i64],
         stop: &[i64],
@@ -3392,17 +3383,23 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+        file: Option<NewFile<'_>>,
+    ) -> Result<Self, BuildError> {
         let present = self.present()?;
         if let Some(array) = &present.other {
-            return array
-                .slice_with_meta_and_metalayers(start, stop, meta, cparams, dparams, metalayers);
+            return array.slice_in(start, stop, meta, cparams, dparams, metalayers, file);
         }
         let slice = validate_slice_bounds(&self.meta, start, stop)?;
         self.validate_destination_typesize(&cparams)?;
-        let data = self.slice_to_dense_buffer(start, stop, &slice.extents_as_i64)?;
         meta.shape = slice.extents_as_i64;
-        Self::from_cbuffer_with_metalayers(meta, &data, cparams, dparams, metalayers)
+        let schunk = schunk_for_array(&meta, cparams, dparams, metalayers)?;
+        let at = vec![0; start.len()];
+        let part = Part {
+            array: self,
+            start,
+            at: &at,
+        };
+        build_array(meta, schunk, &[part], file)
     }
 
     /// Items are copied verbatim, so source and destination typesize must agree.
@@ -3434,13 +3431,24 @@ impl B2ndArray {
     /// destination context behavior for `b2nd_copy`.
     pub fn copy_with_meta(
         &self,
+        meta: B2ndMeta,
+        cparams: CParams,
+        dparams: DParams,
+    ) -> Result<Self, &'static str> {
+        self.copy_in(meta, cparams, dparams, None)
+            .map_err(BuildError::in_memory)
+    }
+
+    fn copy_in(
+        &self,
         mut meta: B2ndMeta,
         mut cparams: CParams,
         dparams: DParams,
-    ) -> Result<Self, &'static str> {
+        file: Option<NewFile<'_>>,
+    ) -> Result<Self, BuildError> {
         let present = self.present()?;
         if let Some(array) = &present.other {
-            return array.copy_with_meta(meta, cparams, dparams);
+            return array.copy_in(meta, cparams, dparams, file);
         }
         meta.shape = self.meta.shape.clone();
         b2nd_validate_cparams_for_array(&cparams)?;
@@ -3448,23 +3456,26 @@ impl B2ndArray {
         cparams.blocksize =
             b2nd_c_context_blocksize(&meta.blockshape, b2nd_cparams_typesize(&cparams)?)?;
         if meta.chunkshape == self.meta.chunkshape && meta.blockshape == self.meta.blockshape {
-            let mut copied =
-                self.schunk
-                    .copy_with_b2nd_metadata(cparams, dparams, Some(meta.serialize()?))?;
-            copied.set_storage(FrameStorage::Sparse);
+            let encoded = Some(meta.serialize()?);
+            let mut copied = self
+                .schunk
+                .copy_with_b2nd_metadata(cparams, dparams, encoded, file)?;
+            if file.is_none() {
+                copied.set_storage(FrameStorage::Sparse);
+            }
             return Ok(Self::from_parts(meta, copied));
         }
 
         let fixed_metalayers = user_fixed_metalayers(&self.schunk);
-        let mut copied = Self::from_cbuffer_with_metalayers(
-            meta,
-            &self.to_dense_buffer()?,
-            cparams,
-            dparams,
-            &fixed_metalayers,
-        )?;
-        copy_vlmetalayers(&self.schunk, &mut copied.schunk)?;
-        Ok(copied)
+        let mut schunk = schunk_for_array(&meta, cparams, dparams, &fixed_metalayers)?;
+        copy_vlmetalayers(&self.schunk, &mut schunk)?;
+        let origin = vec![0; self.meta.ndim()];
+        let part = Part {
+            array: self,
+            start: &origin,
+            at: &origin,
+        };
+        build_array(meta, schunk, &[part], file)
     }
 
     /// Concatenate two arrays along `axis`, returning a new array.
@@ -3500,28 +3511,23 @@ impl B2ndArray {
             let other = other.get();
             let mut new_meta = array.meta.clone();
             new_meta.shape = array.concatenated_shape(other, axis)?;
-            if array.meta.shape[axis] % i64::from(array.meta.chunkshape[axis]) == 0 {
-                if let Some(chunks) = other.stored_chunks_for(&array.meta, &array.schunk.cparams)? {
-                    let other_grid = chunk_grid(&other.meta)?;
-                    let new_grid = chunk_grid(&new_meta)?;
-                    let first =
-                        (array.meta.shape[axis] / i64::from(array.meta.chunkshape[axis])) as usize;
-                    let mut added = Vec::with_capacity(chunks.len());
-                    for (idx, chunk) in chunks.into_iter().enumerate() {
-                        let mut chunk_index = unravel_index(idx, &other_grid);
-                        chunk_index[axis] += first;
-                        added.push((ravel_index(&chunk_index, &new_grid)?, chunk));
-                    }
-                    return array.resize_and_fill(
-                        new_meta.shape,
-                        None,
-                        B2ndNewCells::Chunks(added),
-                    );
+            // A view of this array could not be read any more once the shape has changed.
+            let copy;
+            let other = match other.schunk.shares_chunks_with(&array.schunk) {
+                true => {
+                    copy = other.clone();
+                    &copy
                 }
-            }
-            let data = other.to_dense_buffer()?;
-            let buffershape = other.meta.shape.clone();
-            array.append(axis, &buffershape, &data)
+                false => other,
+            };
+            let mut start = vec![0; array.meta.ndim()];
+            start[axis] = array.meta.shape[axis];
+            let slice = validate_slice_bounds(&new_meta, &start, &new_meta.shape)?;
+            let fill = B2ndFill {
+                slice: &slice,
+                items: NewItems::Array(other),
+            };
+            array.resize_and_fill(new_meta.shape.clone(), None, B2ndNewCells::Items(fill))
         })
     }
 
@@ -3538,247 +3544,36 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
     ) -> Result<Self, &'static str> {
-        let present = self.present()?;
-        if let Some(array) = &present.other {
-            return array.concatenate_with_meta(other, axis, meta, cparams, dparams);
-        }
-        let fixed_metalayers = user_fixed_metalayers(&self.schunk);
-        self.concatenate_with_meta_and_metalayers(
-            other,
-            axis,
-            meta,
-            cparams,
-            dparams,
-            &fixed_metalayers,
-        )
+        self.concatenate_in(other, axis, meta, cparams, dparams, None)
+            .map_err(BuildError::in_memory)
     }
 
-    fn concatenate_with_meta_and_metalayers(
+    fn concatenate_in(
         &self,
         other: &Self,
         axis: usize,
         mut meta: B2ndMeta,
         cparams: CParams,
         dparams: DParams,
-        fixed_metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+        file: Option<NewFile<'_>>,
+    ) -> Result<Self, BuildError> {
         let (own, other) = (self.present()?, other.present()?);
-        if let Some(array) = &own.other {
-            let other = other.get();
-            return array.concatenate_with_meta_and_metalayers(
-                other,
-                axis,
-                meta,
-                cparams,
-                dparams,
-                fixed_metalayers,
-            );
-        }
-        let other = other.get();
-        let ndim = self.meta.ndim();
-        let new_shape = self.concatenated_shape(other, axis)?;
-        meta.shape = new_shape.clone();
+        let (own, other) = (own.get(), other.get());
+        meta.shape = own.concatenated_shape(other, axis)?;
         b2nd_validate_cparams_for_array(&cparams)?;
-        self.validate_destination_typesize(&cparams)?;
-
-        if let Some(result) = self.try_concatenate_raw_chunks_axis0(
-            other,
-            axis,
-            &meta,
-            cparams.clone(),
-            dparams.clone(),
-        )? {
-            return Ok(result);
-        }
-        if let Some(mut result) =
-            self.stored_copy(&meta, cparams.clone(), dparams.clone(), fixed_metalayers)?
-        {
-            result.concatenate_in_place(other, axis)?;
-            return Ok(result);
-        }
-
-        let mut result = Self::zeros_with_metalayers(meta, cparams, dparams, fixed_metalayers)?;
-        copy_vlmetalayers(&self.schunk, &mut result.schunk)?;
-
-        let mut start = vec![0i64; ndim];
-        let mut stop = self.meta.shape.clone();
-        result.set_slice(&start, &stop, &self.to_dense_buffer()?)?;
-        start[axis] = self.meta.shape[axis];
-        stop = new_shape;
-        result.set_slice(&start, &stop, &other.to_dense_buffer()?)?;
-        Ok(result)
-    }
-
-    /// Copy with the same compressed chunks and the layout of `meta`, whose shape is
-    /// ignored. `None` if the chunks would not fit, see [`Self::stored_chunks_for`].
-    fn stored_copy(
-        &self,
-        meta: &B2ndMeta,
-        mut cparams: CParams,
-        dparams: DParams,
-        fixed_metalayers: &[(&str, &[u8])],
-    ) -> Result<Option<Self>, &'static str> {
-        if dparams.postfilter.is_some() {
-            return Ok(None);
-        }
-        let mut meta = meta.clone();
-        meta.shape = self.meta.shape.clone();
-        meta.validate()?;
-        cparams.blocksize =
-            b2nd_c_context_blocksize(&meta.blockshape, b2nd_cparams_typesize(&cparams)?)?;
-        let Some(chunks) = self.stored_chunks_for(&meta, &cparams)? else {
-            return Ok(None);
-        };
-
-        let encoded = meta.serialize()?;
-        let mut schunk = Schunk::new(cparams, dparams);
-        schunk.set_storage(FrameStorage::Sparse);
-        schunk.chunksize = self.checked_chunk_nbytes()?;
-        schunk.cparams.b2nd_metalayer = Some(encoded.clone());
-        schunk.dparams.b2nd_metalayer = Some(encoded.clone());
-        schunk.add_metalayer(B2ND_METALAYER_NAME, &encoded)?;
-        add_fixed_metalayers(&mut schunk, fixed_metalayers)?;
-        schunk.append_chunks(chunks)?;
-        copy_vlmetalayers(&self.schunk, &mut schunk)?;
-        Ok(Some(Self::from_parts(meta, schunk)))
-    }
-
-    /// The compressed chunks of this array, if an array with the layout of `meta` and
-    /// with `cparams` can store them as they are. `None` if there are no chunks, if
-    /// anything differs that decides how items are stored, or if user functions take
-    /// part.
-    ///
-    /// Items beyond the shape, left by an earlier resize, are replaced by zeros. Lossy
-    /// codecs and filters could change other items then, so with them the chunk is kept, as
-    /// in C. A later resize clears the items that come into view in any case.
-    fn stored_chunks_for(
-        &self,
-        meta: &B2ndMeta,
-        cparams: &CParams,
-    ) -> Result<Option<Vec<ChunkBytes>>, &'static str> {
-        // The number of threads does not change the chunks.
-        let mut own_cparams = self.schunk.cparams.clone();
-        own_cparams.nthreads = cparams.nthreads;
-        if meta.chunkshape != self.meta.chunkshape
-            || meta.blockshape != self.meta.blockshape
-            || meta.dtype != self.meta.dtype
-            || meta.dtype_format != self.meta.dtype_format
-            || self.schunk.dparams.postfilter.is_some()
-            || !cparams_raw_copy_compatible(&own_cparams, cparams)
-        {
-            return Ok(None);
-        }
-        let count = self.preflight_chunk_count()?;
-        if count == 0 {
-            return Ok(None);
-        }
-        let chunk_nbytes = self.checked_chunk_nbytes()?;
-        let chunks = self.schunk.chunk_snapshot()?;
-        let mut stored = Vec::with_capacity(count);
-        for idx in 0..count {
-            let chunk = chunks.chunk(idx)?;
-            let (nbytes, cbytes, _) = compress::chunk_sizes(&chunk)?;
-            if chunk.len() != cbytes {
-                return Err("Chunk truncated");
-            }
-            let header = ChunkHeader::read(&chunk)?;
-            if nbytes != chunk_nbytes
-                || header.vl_blocks()
-                || header.special_type() == BLOSC2_SPECIAL_UNINIT
-                || !compress::chunk_uses_only_builtin_codecs_and_filters(&chunk)
-            {
-                return Ok(None);
-            }
-            compress::validate_chunk(&chunk)?;
-            stored.push(chunk);
-        }
-
-        let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
-        let layout = B2ndLayout::new(&self.meta, typesize)?;
-        let grid = chunk_grid(&self.meta)?;
-        let mut reader = chunks.stored_reader();
-        let mut writer = self.schunk.stored_chunk_writer();
-        let is_lossy = cparams_can_be_lossy(&self.schunk.cparams);
-        let origin = vec![0; self.meta.ndim()];
-        let mut out = Vec::with_capacity(count);
-        for (idx, chunk) in stored.into_iter().enumerate() {
-            let (_, extents) = chunk_logical_region(&self.meta, &unravel_index(idx, &grid))?;
-            let is_whole = extents
-                .iter()
-                .zip(&self.meta.chunkshape)
-                .all(|(&extent, &chunk)| extent == chunk as usize);
-            if !is_whole && !is_lossy {
-                let data = reader.read(idx)?;
-                let mut clean = vec![0; chunk_nbytes];
-                for_each_chunk_run(
-                    &self.meta,
-                    &layout,
-                    &origin,
-                    &extents,
-                    &origin,
-                    &origin,
-                    |start, _, len| copy_run(&data, start, &mut clean, start, len),
-                )?;
-                if data != clean {
-                    out.push(writer.compress(idx, &clean)?.into());
-                    continue;
-                }
-            }
-            out.push(chunk);
-        }
-        Ok(Some(out))
-    }
-
-    fn try_concatenate_raw_chunks_axis0(
-        &self,
-        other: &Self,
-        axis: usize,
-        meta: &B2ndMeta,
-        cparams: CParams,
-        dparams: DParams,
-    ) -> Result<Option<Self>, &'static str> {
-        if axis != 0
-            || self.meta.ndim() == 0
-            || other.meta.ndim() != self.meta.ndim()
-            || self.schunk.dparams.postfilter.is_some()
-            || other.schunk.dparams.postfilter.is_some()
-            || !cparams_raw_copy_compatible(&self.schunk.cparams, &cparams)
-            || meta.chunkshape != self.meta.chunkshape
-            || meta.blockshape != self.meta.blockshape
-            || meta.dtype != self.meta.dtype
-            || meta.dtype_format != self.meta.dtype_format
-            || other.meta.chunkshape != self.meta.chunkshape
-            || other.meta.blockshape != self.meta.blockshape
-            || other.meta.dtype != self.meta.dtype
-            || other.meta.dtype_format != self.meta.dtype_format
-        {
-            return Ok(None);
-        }
-
-        let chunkshape = self.meta.chunkshape[0];
-        if chunkshape <= 0
-            || self.meta.shape[0] % i64::from(chunkshape) != 0
-            || other.meta.shape[0] % i64::from(chunkshape) != 0
-        {
-            return Ok(None);
-        }
-
-        // Surplus chunks would end up between the two arrays.
-        for array in [self, other] {
-            if array.schunk.nchunks() as usize != array.preflight_chunk_count()? {
-                return Ok(None);
-            }
-        }
-
-        let mut schunk = Schunk::new(cparams, dparams);
-        schunk.set_storage(FrameStorage::Sparse);
-        schunk.chunksize = self.checked_chunk_nbytes()?;
-        schunk.add_metalayer(B2ND_METALAYER_NAME, &meta.serialize()?)?;
-        add_fixed_metalayers(&mut schunk, &user_fixed_metalayers(&self.schunk))?;
-        let chunks = self.schunk.chunks().chain(other.schunk.chunks());
-        schunk.append_chunks(chunks.collect::<Result<_, _>>()?)?;
-        copy_vlmetalayers(&self.schunk, &mut schunk)?;
-        Ok(Some(Self::from_parts(meta.clone(), schunk)))
+        own.validate_destination_typesize(&cparams)?;
+        let fixed_metalayers = user_fixed_metalayers(&own.schunk);
+        let mut schunk = schunk_for_array(&meta, cparams, dparams, &fixed_metalayers)?;
+        copy_vlmetalayers(&own.schunk, &mut schunk)?;
+        let origin = vec![0; own.meta.ndim()];
+        let mut behind = origin.clone();
+        behind[axis] = own.meta.shape[axis];
+        let parts = [(own, &origin), (other, &behind)].map(|(array, at)| Part {
+            array,
+            start: &origin,
+            at,
+        });
+        build_array(meta, schunk, &parts, file)
     }
 
     fn concatenated_shape(&self, other: &Self, axis: usize) -> Result<Vec<i64>, &'static str> {
@@ -3906,6 +3701,14 @@ impl B2ndArray {
 
     /// Overwrite the half-open item slice `start..stop` from a dense row-major
     /// source buffer whose shape is `stop - start`.
+    ///
+    /// This is one change: if it fails, the array is as before. Only for an array in a file,
+    /// a change of more than 48 MB of compressed chunks is done in parts, so that they need
+    /// not all be in memory. If it fails after the first part, some chunks have the new items
+    /// and others the old ones, and the error says so. The same holds for
+    /// [`Self::set_orthogonal_selection`], [`Self::insert`], [`Self::append`] and
+    /// [`Self::concatenate_in_place`]; there the array has its new shape after the first part,
+    /// and zeros where items are missing.
     pub fn set_slice(
         &mut self,
         start: &[i64],
@@ -3946,23 +3749,38 @@ impl B2ndArray {
                 return Err("B2ND slice buffer size does not match slice shape and typesize");
             }
 
-            array.atomic_mutation(|array| {
-                let fill = B2ndFill {
-                    slice: &slice,
-                    buffershape,
-                    data,
-                };
-                array.preflight_chunk_count()?;
-                let chunks = array.schunk.chunk_snapshot()?;
-                let mut reader = chunks.unmasked_reader();
-                let updates = array.chunks_with_slice(&array.meta, &fill, |linear_chunk| {
-                    reader.read(linear_chunk)
-                })?;
-                // Else the change would have to copy the table of all chunks.
-                drop(chunks);
-                array.schunk.replace_chunks(updates)
-            })
+            array.preflight_chunk_count()?;
+            let items = NewItems::Dense { buffershape, data };
+            let fill = B2ndFill {
+                slice: &slice,
+                items,
+            };
+            array.write_slice(&fill, Some(0))
         })
+    }
+
+    /// Store the items of `fill` from its chunk `next` on, in parts if there are many. If
+    /// that is not the first chunk, a part is there already.
+    fn write_slice(
+        &mut self,
+        fill: &B2ndFill<'_>,
+        mut next: Option<usize>,
+    ) -> Result<(), &'static str> {
+        while let Some(from) = next {
+            let mut write = || {
+                let updates;
+                {
+                    let chunks = self.schunk.chunk_snapshot()?;
+                    let mut reader = chunks.unmasked_reader();
+                    (updates, next) =
+                        self.chunks_with_slice(&self.meta, fill, from, |idx| reader.read(idx))?;
+                    // Else the change would have to copy the table of all chunks.
+                }
+                self.schunk.replace_chunks(updates)
+            };
+            write().map_err(|err| if from == 0 { err } else { PARTLY_WRITTEN })?;
+        }
+        Ok(())
     }
 
     /// Read single items, one after another in the order of `coords`. These are positions
@@ -4444,24 +4262,43 @@ impl B2ndArray {
                 None => linear_chunk - before,
             }),
         };
-        let replaced = match fill {
-            B2ndNewCells::Zeros => self.chunks_with_zeroed_growth(&new_meta, resize, old_chunk)?,
-            B2ndNewCells::Chunks(chunks) => {
-                if !chunks.iter().map(|(idx, _)| idx).eq(&fresh) {
-                    return Err("B2ND resized chunk count does not match shape");
+        match fill {
+            B2ndNewCells::Zeros => {
+                let replaced = self.zero_growth_in_parts(&new_meta, resize, &old_chunk)?;
+                self.commit_chunks_and_meta(
+                    &deleted,
+                    None,
+                    &fresh,
+                    chunk_nbytes,
+                    replaced,
+                    new_meta,
+                )
+            }
+            B2ndNewCells::Items(fill) => {
+                let (replaced, next) = {
+                    let chunks = self.schunk.chunk_snapshot()?;
+                    let mut reader = chunks.unmasked_reader();
+                    self.chunks_with_slice(&new_meta, &fill, 0, |chunk| match old_chunk(chunk) {
+                        Some(chunk) => reader.read(chunk),
+                        None => Ok(vec![0; chunk_nbytes]),
+                    })?
+                };
+                if next.is_some() {
+                    // After the first part, no old items may be where new ones are missing.
+                    let zeroed = self.zero_growth_in_parts(&new_meta, resize, &old_chunk)?;
+                    self.replace_old_chunks(zeroed, &old_chunk)?;
                 }
-                chunks
+                self.commit_chunks_and_meta(
+                    &deleted,
+                    None,
+                    &fresh,
+                    chunk_nbytes,
+                    replaced,
+                    new_meta,
+                )?;
+                self.write_slice(&fill, next)
             }
-            B2ndNewCells::Dense(fill) => {
-                let chunks = self.schunk.chunk_snapshot()?;
-                let mut reader = chunks.unmasked_reader();
-                self.chunks_with_slice(&new_meta, &fill, |chunk| match old_chunk(chunk) {
-                    Some(chunk) => reader.read(chunk),
-                    None => Ok(vec![0; chunk_nbytes]),
-                })?
-            }
-        };
-        self.commit_chunks_and_meta(&deleted, None, &fresh, chunk_nbytes, replaced, new_meta)
+        }
     }
 
     /// `meta` as it goes into the present b2nd metalayer. That cannot change its
@@ -4496,9 +4333,47 @@ impl B2ndArray {
         Ok(())
     }
 
+    /// [`Self::chunks_with_zeroed_growth`] without the parts before the last one, which are
+    /// stored. Nobody sees these cells before the shape changes, so nothing is wrong if this
+    /// stops half way.
+    fn zero_growth_in_parts(
+        &mut self,
+        new_meta: &B2ndMeta,
+        resize: &B2ndResize,
+        old_chunk: &impl Fn(usize) -> Option<usize>,
+    ) -> Result<Vec<(usize, ChunkBytes)>, &'static str> {
+        let mut from = 0;
+        loop {
+            let (chunks, next) =
+                self.chunks_with_zeroed_growth(new_meta, resize, old_chunk, from)?;
+            let Some(next) = next else {
+                return Ok(chunks);
+            };
+            self.replace_old_chunks(chunks, old_chunk)?;
+            from = next;
+        }
+    }
+
+    /// Replace chunks that have their index in a new grid.
+    fn replace_old_chunks(
+        &mut self,
+        chunks: Vec<(usize, ChunkBytes)>,
+        old_chunk: &impl Fn(usize) -> Option<usize>,
+    ) -> Result<(), &'static str> {
+        let chunks = chunks.into_iter();
+        let chunks: Vec<_> = chunks
+            .filter_map(|(idx, chunk)| Some((old_chunk(idx)?, chunk)))
+            .collect();
+        match chunks.is_empty() {
+            true => Ok(()),
+            false => self.schunk.replace_chunks(chunks),
+        }
+    }
+
     /// Clear the cells that `resize` adds inside chunks that already hold data;
     /// a chunk cut by an earlier shrink still has the old items in its tail.
-    /// Returns the changed chunks with their index in `new_meta`'s grid;
+    /// Returns the changed chunks with their index in `new_meta`'s grid, starting with
+    /// chunk `from` of all that are looked at;
     /// `old_chunk` turns that into the present index, or `None` for new chunks.
     ///
     /// This works on the data as it is stored: the user's prefilter and
@@ -4507,8 +4382,9 @@ impl B2ndArray {
         &self,
         new_meta: &B2ndMeta,
         resize: &B2ndResize,
-        old_chunk: impl Fn(usize) -> Option<usize>,
-    ) -> Result<Vec<(usize, ChunkBytes)>, &'static str> {
+        old_chunk: &impl Fn(usize) -> Option<usize>,
+        from: usize,
+    ) -> Result<ChunksOfPart, &'static str> {
         let ndim = new_meta.ndim();
         let mut replaced = Vec::new();
         let mut growth = vec![None; ndim];
@@ -4524,7 +4400,7 @@ impl B2ndArray {
         }
         let chunk_grid = chunk_grid(new_meta)?;
         if self.meta.shape.contains(&0) || chunk_grid.contains(&0) {
-            return Ok(replaced);
+            return Ok((replaced, None));
         }
         // Chunk indexes that the new cells of an axis touch.
         let touched: Vec<_> = growth
@@ -4544,13 +4420,21 @@ impl B2ndArray {
         let chunks = self.schunk.chunk_snapshot()?;
         let mut reader = chunks.stored_reader();
         let mut writer = self.schunk.stored_chunk_writer();
+        let mut seen = 0;
+        let mut nbytes = 0;
         for (axis, range) in touched.iter().enumerate() {
             let Some(range) = range else {
                 continue;
             };
             let mut counts = chunk_grid.clone();
             counts[axis] = range.len();
-            for nth in 0..product_usize(&counts)? {
+            let count = product_usize(&counts)?;
+            let first = from.saturating_sub(seen).min(count);
+            seen += count;
+            for nth in first..count {
+                if nbytes >= self.schunk.part_bytes() {
+                    return Ok((replaced, Some(seen - count + nth)));
+                }
                 let mut chunk_index = unravel_index(nth, &counts);
                 chunk_index[axis] += range.start;
                 // Done already with an earlier axis.
@@ -4595,10 +4479,11 @@ impl B2ndArray {
                     data[start..start + len].fill(0);
                 })?;
                 let chunk = writer.compress(linear_chunk, &data)?;
+                nbytes += chunk.len();
                 replaced.push((linear_chunk, chunk.into()));
             }
         }
-        Ok(replaced)
+        Ok((replaced, None))
     }
 
     /// Run a `mutation` that leaves the array and its frame alone when it fails. Until it
@@ -4742,11 +4627,10 @@ impl B2ndArray {
             let slice = validate_slice_bounds(&new_meta, &slice_start, &slice_stop)?;
             let fill = B2ndFill {
                 slice: &slice,
-                buffershape,
-                data,
+                items: NewItems::Dense { buffershape, data },
             };
             let resize_start = (start != array.meta.shape[axis]).then_some(slice_start.as_slice());
-            array.resize_and_fill(new_shape, resize_start, B2ndNewCells::Dense(fill))
+            array.resize_and_fill(new_shape, resize_start, B2ndNewCells::Items(fill))
         })
     }
 
@@ -4920,23 +4804,21 @@ impl B2ndArray {
         Ok(buffershape)
     }
 
-    /// Compress the chunks of an array described by `meta` that `fill` changes.
+    /// Compress the chunks of an array described by `meta` that `fill` changes, from the one
+    /// with number `from` among them until there are enough for a part of the change.
     /// `read_chunk` supplies the present items of those it covers only in part.
     fn chunks_with_slice(
         &self,
         meta: &B2ndMeta,
         fill: &B2ndFill<'_>,
+        from: usize,
         mut read_chunk: impl FnMut(usize) -> Result<Vec<u8>, &'static str>,
-    ) -> Result<Vec<(usize, ChunkBytes)>, &'static str> {
-        let &B2ndFill {
-            slice,
-            buffershape,
-            data,
-        } = fill;
+    ) -> Result<ChunksOfPart, &'static str> {
+        let &B2ndFill { slice, items } = fill;
         // Every chunk is touched once, so all can be stored together.
         let mut updates = Vec::new();
         if slice.extents.contains(&0) {
-            return Ok(updates);
+            return Ok((updates, None));
         }
         let ndim = meta.ndim();
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
@@ -4953,7 +4835,20 @@ impl B2ndArray {
                 }
             }
         }
-        let src_strides = byte_strides_i64(buffershape, typesize)?;
+        let part_bytes = self.schunk.part_bytes();
+        let mut dense_strides = Vec::new();
+        let source_chunks;
+        let mut source = None;
+        match items {
+            NewItems::Dense { buffershape, .. } => {
+                dense_strides = byte_strides_i64(buffershape, typesize)?;
+            }
+            NewItems::Array(array) => {
+                source_chunks = array.schunk.chunk_snapshot()?;
+                source = StoredChunks::new(array, &source_chunks, meta, &self.schunk.cparams)?;
+            }
+        }
+        let mut copied = Vec::new();
 
         let mut first_chunk = vec![0usize; ndim];
         let mut chunk_counts = vec![0usize; ndim];
@@ -4969,7 +4864,11 @@ impl B2ndArray {
         let mut chunk_local_start = vec![0usize; ndim];
         let mut src_start = vec![0usize; ndim];
         let mut writer = self.schunk.chunk_writer();
-        for touched in 0..product_usize(&chunk_counts)? {
+        let mut nbytes = 0;
+        for touched in from..product_usize(&chunk_counts)? {
+            if nbytes >= part_bytes {
+                return Ok((updates, Some(touched)));
+            }
             let offset = unravel_index(touched, &chunk_counts);
             let mut covers_full_logical_chunk = true;
             for axis in 0..ndim {
@@ -4988,6 +4887,26 @@ impl B2ndArray {
             }
 
             let linear_chunk = ravel_index(&chunk_index, &chunk_grid)?;
+            let (data, src_start, src_strides) = match items {
+                NewItems::Dense { data, .. } => (data, src_start.clone(), dense_strides.clone()),
+                NewItems::Array(array) => {
+                    let start: Vec<i64> = src_start.iter().map(|&at| at as i64).collect();
+                    let shape: Vec<i64> = extents.iter().map(|&len| len as i64).collect();
+                    let stop: Vec<i64> = start.iter().zip(&shape).map(|(a, b)| a + b).collect();
+                    let chunks = source.as_mut().filter(|_| covers_full_logical_chunk);
+                    if let Some(chunks) = chunks {
+                        if let Some(chunk) = chunks.chunk(&start, &stop)? {
+                            nbytes += chunk.len();
+                            updates.push((linear_chunk, chunk));
+                            continue;
+                        }
+                    }
+                    copied.resize(product_usize(&extents)? * typesize, 0);
+                    array.read_slice_into(&start, &stop, &shape, &mut copied)?;
+                    let strides = byte_strides_i64(&shape, typesize)?;
+                    (&copied[..], vec![0; ndim], strides)
+                }
+            };
             let mut chunk = if covers_full_logical_chunk {
                 vec![0u8; chunk_nbytes]
             } else {
@@ -5007,9 +4926,10 @@ impl B2ndArray {
                 &extents,
             )?;
             let chunk = writer.compress(linear_chunk, &chunk)?;
+            nbytes += chunk.len();
             updates.push((linear_chunk, chunk.into()));
         }
-        Ok(updates)
+        Ok((updates, None))
     }
 
     fn update_orthogonal_chunks_from_dense(
@@ -5033,26 +4953,52 @@ impl B2ndArray {
         let src_strides = byte_strides_i64(buffershape, typesize)?;
         let plan = OrthogonalPlan::new(&self.meta, &layout, coords, &src_strides)?;
 
-        // Every chunk is touched once, so all can be stored together.
-        let mut updates = Vec::new();
-        let chunks = self.schunk.chunk_snapshot()?;
-        let mut reader = chunks.unmasked_reader();
-        let mut writer = self.schunk.chunk_writer();
-        plan.for_each_chunk(&chunk_grid, |linear_chunk, runs| {
-            let mut chunk = reader.read(linear_chunk)?;
-            if chunk.len() != chunk_nbytes {
-                return Err(CHUNK_SIZE_MISMATCH);
+        // Every chunk is touched once, so all can be stored together, or in parts.
+        let mut done = 0;
+        loop {
+            let mut updates = Vec::new();
+            let mut nbytes = 0;
+            let mut touched = 0;
+            let mut write = || {
+                {
+                    let chunks = self.schunk.chunk_snapshot()?;
+                    let mut reader = chunks.unmasked_reader();
+                    let mut writer = self.schunk.chunk_writer();
+                    plan.for_each_chunk(&chunk_grid, |linear_chunk, runs| {
+                        touched += 1;
+                        if touched <= done || nbytes >= self.schunk.part_bytes() {
+                            return Ok(());
+                        }
+                        let mut chunk = reader.read(linear_chunk)?;
+                        if chunk.len() != chunk_nbytes {
+                            return Err(CHUNK_SIZE_MISMATCH);
+                        }
+                        plan.for_each_run(runs, |dst, src, len| {
+                            copy_run(data, src, &mut chunk, dst, len)
+                        })?;
+                        let chunk = writer.compress(linear_chunk, &chunk)?;
+                        nbytes += chunk.len();
+                        updates.push((linear_chunk, chunk.into()));
+                        Ok(())
+                    })?;
+                }
+                let count = updates.len();
+                self.schunk.replace_chunks(std::mem::take(&mut updates))?;
+                Ok(count)
+            };
+            done += write().map_err(|err| if done == 0 { err } else { PARTLY_WRITTEN })?;
+            if done == touched {
+                return Ok(());
             }
-            plan.for_each_run(runs, |dst, src, len| {
-                copy_run(data, src, &mut chunk, dst, len)
-            })?;
-            let chunk = writer.compress(linear_chunk, &chunk)?;
-            updates.push((linear_chunk, chunk.into()));
-            Ok(())
-        })?;
-        drop(chunks);
-        self.schunk.replace_chunks(updates)
+        }
     }
+}
+
+/// Items in all chunks, with their padding.
+fn stored_nitems(meta: &B2ndMeta) -> Result<usize, &'static str> {
+    product_usize(&chunk_grid(meta)?)?
+        .checked_mul(extchunk_nitems(meta)?)
+        .ok_or("B2ND buffer too large")
 }
 
 fn add_fixed_metalayers(
@@ -5143,21 +5089,30 @@ struct B2ndSlice {
 /// Leading region of a dense buffer that goes to `slice` of an array.
 struct B2ndFill<'a> {
     slice: &'a B2ndSlice,
-    buffershape: &'a [i64],
-    data: &'a [u8],
+    items: NewItems<'a>,
 }
+
+/// Where the items for a slice come from.
+#[derive(Clone, Copy)]
+enum NewItems<'a> {
+    Dense {
+        buffershape: &'a [i64],
+        data: &'a [u8],
+    },
+    /// An array with the shape of the slice. It does not belong to the changed one.
+    Array(&'a B2ndArray),
+}
+
+/// Changed chunks for one commit, and with which of the touched ones to go on after that.
+type ChunksOfPart = (Vec<(usize, ChunkBytes)>, Option<usize>);
 
 /// What a resize stores in the new cells.
 enum B2ndNewCells<'a> {
     Zeros,
     /// Items for all new cells.
-    Dense(B2ndFill<'a>),
-    /// Compressed chunks with their index in the new grid, one for each new chunk.
-    /// The array then grows by whole chunks.
-    Chunks(Vec<(usize, ChunkBytes)>),
+    Items(B2ndFill<'a>),
 }
 
-/// Validated per-dimension resize mapping.
 struct B2ndResize {
     starts: Vec<usize>,
 }

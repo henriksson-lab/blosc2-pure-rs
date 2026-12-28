@@ -22,7 +22,7 @@ impl From<FrameError> for StoreError {
             FrameError::Changed => Self::Changed,
             FrameError::NoRoom => Self::NoRoom,
             FrameError::Unknown(err) | FrameError::NotSynced(err) => Self::Io(err),
-            FrameError::Unfinished { error, .. } => (*error).into(),
+            FrameError::Unfinished { .. } => Self::PartlyWritten,
             err => Self::Io(invalid(err.to_string())),
         }
     }

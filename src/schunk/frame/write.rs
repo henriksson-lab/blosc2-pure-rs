@@ -151,39 +151,26 @@ pub fn write_frame_to_writer<W: Write>(schunk: &Schunk, writer: &mut W) -> std::
 
 /// Seekable writer for fixed-size regular contiguous frames.
 ///
-/// This is used by the CLI to avoid retaining every compressed chunk in
-/// memory. It reuses the normal frame helpers for headers, trailers,
+/// This avoids retaining every compressed chunk in memory, in the CLI and for new arrays
+/// in files. It reuses the normal frame helpers for headers, trailers,
 /// special offsets, and offset-index encoding, but deliberately rejects
 /// variable-sized or VL-block sequences so those stay on the general
 /// [`Schunk`] path.
 pub struct FixedFrameStreamWriter<W: Write + Seek> {
-    metadata: OwnedMetadata,
+    index: StreamIndex,
     writer: W,
-    offsets: Vec<u64>,
-    nbytes: i64,
-    cbytes: i64,
-    data_cbytes: u64,
-    chunksize: usize,
-    last_nbytes: Option<usize>,
     header_len: usize,
     finished: bool,
 }
 
 impl<W: Write + Seek> FixedFrameStreamWriter<W> {
     pub fn new(template: &Schunk, mut writer: W) -> std::io::Result<Self> {
-        let metadata = template.metadata().owned();
-        let info = metadata.as_metadata().frame_info(&Totals::default());
-        let header = build_header(&info, 0);
+        let index = StreamIndex::new(template, false);
+        let header = build_header(&index.info(), 0);
         writer.write_all(&header)?;
         Ok(Self {
-            metadata,
+            index,
             writer,
-            offsets: Vec::new(),
-            nbytes: 0,
-            cbytes: 0,
-            data_cbytes: 0,
-            chunksize: 0,
-            last_nbytes: None,
             header_len: header.len(),
             finished: false,
         })
@@ -193,98 +180,23 @@ impl<W: Write + Seek> FixedFrameStreamWriter<W> {
         if self.finished {
             return Err(std::io::Error::other("Frame stream already finished"));
         }
-        let header = ChunkHeader::read(chunk)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        if header.vl_blocks() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "streamed frame writer only supports regular chunks",
-            ));
+        match self.index.add(chunk)? {
+            Some((_, stored)) => self.writer.write_all(&stored),
+            None => Ok(()),
         }
-        let (chunk_nbytes, chunk_cbytes, _) = compress::chunk_sizes(chunk)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        if chunk.len() < chunk_cbytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "compressed chunk shorter than declared size",
-            ));
-        }
-
-        if let Some(last_nbytes) = self.last_nbytes {
-            if last_nbytes < self.chunksize || chunk_nbytes > self.chunksize {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "streamed frame writer only supports fixed-size chunk sequences",
-                ));
-            }
-        } else {
-            if chunk_nbytes == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "streamed frame writer does not support empty first chunks",
-                ));
-            }
-            self.chunksize = chunk_nbytes;
-        }
-
-        let special_typesize = special_offset_typesize(
-            self.metadata.as_metadata().cparams.typesize,
-            self.chunksize as i32,
-        );
-        if let Some(special) = special_offset_for_chunk(chunk, special_typesize) {
-            self.offsets.push(special);
-        } else {
-            self.offsets.push(self.data_cbytes);
-            if let Some(stored) = stored_frame_chunk(chunk, special_typesize)? {
-                self.writer.write_all(&stored)?;
-                self.data_cbytes = self
-                    .data_cbytes
-                    .checked_add(stored.len() as u64)
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "frame data size overflow",
-                        )
-                    })?;
-            }
-        }
-
-        self.nbytes = self
-            .nbytes
-            .checked_add(chunk_nbytes as i64)
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "nbytes overflow")
-            })?;
-        self.cbytes = self
-            .cbytes
-            .checked_add(chunk_cbytes as i64)
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "cbytes overflow")
-            })?;
-        self.last_nbytes = Some(chunk_nbytes);
-        Ok(())
     }
 
     pub fn nbytes(&self) -> i64 {
-        self.nbytes
+        self.index.nbytes
     }
 
     pub fn cbytes(&self) -> i64 {
-        self.cbytes
+        self.index.cbytes
     }
 
     pub fn finish(mut self) -> std::io::Result<W> {
         self.finished = true;
-        let info = FrameInfo {
-            nchunks: self.offsets.len(),
-            nbytes: self.nbytes,
-            chunksize: match self.offsets.is_empty() {
-                true => -1,
-                false => self.chunksize as i32,
-            },
-            ..self.metadata.as_metadata().frame_info(&Totals::default())
-        };
-        let (header, tail) = header_and_tail(&info, &self.offsets, self.data_cbytes, false);
+        let (header, tail) = self.index.header_and_tail();
         if header.len() != self.header_len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -298,6 +210,121 @@ impl<W: Write + Seek> FixedFrameStreamWriter<W> {
         self.writer.write_all(&tail)?;
         self.writer.flush()?;
         Ok(self.writer)
+    }
+}
+
+/// What a frame needs to know about chunks of one size that are not kept.
+pub(super) struct StreamIndex {
+    metadata: OwnedMetadata,
+    is_sparse: bool,
+    offsets: Vec<u64>,
+    nbytes: i64,
+    cbytes: i64,
+    data_cbytes: u64,
+    /// Place of the next chunk that is stored.
+    next: u64,
+    chunksize: usize,
+    last_nbytes: Option<usize>,
+}
+
+impl StreamIndex {
+    /// `template` has the metadata, its chunks do not matter.
+    pub(super) fn new(template: &Schunk, is_sparse: bool) -> Self {
+        Self {
+            metadata: template.metadata().owned(),
+            is_sparse,
+            offsets: Vec::new(),
+            nbytes: 0,
+            cbytes: 0,
+            data_cbytes: 0,
+            next: 0,
+            chunksize: 0,
+            last_nbytes: None,
+        }
+    }
+
+    /// Add a chunk, and return its place and what has to be written there, if anything.
+    pub(super) fn add<'a>(
+        &mut self,
+        chunk: &'a [u8],
+    ) -> std::io::Result<Option<(u64, Cow<'a, [u8]>)>> {
+        let invalid = |err: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidData, err);
+        let unsupported =
+            |err: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidInput, err);
+        let header = ChunkHeader::read(chunk).map_err(invalid)?;
+        if header.vl_blocks() {
+            return Err(unsupported(
+                "streamed frame writer only supports regular chunks",
+            ));
+        }
+        let (chunk_nbytes, chunk_cbytes, _) = compress::chunk_sizes(chunk).map_err(invalid)?;
+        if chunk.len() < chunk_cbytes {
+            return Err(invalid("compressed chunk shorter than declared size"));
+        }
+
+        if let Some(last_nbytes) = self.last_nbytes {
+            if last_nbytes < self.chunksize || chunk_nbytes > self.chunksize {
+                return Err(unsupported(
+                    "streamed frame writer only supports fixed-size chunk sequences",
+                ));
+            }
+        } else {
+            if chunk_nbytes == 0 {
+                return Err(unsupported(
+                    "streamed frame writer does not support empty first chunks",
+                ));
+            }
+            self.chunksize = chunk_nbytes;
+        }
+
+        let special_typesize = special_offset_typesize(
+            self.metadata.as_metadata().cparams.typesize,
+            self.chunksize as i32,
+        );
+        let mut stored = None;
+        if let Some(special) = special_offset_for_chunk(chunk, special_typesize) {
+            self.offsets.push(special);
+        } else if let Some(chunk) = stored_frame_chunk(chunk, special_typesize)? {
+            let len = chunk.len() as u64;
+            self.offsets.push(self.next);
+            self.data_cbytes = self
+                .data_cbytes
+                .checked_add(len)
+                .ok_or(invalid("frame data size overflow"))?;
+            stored = Some((self.next, chunk));
+            self.next = match self.is_sparse {
+                true => self.next + 1,
+                false => self.data_cbytes,
+            };
+        }
+
+        self.nbytes = self
+            .nbytes
+            .checked_add(chunk_nbytes as i64)
+            .ok_or(invalid("nbytes overflow"))?;
+        self.cbytes = self
+            .cbytes
+            .checked_add(chunk_cbytes as i64)
+            .ok_or(invalid("cbytes overflow"))?;
+        self.last_nbytes = Some(chunk_nbytes);
+        Ok(stored)
+    }
+
+    fn info(&self) -> FrameInfo<'_> {
+        self.metadata.as_metadata().frame_info(&Totals::default())
+    }
+
+    pub(super) fn header_and_tail(&self) -> (Vec<u8>, Vec<u8>) {
+        let info = FrameInfo {
+            nchunks: self.offsets.len(),
+            nbytes: self.nbytes,
+            chunksize: match self.offsets.is_empty() {
+                true => -1,
+                false => self.chunksize as i32,
+            },
+            ..self.info()
+        };
+        header_and_tail(&info, &self.offsets, self.data_cbytes, self.is_sparse)
     }
 }
 
