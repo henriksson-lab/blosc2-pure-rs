@@ -49,10 +49,9 @@ type ThreadPools = Vec<(i16, Arc<rayon::ThreadPool>)>;
 static THREAD_POOLS: PerProcess<Mutex<ThreadPools>> = PerProcess::new(Mutex::default);
 /// Cached pools keep their idle threads, so only a few are worth keeping.
 const MAX_CACHED_THREAD_POOLS: usize = 4;
-const MEMCPY_PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
-const MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD: usize = 2 * 1024 * 1024;
-/// Smaller than the limits above, because the threads have just compressed the blocks.
-const GATHER_MIN_BYTES_PER_THREAD: usize = 256 * 1024;
+/// Below this, waking other threads takes about as long as copying alone.
+const PARALLEL_COPY_MIN_BYTES: usize = 1024 * 1024;
+const PARALLEL_COPY_MIN_BYTES_PER_THREAD: usize = 256 * 1024;
 /// Data that a thread compresses at least before it looks for the place of its blocks.
 const MIN_RUN_BYTES: usize = 64 * 1024;
 
@@ -145,14 +144,6 @@ fn usable_nthreads(requested: i16) -> i16 {
     requested.min(available.min(i16::MAX as usize) as i16)
 }
 
-/// Number of threads worth using for `jobs` independent jobs.
-fn effective_nthreads(requested: i16, jobs: usize) -> i16 {
-    if jobs <= 1 {
-        return 1;
-    }
-    usable_nthreads(requested).min(jobs.min(i16::MAX as usize) as i16)
-}
-
 /// Pool and number of threads worth using for `jobs` independent jobs, or `None` when
 /// the caller has to run them serially.
 ///
@@ -188,23 +179,6 @@ fn thread_pool_for_jobs_from(
         _ => i16::MAX,
     });
     Some((thread_pool_from(cache, size)?, threads))
-}
-
-fn memcpy_parallel_threads(nbytes: usize, requested: i16) -> i16 {
-    if nbytes < MEMCPY_PARALLEL_MIN_BYTES {
-        return 1;
-    }
-    let useful_jobs = nbytes / MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD;
-    effective_nthreads(requested, useful_jobs)
-}
-
-/// Heuristic: whether copying a memcpyed chunk of `nbytes` is worth parallelizing across `nthreads`.
-fn should_parallelize_memcpyed(nbytes: usize, nthreads: i16) -> bool {
-    let threads = memcpy_parallel_threads(nbytes, nthreads);
-    if threads <= 1 {
-        return false;
-    }
-    nbytes.div_ceil(threads as usize) >= MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD
 }
 
 /// Map a codec numeric code to its canonical lowercase name.
@@ -2874,10 +2848,7 @@ impl CompressedChunk {
                 .ok_or("Destination too small")?;
             let cparams = normalized_cparams_cow(cparams);
             write_memcpy_header(header, src.len(), &cparams, blocksize, flags, format);
-            // Not more than about 64 parts: the blocks can be very small.
-            let part_len = blocksize.max(src.len().div_ceil(64)).max(1);
-            let blocks: Vec<&[u8]> = src.chunks(part_len).collect();
-            gather_blocks(&blocks, payload, cparams.nthreads);
+            copy_with_threads(src, payload, cparams.nthreads);
             return Ok(format.header_len() + src.len());
         }
         if let Self::Written(len) = self {
@@ -2891,40 +2862,21 @@ impl CompressedChunk {
     }
 }
 
-/// Copy `blocks` one after the other to `dest`, which has room for exactly these, with up to
-/// `nthreads` threads.
-fn gather_blocks(blocks: &[&[u8]], dest: &mut [u8], nthreads: i16) {
-    fn copy(blocks: &[&[u8]], mut dest: &mut [u8]) {
-        for block in blocks {
-            let (start, rest) = dest.split_at_mut(block.len());
-            start.copy_from_slice(block);
-            dest = rest;
-        }
-    }
-
-    let useful_threads = dest.len() / GATHER_MIN_BYTES_PER_THREAD;
-    let pool = if useful_threads > 1 {
-        // Asking for the same number of jobs gives the pool that compressed the blocks.
-        thread_pool_for_jobs(nthreads, blocks.len())
+/// Copy `src` to `dest`, which has the same length, with up to `nthreads` threads.
+fn copy_with_threads(src: &[u8], dest: &mut [u8], nthreads: i16) {
+    let parts = if src.len() < PARALLEL_COPY_MIN_BYTES {
+        1
     } else {
-        None
+        src.len() / PARALLEL_COPY_MIN_BYTES_PER_THREAD
     };
-    let Some((pool, threads)) = pool else {
-        return copy(blocks, dest);
+    let Some((pool, threads)) = thread_pool_for_jobs(nthreads, parts) else {
+        return dest.copy_from_slice(src);
     };
-    let part_len = dest.len().div_ceil(useful_threads.min(threads as usize));
+    assert_eq!(src.len(), dest.len());
+    let part_len = src.len().div_ceil(threads as usize);
     pool.in_place_scope(|scope| {
-        let (mut blocks, mut dest) = (blocks, dest);
-        while !blocks.is_empty() {
-            let (mut count, mut len) = (0, 0);
-            while count < blocks.len() && len < part_len {
-                len += blocks[count].len();
-                count += 1;
-            }
-            let (part, rest) = blocks.split_at(count);
-            let (part_dest, rest_dest) = dest.split_at_mut(len);
-            scope.spawn(move |_| copy(part, part_dest));
-            (blocks, dest) = (rest, rest_dest);
+        for (src, dest) in src.chunks(part_len).zip(dest.chunks_mut(part_len)) {
+            scope.spawn(move |_| dest.copy_from_slice(src));
         }
     });
 }
@@ -8699,39 +8651,7 @@ fn decompress_chunk_into_with_header(
                 )?;
                 return Ok(nbytes);
             }
-            let pool = if should_parallelize_memcpyed(nbytes, dparams.nthreads) {
-                let jobs = nbytes / MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD;
-                thread_pool_for_jobs(dparams.nthreads, jobs)
-            } else {
-                None
-            };
-            if let Some((pool, threads)) = pool {
-                let threads = threads as usize;
-                let part_len = nbytes.div_ceil(threads);
-                let src_addr = src.as_ptr() as usize;
-                let dst_addr = dest.as_mut_ptr() as usize;
-                pool.in_place_scope(|scope| {
-                    for worker_idx in 0..threads {
-                        let start = worker_idx * part_len;
-                        if start >= nbytes {
-                            break;
-                        }
-                        let end = (start + part_len).min(nbytes);
-                        scope.spawn(move |_| unsafe {
-                            // SAFETY: each worker copies a distinct
-                            // contiguous subrange from `src` to `dest`.
-                            std::ptr::copy_nonoverlapping(
-                                (src_addr as *const u8).add(start),
-                                (dst_addr as *mut u8).add(start),
-                                end - start,
-                            );
-                        });
-                    }
-                });
-                apply_postfilter_to_blocks(dparams, &mut dest[..nbytes], nbytes, blocksize, 0)?;
-                return Ok(nbytes);
-            }
-            dest[..nbytes].copy_from_slice(src);
+            copy_with_threads(src, &mut dest[..nbytes], dparams.nthreads);
             apply_postfilter_to_blocks(dparams, &mut dest[..nbytes], nbytes, blocksize, 0)?;
             return Ok(nbytes);
         }
@@ -11572,7 +11492,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_blocks_are_put_together_as_with_one_thread() {
-        let len = 5 * GATHER_MIN_BYTES_PER_THREAD + 77;
+        let len = 5 * PARALLEL_COPY_MIN_BYTES_PER_THREAD + 77;
         let mut raw = 0;
         let noise = noisy_bytes(len);
         let mixed: Vec<u8> = noise
@@ -15018,30 +14938,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_effective_nthreads_caps_requested_workers_to_jobs() {
-        assert_eq!(effective_nthreads(0, 8), 1);
-        assert_eq!(effective_nthreads(8, 0), 1);
-        assert_eq!(effective_nthreads(8, 1), 1);
-        assert!(effective_nthreads(64, 2) <= 2);
-        assert!(effective_nthreads(64, 128) >= 1);
-        assert!(memcpy_parallel_threads(4 * 1024 * 1024, 64) <= 1);
-        assert!(memcpy_parallel_threads(64 * 1024 * 1024, 64) >= 1);
-    }
-
-    #[test]
-    fn test_memcpy_parallel_threshold() {
-        assert!(!should_parallelize_memcpyed(4 * 1024 * 1024, 4));
-        assert!(!should_parallelize_memcpyed(8 * 1024 * 1024 - 1, 4));
-        assert!(!should_parallelize_memcpyed(64 * 1024 * 1024, 1));
-
-        let threads = memcpy_parallel_threads(8 * 1024 * 1024, 8);
-        assert!(threads <= 4);
-        assert_eq!(
-            should_parallelize_memcpyed(8 * 1024 * 1024, 8),
-            threads > 1
-                && (8usize * 1024 * 1024).div_ceil(threads as usize)
-                    >= MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD
-        );
+    fn test_copy_with_threads_copies_everything() {
+        for len in [
+            0,
+            1,
+            PARALLEL_COPY_MIN_BYTES - 1,
+            PARALLEL_COPY_MIN_BYTES,
+            2 * PARALLEL_COPY_MIN_BYTES + 77,
+        ] {
+            let src = noisy_bytes(len);
+            for nthreads in [1, 2, 3, 8] {
+                let mut dest = vec![0; len];
+                copy_with_threads(&src, &mut dest, nthreads);
+                assert!(dest == src, "{len} bytes, {nthreads} threads");
+            }
+        }
     }
 
     // Fuzz-style: mutate every byte of the first 32 (header) and ensure public
