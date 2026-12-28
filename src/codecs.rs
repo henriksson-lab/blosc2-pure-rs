@@ -1490,10 +1490,7 @@ fn lz4_compress(clevel: u8, src: &[u8], dest: &mut [u8]) -> i32 {
 }
 
 fn lz4_acceleration(clevel: u8) -> i32 {
-    let _ = clevel;
-    // c-blosc2 computes 10 - clevel in get_accel(), but the non-IPP LZ4
-    // wrapper overrides that value to 1 before calling LZ4_compress_fast.
-    1
+    10 - i32::from(clevel)
 }
 
 /// LZ4HC high-compression-mode compression of a single block, parameterized
@@ -2987,22 +2984,8 @@ mod tests {
     }
 
     #[test]
-    fn lz4_acceleration_matches_current_c_blosc2_fast_mode() {
-        // c-blosc2/blosc/blosc2.c lz4_wrap_compress overrides get_accel's
-        // 10 - clevel value to 1 in the non-IPP implementation.
-        let expected = [
-            (0, 1),
-            (1, 1),
-            (2, 1),
-            (3, 1),
-            (4, 1),
-            (5, 1),
-            (6, 1),
-            (7, 1),
-            (8, 1),
-            (9, 1),
-        ];
-        for (clevel, accel) in expected {
+    fn lz4_acceleration_follows_the_level() {
+        for (clevel, accel) in [(0, 10), (1, 9), (5, 5), (9, 1)] {
             assert_eq!(lz4_acceleration(clevel), accel);
         }
     }
