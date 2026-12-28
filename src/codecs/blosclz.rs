@@ -203,8 +203,8 @@ trait Simd: Copy {
     /// A set of bits, one per byte. The lowest one that is set is the first byte that differs.
     fn differences(self, a: &[u8; 32], b: &[u8; 32]) -> u32;
 
-    /// Fill 16 bytes with repetitions of the first `distance` bytes of `src`.
-    fn repeat(self, src: [u8; 16], distance: usize) -> [u8; 16];
+    /// The bytes of `src` at `indexes`, which are below 16.
+    fn pick(self, src: [u8; 16], indexes: &[u8; 16]) -> [u8; 16];
 }
 
 /// For any CPU that the crate was compiled for.
@@ -246,13 +246,13 @@ impl Simd for Baseline {
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline(always)]
-    fn repeat(self, src: [u8; 16], distance: usize) -> [u8; 16] {
+    fn pick(self, src: [u8; 16], indexes: &[u8; 16]) -> [u8; 16] {
         use std::arch::aarch64::*;
         let mut out = [0; 16];
         // SAFETY: NEON is there at compile time. The pointers are to arrays of 16 bytes.
         unsafe {
             let src = vld1q_u8(src.as_ptr());
-            let indexes = vld1q_u8(REPEAT[distance].as_ptr());
+            let indexes = vld1q_u8(indexes.as_ptr());
             vst1q_u8(out.as_mut_ptr(), vqtbl1q_u8(src, indexes));
         }
         out
@@ -260,8 +260,8 @@ impl Simd for Baseline {
 
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     #[inline(always)]
-    fn repeat(self, src: [u8; 16], distance: usize) -> [u8; 16] {
-        REPEAT[distance].map(|i| src[usize::from(i & 15)])
+    fn pick(self, src: [u8; 16], indexes: &[u8; 16]) -> [u8; 16] {
+        indexes.map(|i| src[usize::from(i & 15)])
     }
 }
 
@@ -311,13 +311,13 @@ impl Simd for Avx2 {
     }
 
     #[inline(always)]
-    fn repeat(self, src: [u8; 16], distance: usize) -> [u8; 16] {
+    fn pick(self, src: [u8; 16], indexes: &[u8; 16]) -> [u8; 16] {
         use std::arch::x86_64::*;
         let mut out = [0; 16];
         // SAFETY: every CPU with AVX2 has SSSE3. The pointers are to arrays of 16 bytes.
         unsafe {
             let src = _mm_loadu_si128(src.as_ptr().cast());
-            let indexes = _mm_loadu_si128(REPEAT[distance].as_ptr().cast());
+            let indexes = _mm_loadu_si128(indexes.as_ptr().cast());
             _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_shuffle_epi8(src, indexes));
         }
         out
@@ -942,20 +942,51 @@ unsafe fn copy_block<const N: usize>(src: *const u8, dest: *mut u8) {
     unsafe { dest.cast::<[u8; N]>().write(src.cast::<[u8; N]>().read()) }
 }
 
-/// Row `d` has the indexes that repeat the first `d` bytes of a vector.
-static REPEAT: [[u8; 16]; 16] = {
-    let mut table = [[0; 16]; 16];
+/// Row `d` has the indexes that repeat the last `d` bytes of a vector, for 32 bytes.
+static REPEAT: [[[u8; 16]; 2]; 16] = {
+    let mut table = [[[0; 16]; 2]; 16];
     let mut row = 1;
     while row < 16 {
         let mut i = 0;
-        while i < 16 {
-            table[row][i] = (i % row) as u8;
+        while i < 32 {
+            table[row][i / 16][i % 16] = (16 - row + i % row) as u8;
             i += 1;
         }
         row += 1;
     }
     table
 };
+
+/// Write `N` times 16 bytes to `dest` that repeat the `distance` bytes before it, of which
+/// there are less than 16. What is behind `dest` may not be initialized, so it is not read.
+///
+/// # Safety
+///
+/// `op >= distance > 0` bytes before `dest` must be readable, and `N * 16` after it writable.
+#[inline(always)]
+unsafe fn repeat_before<const N: usize>(
+    simd: impl Simd,
+    dest: *mut u8,
+    op: usize,
+    distance: usize,
+) {
+    const { assert!(N <= 2) };
+    // SAFETY: as the caller promises. The loop reads only what was there or was just written.
+    unsafe {
+        if op >= 16 {
+            let last = dest.sub(16).cast::<[u8; 16]>().read();
+            for (i, indexes) in REPEAT[distance].iter().enumerate().take(N) {
+                dest.add(16 * i)
+                    .cast::<[u8; 16]>()
+                    .write(simd.pick(last, indexes));
+            }
+        } else {
+            for i in 0..16 * N {
+                dest.add(i).write(dest.add(i).sub(distance).read());
+            }
+        }
+    }
+}
 
 /// Copy a match of `len` bytes that starts `distance` bytes before `op`. It may overwrite
 /// up to 32 bytes after the match, but nothing outside of `out`.
@@ -976,10 +1007,7 @@ fn copy_match(simd: impl Simd, out: &mut [u8], op: usize, distance: usize, len: 
             copy_block::<16>(src, dest);
             copy_block::<16>(src.add(16), dest.add(16));
         } else {
-            let block = simd.repeat(src.cast::<[u8; 16]>().read(), distance);
-            dest.cast::<[u8; 16]>().write(block);
-            let block = simd.repeat(src.add(16).cast::<[u8; 16]>().read(), distance);
-            dest.add(16).cast::<[u8; 16]>().write(block);
+            repeat_before::<2>(simd, dest, op, distance);
         }
     }
     if len > 32 {
@@ -1272,8 +1300,7 @@ fn decode<const EXTENDED: bool>(simd: impl Simd, input: &[u8], out: &mut [u8]) -
                 if distance >= 8 {
                     copy_block::<8>(src, dest);
                 } else {
-                    let block = simd.repeat(src.cast::<[u8; 16]>().read(), distance);
-                    dest.cast::<[u8; 16]>().write(block);
+                    repeat_before::<1>(simd, dest, op, distance);
                 }
             }
             op += len;

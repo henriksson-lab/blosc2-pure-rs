@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 /// So the child starts with a new value.
 ///
 /// The one of the parent is never freed, because dropping a pool signals its threads.
+///
+/// This leaves rare cases in which a child can still hang: if another thread of the parent
+/// was just starting or ending threads, or registering a codec or filter, at the fork; and if
+/// the child has the process ID of its parent, as in a new PID namespace.
 pub(crate) struct PerProcess<T: 'static> {
     current: AtomicPtr<Owned<T>>,
     init: fn() -> T,
