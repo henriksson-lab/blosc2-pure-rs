@@ -4004,3 +4004,88 @@ fn c_decompress_threads(chunk: &[u8], nbytes: usize, nthreads: i16) -> Vec<u8> {
     }
     data
 }
+
+/// Broken NDLZ streams, also of blocks with incomplete cells: the same data or an error
+/// in both.
+#[cfg(feature = "plugin-ndlz")]
+#[test]
+fn test_broken_ndlz_streams_decode_like_c() {
+    use blosc2_pure_rs::codecs::compress_ndlz_2d_block;
+    let _b = init_blosc2();
+    if !c_version_is_at_least(3, 1, 3) {
+        // Reads outside of the stream (fixed by e1e5ec34).
+        return;
+    }
+    let mut rng = Rng(0x0123_4567_89AB_CDEF);
+    let tokens = [
+        0u8, 0x40, 0xc0, 0xe0, 0xe8, 0xf0, 0xf8, 0x80, 0xa8, 0x88, 40, 48, 56,
+    ];
+    let mut good = 0;
+    for round in 0..20_000 {
+        let meta = [4u8, 8][rng.below(2)];
+        let shape = [rng.below(20) as i32 + 8, rng.below(20) as i32 + 8];
+        let len = (shape[0] * shape[1]) as usize;
+        let period = rng.below(12) + 1;
+        let data: Vec<u8> = (0..len)
+            .map(|i| (i % period) as u8 + u8::from(rng.below(10) == 0))
+            .collect();
+        let mut stream = vec![0u8; len + 200];
+        let size = compress_ndlz_2d_block(meta, shape, &data, &mut stream);
+        if size <= 0 {
+            continue;
+        }
+        stream.truncate(size as usize);
+        for _ in 0..rng.below(4) {
+            let pos = rng.below(stream.len());
+            stream[pos] = match rng.below(3) {
+                0 => tokens[rng.below(tokens.len())],
+                1 => rng.below(256) as u8,
+                _ => stream[pos] ^ (1 << rng.below(8)),
+            };
+        }
+        if rng.below(8) == 0 {
+            stream.truncate(rng.below(stream.len()) + 1);
+        }
+        // A stream as long as the block is a copy of it.
+        if stream.len() >= len {
+            continue;
+        }
+
+        let cbytes = 32 + 4 + 4 + stream.len();
+        // Extended header, one stream per block.
+        let flags = BLOSC_UDCODEC_FORMAT << 5 | 0x10 | BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE;
+        let mut chunk = vec![5, 1, flags, 1];
+        for value in [len, len, cbytes] {
+            chunk.extend_from_slice(&(value as i32).to_le_bytes());
+        }
+        chunk.resize(32, 0);
+        chunk[BLOSC2_CHUNK_UDCOMPCODE] = BLOSC_CODEC_NDLZ;
+        chunk[BLOSC2_CHUNK_COMPCODE_META] = meta;
+        chunk.extend_from_slice(&36i32.to_le_bytes());
+        chunk.extend_from_slice(&(stream.len() as i32).to_le_bytes());
+        chunk.extend_from_slice(&stream);
+
+        let mut c = vec![0u8; len];
+        let c_len = unsafe {
+            let ctx = ffi::blosc2_create_dctx(ffi::blosc2_get_blosc2_dparams_defaults());
+            let c_len = ffi::blosc2_decompress_ctx(
+                ctx,
+                chunk.as_ptr().cast(),
+                cbytes as i32,
+                c.as_mut_ptr().cast(),
+                len as i32,
+            );
+            ffi::blosc2_free_ctx(ctx);
+            c_len
+        };
+        let rust = decompress(&chunk);
+        let c = (c_len == len as i32).then_some(c);
+        assert!(
+            rust.as_ref().ok() == c.as_ref(),
+            "round {round}, meta {meta}, shape {shape:?}: C {c_len}, Rust {:?}\n{stream:?}",
+            rust.map(|_| ())
+        );
+        good += usize::from(c.is_some());
+    }
+    assert!(good > 2000, "{good}");
+}

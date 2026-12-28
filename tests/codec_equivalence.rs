@@ -312,7 +312,15 @@ fn rust_b2nd_zfp_array(compcode: u8, meta: u8, data: &[u8]) -> B2ndArray {
 }
 
 fn c_b2nd_zfp_dense_and_chunks(compcode: u8, meta: u8, data: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
-    c_b2nd_zfp_dense_and_chunks_for_shape(compcode, meta, data, [4, 4], [4, 4], [4, 4])
+    c_b2nd_zfp_dense_and_chunks_for_shape(
+        compcode,
+        meta,
+        data,
+        [4, 4],
+        [4, 4],
+        [4, 4],
+        BLOSC_NEVER_SPLIT,
+    )
 }
 
 fn c_b2nd_zfp_dense_and_chunks_for_shape(
@@ -322,6 +330,7 @@ fn c_b2nd_zfp_dense_and_chunks_for_shape(
     shape: [i64; 2],
     chunkshape: [i32; 2],
     blockshape: [i32; 2],
+    splitmode: i32,
 ) -> (Vec<u8>, Vec<Vec<u8>>) {
     unsafe {
         let mut cparams = ffi::blosc2_get_blosc2_cparams_defaults();
@@ -330,7 +339,7 @@ fn c_b2nd_zfp_dense_and_chunks_for_shape(
         cparams.clevel = 5;
         cparams.typesize = 4;
         cparams.nthreads = 1;
-        cparams.splitmode = BLOSC_NEVER_SPLIT;
+        cparams.splitmode = splitmode;
         cparams.filters = [BLOSC_NOFILTER; BLOSC2_MAX_FILTERS];
 
         let mut dparams = ffi::blosc2_get_blosc2_dparams_defaults();
@@ -697,6 +706,7 @@ fn test_zfp_b2nd_padded_edge_blocks_from_c_decode() {
             shape,
             chunkshape,
             blockshape,
+            BLOSC_NEVER_SPLIT,
         );
         let mut array = B2ndArray::from_dense_buffer(
             meta.clone(),
@@ -721,6 +731,49 @@ fn test_zfp_b2nd_padded_edge_blocks_from_c_decode() {
             c_dense,
             "C chunks with compcode={compcode} meta={compcode_meta}"
         );
+    }
+}
+
+/// ZFP needs whole blocks, so the streams of split blocks are stored as they are.
+#[cfg(feature = "plugin-zfp")]
+#[test]
+fn test_zfp_with_split_blocks_matches_c() {
+    let _b = init_blosc2();
+    let shape = [64, 64];
+    let data: Vec<u8> = (0..64 * 64)
+        .flat_map(|i| ((i as f32).sin() * 3.25 + i as f32 * 0.125).to_ne_bytes())
+        .collect();
+    for (compcode, compcode_meta) in [
+        (BLOSC_CODEC_ZFP_FIXED_ACCURACY, (-2i8) as u8),
+        (BLOSC_CODEC_ZFP_FIXED_PRECISION, 25),
+        (BLOSC_CODEC_ZFP_FIXED_RATE, 45),
+    ] {
+        let (c_dense, c_chunks) = c_b2nd_zfp_dense_and_chunks_for_shape(
+            compcode,
+            compcode_meta,
+            &data,
+            shape,
+            [64, 64],
+            [32, 32],
+            BLOSC_ALWAYS_SPLIT,
+        );
+        let array = B2ndArray::from_dense_buffer(
+            B2ndMeta::new(shape.to_vec(), vec![64, 64], vec![32, 32], "<f4", 0).unwrap(),
+            &data,
+            CParams {
+                compcode,
+                compcode_meta,
+                typesize: 4,
+                splitmode: BLOSC_ALWAYS_SPLIT,
+                filters: [BLOSC_NOFILTER; BLOSC2_MAX_FILTERS],
+                ..Default::default()
+            },
+            DParams::default(),
+        )
+        .unwrap();
+        assert!(c_dense == data);
+        assert!(array.schunk.chunks == c_chunks);
+        assert!(array.to_dense_buffer().unwrap() == data);
     }
 }
 

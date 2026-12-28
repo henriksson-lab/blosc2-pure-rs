@@ -1988,8 +1988,11 @@ fn compress_zfp_plugin_block(
     let Some(cparams) = context.cparams else {
         return 0;
     };
-    let Ok(desc) = describe_zfp_block(context.b2nd_metalayer, cparams.typesize, src.len()) else {
-        return BLOSC2_ERROR_FAILURE;
+    let desc = match describe_zfp_block(context.b2nd_metalayer, cparams.typesize, src.len()) {
+        Ok(desc) => desc,
+        // Split streams and other parts of a block are stored as they are.
+        Err(ZfpBlockError::NotTheWholeBlock) => return 0,
+        Err(ZfpBlockError::Unsupported) => return BLOSC2_ERROR_FAILURE,
     };
     let Some(config) = zfp_config_for_mode(compcode, meta, desc.scalar_type, desc.dimensionality)
     else {
@@ -2047,6 +2050,9 @@ fn decompress_zfp_plugin_block(
     else {
         return 0;
     };
+    if src.len() < zfp_minimum_size(compcode, &config, &desc) {
+        return BLOSC2_ERROR_FAILURE;
+    }
     if !zfp_is_aligned(dest.as_ptr(), desc.scalar_type) {
         let mut aligned = vec![0u64; dest.len().div_ceil(8)];
         let aligned = zfp_aligned_bytes(&mut aligned, dest.len());
@@ -2102,47 +2108,67 @@ struct ZfpBlockDescriptor {
 }
 
 #[cfg(feature = "plugin-zfp")]
+#[derive(Debug, PartialEq, Eq)]
+enum ZfpBlockError {
+    Unsupported,
+    NotTheWholeBlock,
+}
+
+#[cfg(feature = "plugin-zfp")]
 fn describe_zfp_block(
     b2nd_metalayer: Option<&[u8]>,
     typesize: i32,
     data_len: usize,
-) -> Result<ZfpBlockDescriptor, ()> {
-    let b2nd_metalayer = b2nd_metalayer.ok_or(())?;
-    let b2nd_meta = parse_b2nd_filter_meta(b2nd_metalayer).ok_or(())?;
+) -> Result<ZfpBlockDescriptor, ZfpBlockError> {
+    use ZfpBlockError::Unsupported;
+    let b2nd_metalayer = b2nd_metalayer.ok_or(Unsupported)?;
+    let b2nd_meta = parse_b2nd_filter_meta(b2nd_metalayer).ok_or(Unsupported)?;
     let dimensionality = match b2nd_meta.ndim {
         1 => ZfpDimensionality::D1,
         2 => ZfpDimensionality::D2,
         3 => ZfpDimensionality::D3,
         4 => ZfpDimensionality::D4,
-        _ => return Err(()),
+        _ => return Err(Unsupported),
     };
+    let mut dims = [0usize; 4];
+    let mut expected = usize::try_from(typesize).map_err(|_| Unsupported)?;
+    for (dim, &block_dim) in dims.iter_mut().zip(b2nd_meta.blockshape.iter().rev()) {
+        if block_dim < 4 {
+            return Err(Unsupported);
+        }
+        *dim = block_dim;
+        expected = expected.checked_mul(block_dim).ok_or(Unsupported)?;
+    }
+    // ZFP codes exactly one B2ND block.
+    if data_len != expected {
+        return Err(ZfpBlockError::NotTheWholeBlock);
+    }
     let scalar_type = match typesize {
         4 => ZfpScalarType::F32,
         8 => ZfpScalarType::F64,
-        _ => return Err(()),
+        _ => return Err(Unsupported),
     };
-    let mut dims = [0usize; 4];
-    let mut values = 1usize;
-    for (dim, &block_dim) in dims.iter_mut().zip(b2nd_meta.blockshape.iter().rev()) {
-        if block_dim < 4 {
-            return Err(());
-        }
-        *dim = block_dim;
-        values = values.checked_mul(block_dim).ok_or(())?;
-    }
-    let expected = values
-        .checked_mul(usize::try_from(typesize).map_err(|_| ())?)
-        .ok_or(())?;
-    // C does not check this. ZFP codes exactly one B2ND block, so for any other
-    // size part of the data would be lost or left unwritten.
-    if data_len != expected {
-        return Err(());
-    }
     Ok(ZfpBlockDescriptor {
         dims,
         scalar_type,
         dimensionality,
     })
+}
+
+/// The least number of bytes that can hold a block. The missing bits of a shorter
+/// stream would be read as zeros.
+#[cfg(feature = "plugin-zfp")]
+fn zfp_minimum_size(compcode: u8, config: &ZfpConfig, desc: &ZfpBlockDescriptor) -> usize {
+    let cells: usize = desc.dims[..usize::from(desc.dimensionality)]
+        .iter()
+        .map(|dim| dim.div_ceil(4))
+        .product();
+    let bits_per_cell = if compcode == BLOSC_CODEC_ZFP_FIXED_RATE {
+        config.max_bits() as usize
+    } else {
+        1
+    };
+    cells.saturating_mul(bits_per_cell).div_ceil(8)
 }
 
 #[cfg(feature = "plugin-zfp")]
@@ -2610,10 +2636,10 @@ fn ndlz_copy_rows_from_stream(
 #[cfg(feature = "plugin-ndlz")]
 fn decompress_ndlz_cell_stream<const CELL_SHAPE: usize>(src: &[u8], dest: &mut [u8]) -> i32 {
     let cell_shape = CELL_SHAPE;
-    if src.len() < 8 {
+    if src.len() < 9 {
         return 0;
     }
-    if src.len() < 9 || src[0] != 2 {
+    if src[0] != 2 {
         return -1;
     }
     let Some(rows) = read_i32_le(src, 1) else {
@@ -2671,12 +2697,7 @@ fn decompress_ndlz_cell_stream<const CELL_SHAPE: usize>(src: &[u8], dest: &mut [
                 let Some(literal) = src.get(ip..ip + literal_len) else {
                     return -1;
                 };
-                for row in 0..pad_rows {
-                    let lit_start = row * pad_cols;
-                    let dst_start = row * cell_shape;
-                    cell[dst_start..dst_start + pad_cols]
-                        .copy_from_slice(&literal[lit_start..lit_start + pad_cols]);
-                }
+                cell[..literal_len].copy_from_slice(literal);
                 ip += literal_len;
             } else if token == 0xc0 {
                 let Some(offset) = read_u16_le(src, ip).map(usize::from) else {
@@ -2685,11 +2706,11 @@ fn decompress_ndlz_cell_stream<const CELL_SHAPE: usize>(src: &[u8], dest: &mut [
                 let Some(ref_start) = ip.checked_sub(offset + 1) else {
                     return -1;
                 };
-                if ndlz_copy_rows_from_stream(cell, cell_shape, src, ref_start, 0..cell_shape)
-                    .is_none()
-                {
+                let len = pad_rows * pad_cols;
+                let Some(same) = src.get(ref_start..ref_start + len) else {
                     return -1;
-                }
+                };
+                cell[..len].copy_from_slice(same);
                 ip += 2;
             } else if token == 0x40 {
                 let Some(&value) = src.get(ip) else {
@@ -2844,7 +2865,8 @@ fn decompress_ndlz_cell_stream<const CELL_SHAPE: usize>(src: &[u8], dest: &mut [
             for row in 0..pad_rows {
                 let dst_start = orig + row * cols;
                 let dst_end = dst_start + pad_cols;
-                let src_start = row * cell_shape;
+                // The rows of a cell at the edge are packed.
+                let src_start = row * pad_cols;
                 dest[dst_start..dst_end].copy_from_slice(&cell[src_start..src_start + pad_cols]);
                 last_end = dst_end;
             }
@@ -4245,6 +4267,73 @@ mod tests {
             ),
             -1
         );
+    }
+
+    /// From test_zfp_oversized_blockshape.c of C-Blosc2.
+    #[cfg(feature = "plugin-zfp")]
+    #[test]
+    fn zfp_refuses_blocks_of_another_size() {
+        use ZfpBlockError::{NotTheWholeBlock, Unsupported};
+        let describe = |shape: &[i32], typesize, len| {
+            let dims = shape.iter().map(|&dim| i64::from(dim)).collect();
+            let meta = B2ndMeta::new(dims, shape.to_vec(), shape.to_vec(), "<f4", 0)
+                .unwrap()
+                .serialize()
+                .unwrap();
+            describe_zfp_block(Some(&meta), typesize, len).map(|_| ())
+        };
+        assert_eq!(describe(&[8, 8], 4, 256), Ok(()));
+        assert_eq!(describe(&[8, 8], 4, 64), Err(NotTheWholeBlock));
+        assert_eq!(describe(&[64, 64], 4, 256), Err(NotTheWholeBlock));
+        assert_eq!(describe(&[8, 8], 2, 128), Err(Unsupported));
+        assert_eq!(describe(&[8, 3], 4, 96), Err(Unsupported));
+        assert_eq!(describe(&[4; 5], 4, 4096), Err(Unsupported));
+        assert_eq!(describe(&[46_340; 4], 8, 256), Err(Unsupported));
+        assert_eq!(describe_zfp_block(None, 4, 256).err(), Some(Unsupported));
+    }
+
+    #[cfg(feature = "plugin-zfp")]
+    #[test]
+    fn zfp_streams_that_are_too_short_are_refused() {
+        let meta = B2ndMeta::new(vec![16, 16], vec![16, 16], vec![16, 16], "<f4", 0)
+            .unwrap()
+            .serialize()
+            .unwrap();
+        let dparams = CodecDParamsContext {
+            nthreads: 1,
+            typesize: 4,
+            nchunk: 0,
+            user_data: 0,
+        };
+        // 16 cells of at least one bit, or of 16 * 32 * 0.25 bits.
+        for (compcode, compcode_meta, least) in [
+            (BLOSC_CODEC_ZFP_FIXED_ACCURACY, 0, 2),
+            (BLOSC_CODEC_ZFP_FIXED_PRECISION, 20, 2),
+            (BLOSC_CODEC_ZFP_FIXED_RATE, 25, 256),
+        ] {
+            for (len, expected) in [(least - 1, BLOSC2_ERROR_FAILURE), (least, 1024)] {
+                let context = CodecCallbackContext {
+                    compcode,
+                    complib: None,
+                    meta: compcode_meta,
+                    clevel: 5,
+                    cparams: None,
+                    dparams: Some(&dparams),
+                    chunk: zfp_test_chunk_context(),
+                    b2nd_metalayer: Some(&meta),
+                    user_data: 0,
+                };
+                let mut dest = vec![0; 1024];
+                let rc = decompress_block_with_context(
+                    compcode,
+                    compcode_meta,
+                    &vec![0; len],
+                    &mut dest,
+                    Some(context),
+                );
+                assert_eq!(rc, expected, "codec {compcode}, {len} bytes");
+            }
+        }
     }
 
     #[cfg(feature = "plugin-zfp")]

@@ -666,11 +666,11 @@ fn ndcell_layout(
     clamp_to_blockshape: bool,
 ) -> Option<(B2ndFilterMeta, Vec<usize>, Vec<usize>)> {
     let b2nd = parse_b2nd_filter_meta(b2nd_metalayer?)?;
-    let cell_shape = meta as i8;
-    if cell_shape <= 0 || typesize == 0 {
+    // C reads the size of an NDMEAN cell, which is limited to the block, as signed.
+    if meta == 0 || typesize == 0 || (clamp_to_blockshape && i8::try_from(meta).is_err()) {
         return None;
     }
-    let cell_shape = cell_shape as usize;
+    let cell_shape = usize::from(meta);
     let cellshape: Vec<usize> = b2nd
         .blockshape
         .iter()
@@ -682,7 +682,7 @@ fn ndcell_layout(
             }
         })
         .collect();
-    let block_items = product_checked(&b2nd.blockshape)?;
+    let block_items = product_checked(&b2nd.blockshape).filter(|&items| items > 0)?;
     let blocksize = block_items.checked_mul(typesize)?;
     let cell_items = product_checked(&cellshape)?;
     if bsize != blocksize || bsize < cell_items.checked_mul(typesize)? {
@@ -5361,7 +5361,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ndcell_ndmean_meta_is_signed_int8_and_callbacks_fail_with_c_code() {
+    fn test_ndcell_ndmean_cell_sizes_and_callbacks_fail_with_c_code() {
         let b2nd_meta = b2nd_meta_1d_for_test(4);
         let src = [1u8, 2, 3, 4];
         let mut dest = [0u8; 4];
@@ -5385,7 +5385,7 @@ mod tests {
         };
 
         assert!(ndcell_layout(2, 1, src.len(), Some(&b2nd_meta), false).is_some());
-        for meta in [0, 0x80, 0xff] {
+        for meta in [0, 5, 0x80, 0xff] {
             assert!(ndcell_layout(meta, 1, src.len(), Some(&b2nd_meta), false).is_none());
             ctx.meta = meta;
             assert_eq!(
@@ -5417,6 +5417,49 @@ mod tests {
                 undo_ndmean_filter(&mut ctx, &src_f32, &mut dest_f32),
                 BLOSC2_ERROR_FAILURE
             );
+        }
+    }
+
+    /// From test_ndcell_oversized_blockshape.c and test_ndmean_oversized.c of C-Blosc2.
+    #[test]
+    fn test_nd_filters_refuse_wrong_block_shapes() {
+        let meta = |rows: i32, cols: i32| {
+            let mut meta = crate::b2nd::B2ndMeta::new(vec![4, 4], vec![4, 4], vec![4, 4], "<f4", 0)
+                .unwrap()
+                .serialize()
+                .unwrap();
+            // The block shape is the last array before the format and the dtype.
+            let pos = meta.len() - (1 + 5 + 3) - 2 * 5;
+            assert_eq!(&meta[pos..pos + 5], [0xd2, 0, 0, 0, 4]);
+            meta[pos + 1..pos + 5].copy_from_slice(&rows.to_be_bytes());
+            meta[pos + 6..pos + 10].copy_from_slice(&cols.to_be_bytes());
+            meta
+        };
+        for clamp in [false, true] {
+            let layout = |rows, cols, len| ndcell_layout(2, 4, len, Some(&meta(rows, cols)), clamp);
+            assert!(layout(16, 16, 1024).is_some());
+            // The size of the block is the length plus 2^32.
+            assert!(layout(65536, 65537, 262_144).is_none());
+            assert!(layout(0, 64, 1024).is_none());
+            assert!(layout(0, 64, 0).is_none());
+            assert!(layout(-1, 64, 1024).is_none());
+            assert!(layout(i32::MAX, i32::MAX, 1024).is_none());
+        }
+    }
+
+    #[test]
+    fn test_ndcell_cells_of_more_than_127_items_round_trip() {
+        let b2nd_meta = b2nd_meta_1d_for_test(300);
+        let src: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        for meta in [127, 128, 200, 255] {
+            let (b2nd, cellshape, index_shape) =
+                ndcell_layout(meta, 1, 300, Some(&b2nd_meta), false).unwrap();
+            let mut encoded = vec![0; 300];
+            let mut decoded = vec![0; 300];
+            ndcell_copy_forward(&src, &mut encoded, 1, &b2nd, &cellshape, &index_shape).unwrap();
+            ndcell_copy_backward(&encoded, &mut decoded, 1, &b2nd, &cellshape, &index_shape)
+                .unwrap();
+            assert_eq!(decoded, src);
         }
     }
 
