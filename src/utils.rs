@@ -141,6 +141,7 @@ pub fn blosc2_error_string(error_code: i32) -> &'static str {
         BLOSC2_ERROR_METALAYER_NOT_FOUND => "Metalayer has not been found",
         BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED => "Maximum buffersize exceeded",
         BLOSC2_ERROR_TUNER => "Tuner failure",
+        BLOSC2_ERROR_LOCK => "Frame lock failure",
         _ => "Unknown error",
     }
 }
@@ -381,6 +382,7 @@ mod tests {
             "Invalid parameter supplied to codec"
         );
         assert_eq!(blosc2_error_string(BLOSC2_ERROR_TUNER), "Tuner failure");
+        assert_eq!(blosc2_error_string(BLOSC2_ERROR_LOCK), "Frame lock failure");
         assert_eq!(blosc2_error_string(12345), "Unknown error");
     }
 

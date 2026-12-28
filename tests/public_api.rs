@@ -19,7 +19,8 @@ use blosc2_pure_rs::{
     Blosc2CodecDecoderCb, Blosc2CodecEncoderCb, Blosc2FilterBackwardCb, Blosc2FilterForwardCb,
     Blosc2PostfilterCb, Blosc2PrefilterCb, CParams, DParams, B2ND_DEFAULT_DTYPE,
     B2ND_DEFAULT_DTYPE_FORMAT, B2ND_MAX_DIM, B2ND_MAX_METALAYERS, B2ND_METALAYER_NAME,
-    B2ND_METALAYER_VERSION, DTYPE_NUMPY_FORMAT,
+    B2ND_METALAYER_VERSION, BLOSC2_PREFETCH_MAX_AHEAD_DEFAULT, BLOSC2_PREFETCH_MAX_NTHREADS,
+    BLOSC2_PREFETCH_MIN_PIECE_SIZE, BLOSC2_PREFETCH_PIECE_SIZE_DEFAULT, DTYPE_NUMPY_FORMAT,
 };
 
 const LIB_RS: &str = include_str!("../src/lib.rs");
@@ -283,6 +284,15 @@ const API_MATRIX: &[ApiRow] = &[
     covered!("blosc1_get_blocksize"),
     covered!("blosc1_set_blocksize"),
     covered!("blosc1_set_splitmode"),
+    covered!("blosc2_schunk_insert_buffer"),
+    covered!("blosc2_schunk_update_buffer"),
+    covered!("blosc2_schunk_lock"),
+    covered!("blosc2_schunk_unlock"),
+    covered!("blosc2_schunk_refresh"),
+    covered!("b2nd_refresh"),
+    covered!("blosc2_schunk_begin_updates"),
+    partial!("blosc2_schunk_end_updates", "Writes all changes at once, while C writes each of them and closes the gaps here."),
+    partial!("blosc2_set_prefetch", "Reads the chunks into memory instead of the page cache; BLOSC_PREFETCH_POPULATE has no effect."),
 ];
 
 #[test]
@@ -310,11 +320,12 @@ fn public_api_matrix_covers_all_vendored_header_exports() {
         .collect::<Vec<_>>();
 
     assert!(
-        missing.is_empty() || compare_header_version(&headers).is_gt(),
+        missing.is_empty(),
         "public C header exports missing from API_MATRIX: {missing:?}"
     );
+    // Older versions of C do not have all of them.
     assert!(
-        stale.is_empty(),
+        stale.is_empty() || compare_header_version(&headers).is_lt(),
         "API_MATRIX rows no longer present in vendored headers: {stale:?}"
     );
 }
@@ -483,6 +494,42 @@ fn c_style_root_exports_cover_implemented_adapter_variants() {
         missing.is_empty(),
         "implemented C-style adapter variants not re-exported from src/lib.rs: {missing:?}"
     );
+}
+
+/// Everything that has a name as in C belongs to the crate root.
+#[test]
+fn all_c_names_are_exported_from_the_crate_root() {
+    let root_exports = crate_root_exports();
+    let mut dirs = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut found = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            for line in fs::read_to_string(&path).unwrap().lines() {
+                let item = line
+                    .strip_prefix("pub fn ")
+                    .or_else(|| line.strip_prefix("pub unsafe fn "))
+                    .or_else(|| line.strip_prefix("pub const "));
+                let name = item.and_then(|item| {
+                    item.split(|ch: char| ch != '_' && !ch.is_ascii_alphanumeric())
+                        .next()
+                });
+                let is_c_name = |name: &&str| {
+                    let prefixes = ["blosc", "b2nd_", "BLOSC", "B2ND_"];
+                    prefixes.iter().any(|prefix| name.starts_with(prefix))
+                };
+                if let Some(name) = name.filter(is_c_name) {
+                    found += 1;
+                    assert!(root_exports.contains(name), "{name} of {}", path.display());
+                }
+            }
+        }
+    }
+    assert!(found > 500, "only {found} names found");
 }
 
 #[test]
@@ -655,29 +702,26 @@ fn public_constants_match_vendored_c_header_values() {
         "stable public C constants missing from public Rust constant matrix: {missing_rust_constants:?}"
     );
 
-    // Constants that older versions of C do not have, or have with another value.
-    let has_blizz = c_constants.contains_key("BLOSC_BLIZZ");
-    let is_too_new =
-        |name: &str| !has_blizz && (name.contains("BLIZZ") || name == "BLOSC_LAST_CODEC");
-
+    let version = compare_header_version(&headers);
     let missing = public_constant_matrix()
         .iter()
-        .filter(|(name, _)| !c_constants.contains_key(*name) && !is_too_new(name))
+        .filter(|(name, _)| !c_constants.contains_key(*name))
         .map(|(name, _)| *name)
         .collect::<Vec<_>>();
+    // Older versions of C do not have all of them.
     assert!(
-        missing.is_empty(),
+        missing.is_empty() || version.is_lt(),
         "public Rust constants not found in vendored blosc2.h or b2nd.h: {missing:?}"
     );
 
-    let is_newer = compare_header_version(&headers).is_gt();
-    let changes_with_version = |name: &str| {
-        let part = name.rsplit_once("_VERSION_").map(|(_, part)| part);
-        matches!(part, Some("MAJOR" | "MINOR" | "RELEASE"))
+    let is_expected = |name: &str| match name.rsplit_once("_VERSION_") {
+        Some((_, "MAJOR" | "MINOR" | "RELEASE")) => version.is_ne(),
+        // One more than the last codec.
+        _ => name == "BLOSC_LAST_CODEC" && !c_constants.contains_key("BLOSC_BLIZZ"),
     };
     let mismatches = public_constant_matrix()
         .iter()
-        .filter(|(name, _)| !(is_newer && changes_with_version(name)) && !is_too_new(name))
+        .filter(|(name, _)| !is_expected(name))
         .filter_map(|(name, rust_value)| {
             let c_value = c_constants.get(*name)?;
             (c_value != rust_value).then_some((*name, *rust_value, *c_value))
@@ -708,7 +752,7 @@ fn version_constants_match_the_headers() {
     let Some(headers) = read_vendored_public_headers() else {
         return;
     };
-    if compare_header_version(&headers).is_gt() {
+    if compare_header_version(&headers).is_ne() {
         return;
     }
     let c_strings = exported_c_string_constants(&joined_header_contents(&headers));
@@ -1148,6 +1192,23 @@ fn public_constant_matrix() -> &'static [(&'static str, i64)] {
             BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED as i64,
         ),
         ("BLOSC2_ERROR_TUNER", BLOSC2_ERROR_TUNER as i64),
+        ("BLOSC2_ERROR_LOCK", BLOSC2_ERROR_LOCK as i64),
+        (
+            "BLOSC2_PREFETCH_MAX_AHEAD_DEFAULT",
+            BLOSC2_PREFETCH_MAX_AHEAD_DEFAULT,
+        ),
+        (
+            "BLOSC2_PREFETCH_MAX_NTHREADS",
+            BLOSC2_PREFETCH_MAX_NTHREADS as i64,
+        ),
+        (
+            "BLOSC2_PREFETCH_PIECE_SIZE_DEFAULT",
+            BLOSC2_PREFETCH_PIECE_SIZE_DEFAULT,
+        ),
+        (
+            "BLOSC2_PREFETCH_MIN_PIECE_SIZE",
+            BLOSC2_PREFETCH_MIN_PIECE_SIZE,
+        ),
         ("BLOSC2_IO_FILESYSTEM", BLOSC2_IO_FILESYSTEM as i64),
         (
             "BLOSC2_IO_FILESYSTEM_MMAP",
@@ -1557,7 +1618,8 @@ fn eval_c_int_expr(expr: &str, constants: &BTreeMap<String, i64>) -> Option<i64>
         .split(|ch: char| {
             ch.is_whitespace() || matches!(ch, '(' | ')' | '+' | '-' | '*' | ',' | ';')
         })
-        .filter(|token| !token.is_empty())
+        // Casts do not change the value.
+        .filter(|token| !matches!(*token, "" | "int64_t"))
         .collect::<Vec<_>>();
     let operators = expr
         .chars()

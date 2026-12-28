@@ -7,13 +7,13 @@
 /// Major version of the vendored C-Blosc2 public API snapshot.
 pub const BLOSC2_VERSION_MAJOR: u8 = 3;
 /// Minor version of the vendored C-Blosc2 public API snapshot.
-pub const BLOSC2_VERSION_MINOR: u8 = 1;
+pub const BLOSC2_VERSION_MINOR: u8 = 10;
 /// Patch/release version of the vendored C-Blosc2 public API snapshot.
-pub const BLOSC2_VERSION_RELEASE: u8 = 5;
+pub const BLOSC2_VERSION_RELEASE: u8 = 2;
 /// String version of the vendored C-Blosc2 public API snapshot.
-pub const BLOSC2_VERSION_STRING: &str = "3.1.5";
+pub const BLOSC2_VERSION_STRING: &str = "3.10.2.dev";
 /// Date marker from the vendored C-Blosc2 public API snapshot.
-pub const BLOSC2_VERSION_DATE: &str = "$Date:: 2026-06-26 #$";
+pub const BLOSC2_VERSION_DATE: &str = "$Date:: 2026-12-21 #$";
 /// Blosc1-compatible alias for the major public API version.
 pub const BLOSC_VERSION_MAJOR: u8 = BLOSC2_VERSION_MAJOR;
 /// Blosc1-compatible alias for the minor public API version.
@@ -183,7 +183,7 @@ pub const BLOSC2_ERROR_METALAYER_NOT_FOUND: i32 = -34;
 pub const BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED: i32 = -35;
 /// C API return code: tuner failure.
 pub const BLOSC2_ERROR_TUNER: i32 = -36;
-/// Frame lock failure.
+/// C API return code: frame lock failure.
 pub const BLOSC2_ERROR_LOCK: i32 = -37;
 
 /// Built-in I/O backend ID: filesystem.
