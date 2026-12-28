@@ -202,6 +202,10 @@ fn compress_file(input: &Path, output: &Path, options: CompressOptions) -> io::R
     if first_read == options.chunksize {
         loop {
             let bytes_read = read_next_chunk(&mut finput, &mut buf)?;
+            // The C example adds an empty chunk here, which C itself refuses to open.
+            if bytes_read == 0 {
+                break;
+            }
             let chunk = compress_input_chunk(&schunk, &buf[..bytes_read], nchunk)?;
             append_streamed_compressed_chunk(&mut stream, &chunk)?;
             nchunk += 1;
@@ -930,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn compress_exact_chunk_multiple_roundtrips_after_c_example_final_append() {
+    fn compress_exact_chunk_multiple_adds_no_empty_chunk() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("exact.bin");
         let output = dir.path().join("exact.b2frame");
@@ -942,6 +946,7 @@ mod tests {
 
         let schunk = Schunk::open_frame_at(&output, 0).unwrap();
         assert_eq!(schunk.nbytes, data.len() as i64);
+        assert_eq!(schunk.nchunks(), 2);
 
         decompress_file(&output, &restored, Some(1)).unwrap();
         assert_eq!(std::fs::read(restored).unwrap(), data);

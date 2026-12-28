@@ -798,7 +798,7 @@ fn empty_input_creates_empty_frame_like_terminal_c_fread() {
 #[test]
 fn default_chunk_buffer_handles_exact_and_partial_terminal_chunks() {
     let dir = tempfile::tempdir().unwrap();
-    for (name, size, expected_chunks) in [("exact", 1_000_000, 2), ("partial", 1_000_001, 2)] {
+    for (name, size, expected_chunks) in [("exact", 1_000_000, 1), ("partial", 1_000_001, 2)] {
         let input = dir.path().join(format!("{name}.bin"));
         let compressed = dir.path().join(format!("{name}.b2frame"));
         let restored = dir.path().join(format!("{name}.restored"));
