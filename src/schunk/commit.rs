@@ -12,8 +12,6 @@ pub(super) struct ChunkChange {
     /// The array gets another shape, which makes views wrong even if the chunks stay:
     /// they would clear the items that they take for padding.
     pub(super) is_new_shape: bool,
-    /// Let a contiguous frame keep the bytes of deleted chunks, as C does.
-    pub(super) keeps_deleted_data: bool,
 }
 
 /// How the public `chunksize` follows a change, unless the chunks have VL-blocks.
@@ -141,7 +139,6 @@ impl Schunk {
             chunksize,
             metadata: new_layers,
             is_new_shape,
-            keeps_deleted_data,
         } = change;
         if edit.changes_layout() && self.is_view_of_attached_frame() {
             return Err("Cannot add or remove chunks through a view of a file-backed array");
@@ -192,20 +189,13 @@ impl Schunk {
                     chunks: contents.chunks(),
                 };
                 let old = self.stored_frame();
-                let stored = store_frame(frame, old.as_deref(), &change, keeps_deleted_data);
-                match (stored, old) {
-                    (Ok(stored), _) => Some(stored),
-                    (Err(err), old) => {
-                        // Writing it as a whole is the way out if undoing failed.
-                        if let Some(old) = old.filter(|old| old.is_appendable) {
-                            self.set_stored_frame(StoredFrame {
-                                is_appendable: false,
-                                ..StoredFrame::clone(&old)
-                            });
-                        }
-                        return Err(err);
+                let stored = store_frame(frame, old.as_deref(), &change);
+                Some(stored.map_err(|(err, unchanged)| {
+                    if let Some(unchanged) = unchanged {
+                        self.set_stored_frame(*unchanged);
                     }
-                }
+                    err
+                })?)
             }
         };
         // Else the table would be copied.
@@ -213,7 +203,7 @@ impl Schunk {
 
         self.set_totals(&totals);
         if let Some(stored) = &stored {
-            // C also counts the bytes of deleted chunks.
+            // C also counts free space.
             self.cbytes = stored.data_cbytes as i64;
         }
         (self.chunksize, self.variable_chunks) = (chunksize, variable_chunks);

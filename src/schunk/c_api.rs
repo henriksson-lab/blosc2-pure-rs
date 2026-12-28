@@ -1244,7 +1244,8 @@ pub(super) fn schunk_chunk_mutation_error_code(err: &str, operation_error: i32) 
         | "Cannot append after a short frame tail chunk"
         | "Cannot append two short chunks to frame"
         | "Failed to write attached frame"
-        | SFRAME_LOCKED
+        | FRAME_LOCKED
+        | NO_ROOM
         | "Sparse frame chunk ID overflow" => operation_error,
         "Chunk truncated" | "Chunk size does not match header" => BLOSC2_ERROR_INVALID_HEADER,
         _ => schunk_error_code(err),

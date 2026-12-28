@@ -1,6 +1,7 @@
 //! Opening contiguous frames without reading the chunks.
 
 use super::*;
+use frame_file::FrameFile;
 
 /// Seek to `offset` and fill `buf` from the file. `context` is used as a
 /// prefix in error messages.
@@ -223,7 +224,22 @@ pub fn read_lazy_frame(path: &Path) -> Result<LazySchunk, String> {
 /// Read a frame lazily from a byte offset and return file-backed chunk references.
 pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, String> {
     let mut file = open_frame_file(path).map_err(|e| format!("Failed to open frame file: {e}"))?;
-    let lock = lock_frame_for_reading(&file);
+    let _lock = lock_frame_for_reading(&file);
+    read_unchanged_frame(&mut file, base_offset, |file| {
+        let mut lazy = read_lazy_frame_from(file, path, base_offset)?;
+        // It checks all that a change in place needs. Without it there is none.
+        lazy.pin = FrameFile::open(path, base_offset, false)
+            .ok()
+            .map(|frame| Arc::new(frame.snapshot().into()));
+        Ok(lazy)
+    })
+}
+
+fn read_lazy_frame_from(
+    file: &mut std::fs::File,
+    path: &Path,
+    base_offset: u64,
+) -> Result<LazySchunk, String> {
     let metadata = file
         .metadata()
         .map_err(|e| format!("Failed to stat frame file: {e}"))?;
@@ -238,7 +254,7 @@ pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, S
 
     let mut header = vec![0u8; FRAME_HEADER_MIN_LEN];
     read_exact_at(
-        &mut file,
+        file,
         base_offset,
         &mut header,
         "Failed to read frame header",
@@ -267,7 +283,7 @@ pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, S
             .checked_add(FRAME_HEADER_MIN_LEN as u64)
             .ok_or_else(|| "Invalid frame: header offset overflow".to_string())?;
         read_exact_at(
-            &mut file,
+            file,
             extended_offset,
             &mut header[FRAME_HEADER_MIN_LEN..],
             "Failed to read extended frame header",
@@ -374,7 +390,7 @@ pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, S
     let mut after_header = [0u8; 1];
     if nbytes == 0 && header_size < frame_size {
         read_exact_at(
-            &mut file,
+            file,
             base_offset + header_size as u64,
             &mut after_header,
             "Failed to read frame trailer",
@@ -401,10 +417,10 @@ pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, S
     let offsets_len = if cbytes == 0 && nbytes == 0 {
         0
     } else {
-        offsets_chunk_len_from_file(&mut file, base_offset, data_end, frame_size)?
+        offsets_chunk_len_from_file(file, base_offset, data_end, frame_size)?
     };
     let offsets = offsets_payload_from_file(
-        &mut file,
+        file,
         base_offset,
         data_end,
         offsets_len,
@@ -441,7 +457,7 @@ pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, S
             let absolute_data_end = base_offset
                 .checked_add(data_end as u64)
                 .ok_or_else(|| "Invalid frame: data section overflow".to_string())?;
-            let ch = read_chunk_header_at(&mut file, absolute_pos, absolute_data_end)?;
+            let ch = read_chunk_header_at(file, absolute_pos, absolute_data_end)?;
             validate_embedded_chunk_header(&ch, &chunk_spec)?;
             if ch.vl_blocks() {
                 actual_vlblocks = true;
@@ -532,7 +548,7 @@ pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, S
             let absolute_data_end = base_offset
                 .checked_add(data_end as u64)
                 .ok_or_else(|| "Invalid frame: data section overflow".to_string())?;
-            let ch = read_chunk_header_at(&mut file, absolute_pos, absolute_data_end)?;
+            let ch = read_chunk_header_at(file, absolute_pos, absolute_data_end)?;
             validate_embedded_chunk_header(&ch, &chunk_spec)?;
             if terminal_empty {
                 if ch.nbytes != 0 {
@@ -603,14 +619,13 @@ pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, S
             .checked_add(trailer_start as u64)
             .ok_or_else(|| "Invalid frame: trailer offset overflow".to_string())?;
         read_exact_at(
-            &mut file,
+            file,
             absolute_trailer_start,
             &mut trailer,
             "Failed to read frame trailer",
         )?;
     }
     // User codecs may run from here on, and they may open the file too.
-    drop(lock);
     let parsed_vlmetalayers = parse_vlmetalayers(&trailer, has_vlmeta)?;
 
     Ok(LazySchunk {
@@ -651,6 +666,7 @@ pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, S
         sframe_slot: 0,
         sframe_index: None,
         version,
+        pin: None,
     })
 }
 

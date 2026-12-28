@@ -7,6 +7,7 @@ use crate::constants::*;
 use crate::header::ChunkHeader;
 use crate::schunk::frame::{self, FrameChunkSpec};
 use crate::schunk::Metalayer;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use zstd_pure_rs::common::xxhash::XXH64;
@@ -62,6 +63,8 @@ pub struct Version {
     pub(super) list_len: u64,
     /// Hash of index, list and trailer.
     pub(super) tail_hash: u64,
+    /// Somebody else changed the frame after this version, so its chunks may be gone.
+    pub(super) is_lost: AtomicBool,
 }
 
 /// List of free space as stored.
@@ -222,6 +225,7 @@ impl Version {
             index_len,
             list_len,
             tail_hash,
+            is_lost: AtomicBool::new(false),
         }
     }
 
@@ -399,6 +403,7 @@ impl Version {
             index_len,
             list_len: stored.len() as u64,
             tail_hash: hash,
+            is_lost: AtomicBool::new(false),
         };
         Ok((version, list))
     }
@@ -616,6 +621,42 @@ impl<S: Storage> std::ops::Deref for Snapshot<S> {
 
     fn deref(&self) -> &Version {
         &self.version
+    }
+}
+
+/// Keeps the chunks of a version in the file like a [`Snapshot`], but does not keep the
+/// file open.
+#[derive(Debug)]
+pub(in crate::schunk) struct VersionPin {
+    version: Arc<Version>,
+    shared: Arc<Shared>,
+}
+
+impl<S: Storage> From<Snapshot<S>> for VersionPin {
+    fn from(snapshot: Snapshot<S>) -> Self {
+        Self {
+            version: snapshot.version,
+            shared: snapshot.shared,
+        }
+    }
+}
+
+impl VersionPin {
+    /// Whether chunks that were read before this are those of the version. `read_header`
+    /// must fill its argument from the start of the frame. Every change by this process
+    /// is fine, but after one by somebody else nobody knows.
+    pub fn is_intact(&self, mut read_header: impl FnMut(&mut [u8]) -> bool) -> bool {
+        let mut header = vec![0; self.version.header.len()];
+        if read_header(&mut header) && header == self.version.header {
+            return true;
+        }
+        // Nobody in this process changes the header now.
+        let state = super::lock(&self.shared.state);
+        let is_present = state.as_ref().is_some_and(|state| {
+            header.resize(state.version.header.len(), 0);
+            read_header(&mut header) && header == state.version.header
+        });
+        is_present && !self.version.is_lost.load(Ordering::SeqCst)
     }
 }
 

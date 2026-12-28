@@ -547,7 +547,7 @@ pub(in crate::schunk) fn read_stored_sframe_at(
         tail: tail.to_vec(),
         data_cbytes: data_cbytes.unwrap_or(0),
         is_sparse: true,
-        is_appendable: false,
+        in_place: None,
         is_only_read: true,
         // Without the empty chunks at the end that were left out.
         offsets: {
@@ -656,6 +656,7 @@ fn read_lazy_sframe_chunks(
                 sframe_slot: sframe_slot(path),
                 sframe_index,
                 version,
+                pin: None,
             });
         }
     }
@@ -788,6 +789,7 @@ fn read_lazy_sframe_chunks(
         sframe_slot: sframe_slot(path),
         sframe_index,
         version,
+        pin: None,
     })
 }
 

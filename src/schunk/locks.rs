@@ -43,7 +43,7 @@ pub(crate) struct FileIdentity {
     pub(super) len: u64,
     modified: std::time::SystemTime,
     /// Writing in place would change what the other links show, too.
-    has_other_links: bool,
+    pub(super) has_other_links: bool,
     /// Value in [`FRAME_FILE_WRITES`]. A new file can get the inode of a replaced
     /// one, and the time of files written shortly after each other is the same.
     writes: usize,
@@ -126,8 +126,8 @@ impl Drop for FrameWatch {
 }
 
 /// Tells whether a frame is still in the place where it was. Changing it in place
-/// keeps the contiguous file or the sparse directory. All chunks in a file stay where
-/// they are then. A directory can lose chunk files, but never gets one with a chunk ID
+/// keeps the contiguous file or the sparse directory. For a file, [`frame_file::VersionPin`] takes
+/// care of the chunks then. A directory can lose chunk files, but never gets one with a chunk ID
 /// that was used before, see [`frame::change_sframe`]. Everything else that this crate
 /// does puts a new file or directory there.
 #[derive(Clone, Debug)]
@@ -213,14 +213,9 @@ pub(super) const SFRAME_LOCK_TIMEOUT: Duration =
 /// A brief change by another process does not give an error, even if other threads took
 /// all of that time.
 const SFRAME_LOCK_MIN_TIMEOUT: Duration = Duration::from_millis(100);
-pub(super) const SFRAME_LOCKED: &str = "Another process keeps the sparse frame locked";
-
-pub(super) fn sframe_write_error(err: std::io::Error) -> &'static str {
-    match err.kind() {
-        std::io::ErrorKind::TimedOut => SFRAME_LOCKED,
-        _ => "Failed to write attached frame",
-    }
-}
+pub(super) const FRAME_LOCKED: &str = "Another process keeps the frame locked";
+pub(super) const NO_ROOM: &str =
+    "Other data follow the frame in the file, and leave no room for this change";
 
 /// Number of locks of each kind below.
 const LOCKS: usize = 64;

@@ -1,12 +1,12 @@
 //! [`FrameFile`] as the [`Store`] of a super-chunk.
 
-use super::{DiskFile, Edit, FrameError, FrameFile, Options, Snapshot};
+use super::{DiskFile, Edit, FrameError, FrameFile, Options, Snapshot, Version};
 use crate::header::ChunkHeader;
 use crate::schunk::change::{Change, ChunkBytes, Index, Store, StoreError};
 use crate::schunk::frame;
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 impl From<FrameError> for StoreError {
     fn from(err: FrameError) -> Self {
@@ -56,13 +56,48 @@ impl FrameStore {
         path: &Path,
         offset: u64,
         options: Options,
-    ) -> Result<(Self, Index), FrameError> {
+    ) -> Result<Self, FrameError> {
         let mut frame = FrameFile::open(path, offset, true)?;
         frame.options = options;
-        let index = index_of(frame.snapshot());
         let frame = Mutex::new(frame);
-        Ok((Self { frame }, index))
+        Ok(Self { frame })
     }
+
+    pub(in crate::schunk) fn present(&self) -> Arc<Version> {
+        super::lock(&self.frame).version.clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::schunk) fn index(&self) -> Index {
+        index_of(super::lock(&self.frame).snapshot())
+    }
+
+    /// Change the version `old`, and return the new one.
+    pub(in crate::schunk) fn change(
+        &self,
+        old: &Weak<Version>,
+        change: &Change<'_>,
+    ) -> Result<Arc<Version>, FrameError> {
+        let mut frame = super::lock(&self.frame);
+        if old.as_ptr() != Arc::as_ptr(&frame.version) {
+            return Err(FrameError::Changed);
+        }
+        commit(&mut frame, change)?;
+        Ok(frame.version.clone())
+    }
+}
+
+fn commit(frame: &mut FrameFile<DiskFile>, change: &Change<'_>) -> Result<(), FrameError> {
+    let edit = Edit {
+        replaced: borrowed(&change.edit.replaced),
+        deleted: change.edit.deleted.clone(),
+        inserted: borrowed(&change.edit.inserted),
+        order: change.edit.order.clone(),
+        ..Edit::default()
+    };
+    let header = frame::build_header(&change.info, 0);
+    let trailer = frame::build_trailer(&change.info);
+    frame.commit_to(&edit, Some(&(header, trailer)))
 }
 
 impl Store for FrameStore {
@@ -83,16 +118,7 @@ impl Store for FrameStore {
         if !snapshot_of(old).is_some_and(is_present) {
             return Err(StoreError::Changed);
         }
-        let edit = Edit {
-            replaced: borrowed(&change.edit.replaced),
-            deleted: change.edit.deleted.clone(),
-            inserted: borrowed(&change.edit.inserted),
-            order: change.edit.order.clone(),
-            ..Edit::default()
-        };
-        let header = frame::build_header(&change.info, 0);
-        let trailer = frame::build_trailer(&change.info);
-        match frame.commit_to(&edit, Some(&(header, trailer))) {
+        match commit(&mut frame, change) {
             Ok(()) => Ok(index_of(frame.snapshot())),
             Err(FrameError::NotSynced(err)) => {
                 Err(StoreError::NotSynced(err, index_of(frame.snapshot())))

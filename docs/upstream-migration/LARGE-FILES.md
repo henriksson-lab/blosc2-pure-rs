@@ -5,7 +5,7 @@ Written 2026-12-28, tested with a prototype. The prototype, a C test driver and 
 Decided 2026-12-28: large edits switch every 64 MB of chunks; a large frame that has no room because other data follow it
 gives an error instead of a rewrite. "Large" is over 64 MB for the new file, which can be set (`Options::rewrite_limit`).
 
-Step 6 is done: `src/schunk/frame_file/`, not used by `Schunk` yet. Where it differs from the prototype, the text below describes the
+Steps 1 to 7 are done. Step 6 is `src/schunk/frame_file/`; `Schunk` uses it for attached contiguous frames, with all chunks still in memory. Where it differs from the prototype, the text below describes the
 Rust version. Its formats of the list and the marker have new magic numbers, so files of the prototype just count as files without a list.
 
 ## Answer

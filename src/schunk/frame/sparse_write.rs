@@ -220,8 +220,9 @@ fn change_sframe(
         tail,
         offsets,
         data_cbytes,
+        is_sparse: true,
+        in_place: None,
         is_only_read: false,
-        ..*old
     };
     let file = publish_sframe_change(frame, old, old_file, &new, &new_chunks, &removed, kept)?;
     Ok(file.map(|file| StoredFrame {
@@ -423,7 +424,7 @@ fn open_for_locking(path: &Path) -> std::io::Result<std::fs::File> {
 fn wait_for_sframe_change(deadline: Instant) -> std::io::Result<()> {
     if Instant::now() > deadline {
         let kind = std::io::ErrorKind::TimedOut;
-        return Err(std::io::Error::new(kind, SFRAME_LOCKED));
+        return Err(std::io::Error::new(kind, FRAME_LOCKED));
     }
     std::thread::sleep(Duration::from_millis(1));
     Ok(())
@@ -781,7 +782,7 @@ impl SframeStagingDir {
         if is_unused(&backup.join("chunks.b2frame")) {
             return Ok(Some(backup));
         }
-        let err = std::io::Error::new(std::io::ErrorKind::TimedOut, SFRAME_LOCKED);
+        let err = std::io::Error::new(std::io::ErrorKind::TimedOut, FRAME_LOCKED);
         Self::move_back(&backup, target, &err)?;
         Ok(None)
     }
@@ -1056,7 +1057,7 @@ mod tests {
             assert_eq!(names(), before.0);
             assert_eq!(schunk.decompress_all().unwrap(), before.1);
         }
-        assert_eq!(schunk.append_buffer(&mixed_data(400)), Err(SFRAME_LOCKED));
+        assert_eq!(schunk.append_buffer(&mixed_data(400)), Err(FRAME_LOCKED));
         let start = std::time::Instant::now();
         assert!(schunk.write_sparse_frame_dir(&path).is_err());
         assert!(start.elapsed() < 5 * SFRAME_LOCK_TIMEOUT);
@@ -1205,7 +1206,7 @@ mod tests {
                 let path = &path;
                 scope.spawn(move || match idx {
                     0 => assert!(schunk.write_sparse_frame_dir(path).is_err()),
-                    _ => assert_eq!(schunk.append_buffer(&[2; 400]), Err(SFRAME_LOCKED)),
+                    _ => assert_eq!(schunk.append_buffer(&[2; 400]), Err(FRAME_LOCKED)),
                 });
             }
         });

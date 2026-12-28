@@ -292,7 +292,7 @@ fn arrays_grow_and_shrink() {
         let (array, data) = array(new_rows);
         let metalayer = |layer: &&Metalayer| layer.name == "b2nd";
         let shape = array.schunk.metalayers.iter().find(metalayer).unwrap();
-        let chunk = |idx: usize| array.schunk.compressed_chunk_bytes(idx as i64).unwrap();
+        let chunk = |idx: usize| array.schunk.chunk(idx as i64).unwrap().to_vec();
         let edit = Edit {
             inserted: (rows / 2..new_rows / 2)
                 .map(|idx| (idx, chunk(idx).into()))

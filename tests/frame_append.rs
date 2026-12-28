@@ -817,7 +817,6 @@ fn lazy_frames_notice_that_they_were_rewritten() {
         for (idx, change) in changes.iter().enumerate() {
             let path = dir.path().join(format!("frame{sparse}{idx}"));
             let (mut schunk, mut chunks) = create(&path, sparse);
-            // The first append after opening writes all of a contiguous frame.
             chunks.push(noise(3, CHUNK));
             schunk.append_buffer(&chunks[2]).unwrap();
             let lazy = Schunk::open_lazy_frame(&path).unwrap();
@@ -847,8 +846,13 @@ fn lazy_frames_notice_that_they_were_rewritten() {
             let lazy = Schunk::open_lazy_frame(&path).unwrap();
             let mut handle = Schunk::open(path.to_str().unwrap()).unwrap();
             change(&mut handle);
-            if sparse {
-                // Changed in place: only the updated chunk is gone.
+            // Changed in place. A lazy handle keeps the old chunks in a contiguous file, but
+            // the file of a chunk that was updated is gone.
+            if !sparse {
+                assert!(lazy.decompress_all().unwrap() == chunks.concat());
+                assert!(lazy.clone().lazy_chunk(0).is_ok());
+                save(&handle);
+            } else {
                 match lazy.decompress_chunk(0) {
                     Ok(data) => assert!(idx != 2 && data == chunks[0]),
                     Err(err) => assert!(idx == 2 && err.contains("rewritten"), "{err}"),

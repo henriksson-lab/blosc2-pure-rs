@@ -6811,7 +6811,7 @@ mod tests {
         expected[..2].copy_from_slice(&99u16.to_le_bytes());
         assert_eq!(restored.to_dense_buffer().unwrap(), expected);
 
-        let second_offset = first_offset + restored.to_contiguous_frame().len() as u64;
+        let second_offset = first_offset + restored.schunk.frame_len().unwrap() as u64;
         assert_eq!(
             B2ndArray::open_frame_at(&path, second_offset)
                 .unwrap()

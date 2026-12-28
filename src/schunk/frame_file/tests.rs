@@ -200,7 +200,8 @@ fn a_store_does_what_the_super_chunk_says() {
     let mut schunk = Schunk::new(cparams(), DParams::default());
     schunk.add_metalayer("meta", b"abc").unwrap();
     std::fs::write(&path, schunk.to_contiguous_frame()).unwrap();
-    let (store, mut index) = store::FrameStore::open(&path, 0, Options::default()).unwrap();
+    let store = FrameStore::open(&path, 0, Options::default()).unwrap();
+    let mut index = store.index();
     let mut random = Random(5);
     let mut ids: Vec<(u64, usize)> = Vec::new();
     let mut metalayers = schunk.metalayers.clone();
@@ -259,7 +260,7 @@ fn a_store_does_what_the_super_chunk_says() {
             }
             _ if idx < len => {
                 after[idx] = (round, 1024);
-                ChunkEdit::replace(idx, new)
+                ChunkEdit::replace(vec![(idx, new)])
             }
             _ => continue,
         };

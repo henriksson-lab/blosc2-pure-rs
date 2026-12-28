@@ -1328,10 +1328,14 @@ mod tests {
 
         let (code, offsets) = blosc2_frame_get_offsets(&opened);
         assert_eq!(code, BLOSC2_ERROR_SUCCESS);
-        assert_eq!(
-            offsets,
-            Some(vec![0, opened.stored_chunks()[0].len() as i64])
-        );
+        // The new chunk is somewhere behind the frame that was there.
+        let offsets = offsets.unwrap();
+        let frame = std::fs::read(&path).unwrap();
+        let on_disk = frame_offsets_from_bytes(&frame, opened.cbytes as usize);
+        let on_disk: Vec<i64> = on_disk.into_iter().map(|offset| offset as i64).collect();
+        assert_eq!(offsets, on_disk);
+        assert_eq!(offsets[0], 0);
+        assert!(offsets[1] > 2 * opened.stored_chunks()[0].len() as i64);
     }
 
     #[test]

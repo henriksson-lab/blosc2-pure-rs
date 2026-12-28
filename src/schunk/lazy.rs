@@ -1,6 +1,7 @@
 //! [`LazySchunk`]: chunks that are read from the frame when they are used.
 
 use super::*;
+use frame_file::VersionPin;
 
 /// File-backed reference to a compressed chunk in a frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,14 +149,16 @@ pub(super) const UNKNOWN_CHUNK_SIZE: &str =
 /// fewer chunks than the file holds. Like C, readers then show what the header
 /// says, without an error: chunks can be missing, or be others than expected.
 ///
-/// Chunks that another handle of this process appends to the frame are not seen, and
-/// neither are its changes of metalayers between such appends. After any other change
-/// of the file or sparse directory, also of another frame in it, reading the stored
-/// chunks gives an error; then open the frame again. The
-/// same goes for appends that have to rewrite the frame, like the first one after
-/// opening it, and on systems other than Unix for all appends.
+/// Changes that other handles of this process make in place are not seen: a contiguous
+/// frame keeps the old chunks for this handle. In a sparse one, only chunks that were
+/// replaced or deleted are gone. Reading those gives an error, and so does reading any
+/// stored chunk once the file or directory was replaced, or a contiguous frame was
+/// changed by another process. Then open the frame again. On systems other than Unix
+/// this is so after all changes.
 ///
-/// Changes that other programs make in place may go unnoticed. If they replace the file
+/// Another program can change a contiguous frame without a trace in its header, by
+/// putting a chunk of the same size in the place of another one, as C does. That goes
+/// unnoticed, and so may changes of a sparse one. If they replace the file
 /// or directory, that is noticed too, on Unix by its inode and creation time. A new one
 /// can get the inode of the old one. It then goes unnoticed if the file system has no
 /// creation times, or if both were created within the same tick of its clock, which can
@@ -187,6 +190,9 @@ pub struct LazySchunk {
     /// The index file that a sparse frame was read from.
     pub(super) sframe_index: Option<FileIdentity>,
     pub(super) version: FrameVersion,
+    /// Keeps the chunks of a contiguous frame in the file while this process changes it.
+    /// `None` if the frame is one that cannot be changed in place.
+    pub(super) pin: Option<Arc<VersionPin>>,
 }
 
 /// Shared source for `blosc2_schunk_get_lazychunk`-style access.
@@ -239,7 +245,8 @@ impl LazySchunk {
                         let _ = match &mut frame_file {
                             Some(file) => self
                                 .check_frame_file(file)
-                                .and_then(|()| chunks.check(idx, &mut chunk, file)),
+                                .and_then(|()| chunks.check(idx, &mut chunk, file))
+                                .and_then(|()| self.check_is_intact(file)),
                             None => self
                                 .open_chunk_file(&chunk)
                                 .and_then(|mut file| chunks.check(idx, &mut chunk, &mut file)),
@@ -520,6 +527,16 @@ impl LazySchunk {
             .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))
     }
 
+    /// Whether what was read from the frame `file` before this was still in its place.
+    fn check_is_intact(&self, file: &mut std::fs::File) -> Result<(), String> {
+        let read_header =
+            |header: &mut [u8]| read_lazy_exact_at(file, self.frame_offset, header, "").is_ok();
+        match &self.pin {
+            Some(pin) if !self.sframe && !pin.is_intact(read_header) => Err(FRAME_REWRITTEN.into()),
+            _ => Ok(()),
+        }
+    }
+
     fn check_frame_file(&self, file: &std::fs::File) -> Result<(), String> {
         let metadata = file
             .metadata()
@@ -582,14 +599,19 @@ impl LazySchunk {
             owned_file = self.open_chunk_file(&chunk_ref)?;
             &mut owned_file
         };
-        self.check_chunk(nchunk as usize, &mut chunk_ref, file)?;
-        file.seek(SeekFrom::Start(chunk_ref.offset))
-            .map_err(|e| format!("Failed to seek to chunk: {e}"))?;
-        chunk.resize(chunk_ref.cbytes, 0);
-        file.read_exact(chunk.as_mut_slice())
-            .map_err(|e| format!("Failed to read chunk: {e}"))?;
-        compress::validate_chunk(&chunk).map_err(|err| format!("Invalid frame: {err}"))?;
-        Ok(chunk)
+        let mut read = || {
+            self.check_chunk(nchunk as usize, &mut chunk_ref, file)?;
+            file.seek(SeekFrom::Start(chunk_ref.offset))
+                .map_err(|e| format!("Failed to seek to chunk: {e}"))?;
+            chunk.resize(chunk_ref.cbytes, 0);
+            file.read_exact(chunk.as_mut_slice())
+                .map_err(|e| format!("Failed to read chunk: {e}"))?;
+            compress::validate_chunk(&chunk).map_err(|err| format!("Invalid frame: {err}"))
+        };
+        let done = read();
+        // This tells the reason if something else is there now.
+        self.check_is_intact(file)?;
+        done.map(|_| &chunk[..])
     }
 
     /// Parameters for special chunks that only exist as offsets. Like C, take
@@ -619,11 +641,22 @@ impl LazySchunk {
         }
 
         let mut file = self.open_chunk_file(&chunk_ref)?;
-        self.check_chunk(nchunk as usize, &mut chunk_ref, &mut file)?;
+        let read = self.read_lazy_chunk_from(&mut file, nchunk as usize, &mut chunk_ref);
+        self.check_is_intact(&mut file)?;
+        read
+    }
+
+    fn read_lazy_chunk_from(
+        &self,
+        file: &mut std::fs::File,
+        idx: usize,
+        chunk_ref: &mut LazyChunkRef,
+    ) -> Result<Vec<u8>, String> {
+        self.check_chunk(idx, chunk_ref, file)?;
         let chunk_offset = if self.sframe { 0 } else { chunk_ref.offset };
         let mut header_buf = vec![0u8; chunk_ref.cbytes.min(BLOSC_EXTENDED_HEADER_LENGTH)];
         read_lazy_exact_at(
-            &mut file,
+            file,
             chunk_offset,
             &mut header_buf,
             if self.sframe {
@@ -648,7 +681,7 @@ impl LazySchunk {
             // values above 255 bytes. The whole value makes the chunk decodable.
             let mut lazy = vec![0u8; chunk_ref.cbytes];
             read_lazy_exact_at(
-                &mut file,
+                file,
                 chunk_offset,
                 &mut lazy,
                 if self.sframe {
@@ -688,7 +721,7 @@ impl LazySchunk {
             }
             let mut dict_size_bytes = [0u8; 4];
             read_lazy_exact_at(
-                &mut file,
+                file,
                 chunk_offset
                     .checked_add(dict_size_pos as u64)
                     .ok_or_else(|| "Invalid frame: lazy chunk offset overflow".to_string())?,
@@ -751,7 +784,7 @@ impl LazySchunk {
         let mut lazy = vec![0u8; lazy_len];
         if header.is_extended() {
             read_lazy_exact_at(
-                &mut file,
+                file,
                 chunk_offset,
                 &mut lazy[..streams_offset],
                 if self.sframe {
@@ -773,7 +806,7 @@ impl LazySchunk {
                     .checked_add(source_header_len as u64)
                     .ok_or_else(|| "Invalid frame: lazy chunk offset overflow".to_string())?;
                 read_lazy_exact_at(
-                    &mut file,
+                    file,
                     bstarts_start,
                     &mut lazy[lazy_header_len..lazy_header_len + bstarts_len],
                     if self.sframe {
@@ -788,7 +821,7 @@ impl LazySchunk {
                         .ok_or_else(|| "Invalid frame: lazy chunk offset overflow".to_string())?;
                     let dict_dest_start = lazy_header_len + bstarts_len;
                     read_lazy_exact_at(
-                        &mut file,
+                        file,
                         dict_source_start,
                         &mut lazy[dict_dest_start..dict_dest_start + dict_section_len],
                         if self.sframe {
@@ -807,7 +840,7 @@ impl LazySchunk {
             lazy[trailer_offset + 4..trailer_offset + 12]
                 .copy_from_slice(&(chunk_ref.offset as i64).to_le_bytes());
         } else {
-            let nchunk_i32 = i32::try_from(nchunk)
+            let nchunk_i32 = i32::try_from(idx)
                 .map_err(|_| "Invalid frame: chunk index out of range".to_string())?;
             let frame_relative_offset = chunk_ref
                 .offset

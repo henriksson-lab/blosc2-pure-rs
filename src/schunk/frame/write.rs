@@ -42,7 +42,7 @@ impl<'a> FrameParts<'a> {
             offsets,
             data_cbytes,
             is_sparse,
-            is_appendable: false,
+            in_place: None,
             is_only_read: false,
         }
     }
@@ -527,7 +527,7 @@ mod tests {
 
     /// Earlier versions stored equal repeat-value chunks only once.
     #[test]
-    fn test_frames_with_shared_chunks_are_unshared_when_rewritten() {
+    fn test_frames_with_shared_chunks_can_be_changed() {
         let params = CParams {
             typesize: 1,
             ..Default::default()
@@ -573,7 +573,9 @@ mod tests {
             let cbytes = i64::from_be_bytes(frame[39..47].try_into().unwrap()) as usize;
             let mut offsets = frame_offsets_from_bytes(&frame, cbytes);
             offsets.sort_unstable();
-            assert!(offsets.windows(2).all(|pair| pair[0] + len <= pair[1]));
+            // Changed in place, so the other chunks go on sharing.
+            let is_apart = |pair: &[u64]| pair[0] == pair[1] || pair[0] + len <= pair[1];
+            assert!(offsets.windows(2).all(is_apart));
             assert_eq!(offsets.len(), values.len(), "change {idx}");
             let reopened = Schunk::open(path.to_str().unwrap()).unwrap();
             assert_eq!(reopened.decompress_all().unwrap(), expected, "change {idx}");

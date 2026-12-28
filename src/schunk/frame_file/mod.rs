@@ -33,13 +33,13 @@
 mod free_space;
 mod plan;
 mod storage;
-// Used by the super-chunk later.
-#[cfg_attr(not(test), allow(dead_code))]
 mod store;
 mod version;
 
 pub use plan::{trailer_with, Edit, MetadataEdit};
 pub use storage::{DiskFile, FileKey, Storage};
+pub(super) use store::FrameStore;
+pub(super) use version::VersionPin;
 pub use version::{Snapshot, Version};
 
 use crate::constants::*;
@@ -49,6 +49,7 @@ use plan::{is_new, new_index, NewChunk, Part, Plan};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use storage::{FileLock, Shared};
 use version::*;
@@ -260,6 +261,13 @@ impl State {
         self.pin(old.version);
         self.pinned
             .retain(|(_, version)| version.strong_count() > 0);
+        for version in self
+            .pinned
+            .iter()
+            .filter_map(|(_, version)| version.upgrade())
+        {
+            version.is_lost.store(true, Ordering::SeqCst);
+        }
         if !self.pinned.is_empty() {
             let used = self
                 .pinned
