@@ -449,17 +449,13 @@ pub fn blosc1_get_splitmode() -> i32 {
 
 /// Set the number of threads used by `blosc1_compress`.
 ///
-/// Mirrors `blosc2_set_nthreads`, including its nonpositive-count transition
-/// behavior through C's `check_nthreads`.
+/// Returns the previous number. Mirrors `blosc2_set_nthreads`: a number below 1 is an
+/// error and changes nothing.
 pub fn blosc2_set_nthreads(nthreads: i16) -> i16 {
-    let previous = GLOBAL_NTHREADS.load(Ordering::Relaxed);
-    if nthreads != previous {
-        GLOBAL_NTHREADS.store(nthreads, Ordering::Relaxed);
-        if previous <= 0 || nthreads < 0 {
-            return BLOSC2_ERROR_INVALID_PARAM as i16;
-        }
+    if nthreads <= 0 {
+        return BLOSC2_ERROR_INVALID_PARAM as i16;
     }
-    previous
+    GLOBAL_NTHREADS.swap(nthreads, Ordering::Relaxed)
 }
 
 /// Get the current thread count used by `blosc1_compress`. Mirrors `blosc2_get_nthreads`.
@@ -14268,17 +14264,16 @@ pub(crate) mod tests {
         );
         assert_eq!(restored, sample);
 
-        // C stores zero from a valid state and returns the previous value.
         let current = blosc2_get_nthreads();
         assert!(current > 0);
-        assert_eq!(blosc2_set_nthreads(1), current);
-        assert_eq!(blosc2_set_nthreads(0), 1);
-        assert_eq!(blosc2_get_nthreads(), 0);
-        // Once the simulated context is already invalid, C returns
-        // check_nthreads' invalid-parameter result while still storing the
-        // attempted process-wide value.
-        assert_eq!(blosc2_set_nthreads(-1), BLOSC2_ERROR_INVALID_PARAM as i16);
-        assert_eq!(blosc2_get_nthreads(), -1);
+        assert_eq!(blosc2_set_nthreads(3), current);
+        for nthreads in [0, -1, i16::MIN] {
+            assert_eq!(
+                blosc2_set_nthreads(nthreads),
+                BLOSC2_ERROR_INVALID_PARAM as i16
+            );
+            assert_eq!(blosc2_get_nthreads(), 3);
+        }
         let _ = blosc2_set_nthreads(n0);
 
         let default_cparams = blosc2_get_blosc2_cparams_defaults();
