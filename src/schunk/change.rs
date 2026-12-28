@@ -6,7 +6,8 @@
 
 use super::*;
 
-/// The compressed bytes of a chunk. Copies share them.
+/// The compressed bytes of a chunk. Copies share them, also those that are added to
+/// another schunk.
 #[derive(Clone, Default)]
 pub struct ChunkBytes(Arc<Vec<u8>>);
 
@@ -19,6 +20,14 @@ impl ChunkBytes {
     /// The bytes as a vector, copied only if somebody else has them, too.
     pub fn into_vec(self) -> Vec<u8> {
         Arc::try_unwrap(self.0).unwrap_or_else(|shared| shared.to_vec())
+    }
+
+    /// The first `len` bytes, of which there must be enough.
+    pub(super) fn cut(self, len: usize) -> Self {
+        match self.len() == len {
+            true => self,
+            false => self[..len].to_vec().into(),
+        }
     }
 
     /// Return `(nbytes, cbytes, blocksize)` from the chunk header.
@@ -91,9 +100,10 @@ pub(super) struct ChunkEdit {
 }
 
 impl ChunkEdit {
-    pub(super) fn replace(idx: usize, chunk: ChunkBytes) -> Self {
+    /// Put chunks in place of the ones with these indexes.
+    pub(super) fn replace(replaced: Vec<(usize, ChunkBytes)>) -> Self {
         Self {
-            replaced: vec![(idx, chunk)],
+            replaced,
             ..Self::default()
         }
     }
@@ -218,6 +228,37 @@ impl ChunkEdit {
         }
     }
 
+    /// The last chunk after the change of `old`, for which it must fit.
+    pub(super) fn last_after<'a>(&'a self, old: &'a [ChunkBytes]) -> Option<&'a ChunkBytes> {
+        if let Some(order) = &self.order {
+            return order.last().map(|&idx| &old[idx]);
+        }
+        let new_len = old.len() - self.deleted.len() + self.inserted.len();
+        if let Some((idx, chunk)) = self.inserted.last() {
+            if idx + 1 == new_len {
+                return Some(chunk);
+            }
+        }
+        let mut last = old.len().checked_sub(1)?;
+        for &idx in self.deleted.iter().rev() {
+            if idx == last {
+                last = last.checked_sub(1)?;
+            }
+        }
+        match self.replaced.last() {
+            Some((idx, chunk)) if *idx == last => Some(chunk),
+            _ => Some(&old[last]),
+        }
+    }
+
+    /// Whether chunks are only added behind all `len` present ones, if at all.
+    pub(super) fn only_appends(&self, len: usize) -> bool {
+        self.replaced.is_empty()
+            && self.deleted.is_empty()
+            && self.order.is_none()
+            && self.inserted.first().is_none_or(|&(idx, _)| idx >= len)
+    }
+
     /// The chunks after the change, one after another. `old` are those before.
     pub(super) fn chunks_after<'a>(
         &'a self,
@@ -275,6 +316,8 @@ impl FrameInfo<'_> {
 /// Where the chunks of one version of a frame are: positions in the data section of a
 /// contiguous frame, or IDs of chunk files. Special chunks are encoded in it, see
 /// [`frame::special_type_from_offset`].
+// Until the stores that leave chunks in the file use it.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub(super) struct Index {
     pub(super) offsets: Vec<u64>,
@@ -301,6 +344,7 @@ pub(super) struct Change<'a> {
     pub(super) chunks: &'a [ChunkBytes],
 }
 
+#[allow(dead_code)]
 #[derive(Debug)]
 pub(super) enum StoreError {
     /// Another process keeps the frame locked.
@@ -331,6 +375,7 @@ impl From<std::io::Error> for StoreError {
 /// One change is made at a time; the caller takes care of that within this process.
 /// Reading goes on meanwhile. The index belongs to the caller, so that a view or a
 /// snapshot can keep on using the one it has.
+#[allow(dead_code)]
 pub(super) trait Store: Send + Sync {
     /// Compressed bytes of a chunk.
     fn read(&self, index: &Index, idx: usize) -> Result<ChunkBytes, String>;
@@ -393,6 +438,7 @@ mod tests {
             );
             assert_eq!(items, expected);
             let after: Vec<_> = edit.chunks_after(&old).cloned().collect();
+            assert_eq!(edit.last_after(&old), after.last());
             assert_eq!(after, expected.into_iter().map(chunk).collect::<Vec<_>>());
         }
     }
@@ -408,6 +454,7 @@ mod tests {
         let mut items = vec![0, 1, 2];
         edit.apply_to(&mut items, [], []);
         assert_eq!(items, [2, 0, 1]);
+        assert_eq!(edit.last_after(&old), Some(&old[1]));
         assert!(edit.chunks_after(&old).eq([&old[2], &old[0], &old[1]]));
     }
 }

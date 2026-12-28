@@ -21,8 +21,6 @@ pub(super) struct EncodedVlMetalayer {
 thread_local! {
     /// Calls of [`EncodedVlMetalayer::fingerprint`] by this thread.
     pub(super) static VLMETA_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Chunks that [`Schunk::publish_direct_edits`] compared in this thread.
-    pub(super) static COMPARED_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl EncodedVlMetalayer {
@@ -97,7 +95,7 @@ impl Schunk {
                 return Err("Fixed-size metalayer cannot grow");
             }
             Some(layer) => layer.content[..content.len()].copy_from_slice(content),
-            None if self.attached_frame.is_some() && self.active_chunks_len() > 0 => {
+            None if self.attached_frame.is_some() && self.nchunks() > 0 => {
                 return Err("Cannot add fixed metalayers to attached frame with chunks");
             }
             None => metalayers.push(Metalayer {
@@ -128,7 +126,7 @@ impl Schunk {
         if self.metalayers.iter().any(|layer| layer.name == name) {
             return Err("Metalayer already exists");
         }
-        if self.attached_frame.is_some() && self.active_chunks_len() > 0 {
+        if self.attached_frame.is_some() && self.nchunks() > 0 {
             return Err("Cannot add fixed metalayers to attached frame with chunks");
         }
         validate_metalayers_encoded_size(
@@ -403,7 +401,8 @@ impl Schunk {
         content: &[u8],
         encoded: Option<&EncodedVlMetalayer>,
     ) -> Result<(), &'static str> {
-        let bounds = self.vlmetalayer_size_bounds().enumerate();
+        let bounds =
+            vlmetalayer_size_bounds(&self.vlmetalayers, &self.vlmetalayer_encoded).enumerate();
         let bounds = bounds.map(|(idx, layer)| match idx == pos {
             true => (layer.0, EncodedVlMetalayer::size_bound(content, encoded)),
             false => layer,
@@ -415,20 +414,12 @@ impl Schunk {
             || compress_vlmetalayer_content(content).map(|compressed| compressed.len()),
             |encoded| Ok(encoded.bytes.len()),
         )?;
-        let sizes = self.vlmetalayer_encoded_sizes().enumerate();
+        let sizes =
+            vlmetalayer_encoded_sizes(&self.vlmetalayers, &self.vlmetalayer_encoded).enumerate();
         validate_vlmetalayers_encoded_size_parts(sizes.map(|(idx, layer)| match idx == pos {
             true => (layer.0, encoded_len),
             false => layer,
         }))
-    }
-
-    /// Upper bounds of [`Self::vlmetalayer_encoded_sizes`] that take no compression.
-    pub(super) fn vlmetalayer_size_bounds(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.vlmetalayers.iter().enumerate().map(|(idx, layer)| {
-            let encoded = self.vlmetalayer_encoded.get(idx).and_then(Option::as_ref);
-            let bound = EncodedVlMetalayer::size_bound(&layer.content, encoded);
-            (layer.name.as_str(), bound)
-        })
     }
 
     /// Replace an existing variable-length metalayer payload.
@@ -678,7 +669,10 @@ impl Schunk {
             return Err("Too many VL-metalayers");
         }
         // This looks at the content of all layers, so only do it once.
-        validate_vlmetalayers_encoded_size_parts(dst.vlmetalayer_encoded_sizes())
+        validate_vlmetalayers_encoded_size_parts(vlmetalayer_encoded_sizes(
+            &dst.vlmetalayers,
+            &dst.vlmetalayer_encoded,
+        ))
     }
 
     /// Compressed content of VL-metalayer `idx` if it is known. The layers are
@@ -693,20 +687,58 @@ impl Schunk {
             .map(|idx| self.encoded_vlmetalayer(idx).cloned())
             .collect()
     }
+}
 
-    pub(super) fn vlmetalayer_encoded_sizes(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.vlmetalayers.iter().enumerate().map(|(idx, layer)| {
-            let len = self.encoded_vlmetalayer(idx).map_or_else(
-                || {
-                    compress_vlmetalayer_content(&layer.content)
-                        .map(|compressed| compressed.len())
-                        .unwrap_or(usize::MAX)
-                },
-                |encoded| encoded.bytes.len(),
-            );
-            (layer.name.as_str(), len)
-        })
-    }
+/// Names and compressed sizes of VL-metalayers.
+fn vlmetalayer_encoded_sizes<'a>(
+    layers: &'a [Metalayer],
+    encoded: &'a [Option<EncodedVlMetalayer>],
+) -> impl Iterator<Item = (&'a str, usize)> {
+    layers.iter().enumerate().map(|(idx, layer)| {
+        let len = encoded_vlmetalayer(layers, encoded, idx).map_or_else(
+            || {
+                compress_vlmetalayer_content(&layer.content)
+                    .map(|compressed| compressed.len())
+                    .unwrap_or(usize::MAX)
+            },
+            |encoded| encoded.bytes.len(),
+        );
+        (layer.name.as_str(), len)
+    })
+}
+
+/// Upper bounds of [`vlmetalayer_encoded_sizes`] that take no compression.
+fn vlmetalayer_size_bounds<'a>(
+    layers: &'a [Metalayer],
+    encoded: &'a [Option<EncodedVlMetalayer>],
+) -> impl Iterator<Item = (&'a str, usize)> {
+    layers.iter().enumerate().map(|(idx, layer)| {
+        let encoded = encoded.get(idx).and_then(Option::as_ref);
+        let bound = EncodedVlMetalayer::size_bound(&layer.content, encoded);
+        (layer.name.as_str(), bound)
+    })
+}
+
+/// Check that the metalayers, which are public, can be written to a frame.
+pub(super) fn validate_info(info: &FrameInfo<'_>) -> std::io::Result<()> {
+    let (layers, encoded) = (info.vlmetalayers, info.vlmetalayer_encoded);
+    let fixed = info.metalayers.iter();
+    let result = match layers.len() > BLOSC2_MAX_VLMETALAYERS {
+        true => Err("Too many VL-metalayers"),
+        false => validate_metalayers_encoded_size(
+            fixed.map(|layer| (layer.name.as_str(), layer.content.as_slice())),
+        )
+        .and_then(|_| {
+            validate_vlmetalayers_encoded_size_parts(vlmetalayer_size_bounds(layers, encoded))
+                .or_else(|_| {
+                    let sizes = vlmetalayer_encoded_sizes(layers, encoded);
+                    validate_vlmetalayers_encoded_size_parts(sizes)
+                })
+        }),
+    };
+    result
+        .map(|_| ())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
 /// Check that a metalayer name fits in the on-disk format.
@@ -1071,7 +1103,7 @@ mod tests {
         schunk.append_buffer(b"payload").unwrap();
         schunk.add_metalayer("fixed", b"old").unwrap();
         schunk.add_vlmetalayer("vl", b"old-vl").unwrap();
-        schunk.attach_frame(missing_frame, FrameStorage::Contiguous);
+        schunk.attach(missing_frame, FrameStorage::Contiguous);
 
         assert!(schunk.add_metalayer("new", b"meta").is_err());
         assert_eq!(schunk.metalayer("new"), None);
@@ -1094,7 +1126,7 @@ mod tests {
         schunk.append_buffer(b"payload").unwrap();
         schunk.add_metalayer("fixed", b"old").unwrap();
         schunk.add_vlmetalayer("vl", b"old-vl").unwrap();
-        schunk.attach_frame(missing_frame, FrameStorage::Contiguous);
+        schunk.attach(missing_frame, FrameStorage::Contiguous);
 
         assert!(schunk.try_remove_metalayer("fixed").is_err());
         assert_eq!(schunk.metalayer("fixed"), Some(&b"old"[..]));

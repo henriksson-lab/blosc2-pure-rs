@@ -507,6 +507,19 @@ pub fn read_sframe_dir(path: &Path) -> Result<Schunk, String> {
 }
 
 pub fn read_sframe_dir_at(path: &Path, offset: u64) -> Result<Schunk, String> {
+    let (mut schunk, stored) = read_stored_sframe_at(path, offset)?;
+    schunk.read_from = Some(Arc::new(ReadFrame {
+        frame_len: Some(stored.frame_len()),
+        offsets: stored.offsets,
+    }));
+    Ok(schunk)
+}
+
+/// Read a sparse frame, and what the first change has to know about it.
+pub(in crate::schunk) fn read_stored_sframe_at(
+    path: &Path,
+    offset: u64,
+) -> Result<(Schunk, StoredFrame), String> {
     let read_chunks = |index: SframeIndex<()>, _: &FrameVersion| {
         after_sframe_step("read index");
         let frame = contiguous_frame_from_sframe_index(
@@ -522,34 +535,41 @@ pub fn read_sframe_dir_at(path: &Path, offset: u64) -> Result<Schunk, String> {
     let mut schunk = read_frame(&frame)?;
     drop(frame);
     schunk.storage = FrameStorage::Sparse;
-    let index_len = index.bytes.len();
     // Else there is more in the index file than this frame.
-    if offset == 0 && index.file.is_some_and(|file| file.len == index_len as u64) {
-        schunk.append_state = opened_sframe_state(&schunk, path, &index);
-    }
-    let mut offsets = index.offsets;
-    // Without the empty chunks at the end that were left out.
-    offsets.truncate(schunk.chunks.len());
-    schunk.frame_offsets = Some(offsets);
-    schunk.attached_frame_len = i64::try_from(index_len).ok();
-    Ok(schunk)
+    let file = index
+        .file
+        .filter(|file| offset == 0 && file.len == index.bytes.len() as u64);
+    let data_cbytes = stored_sframe_cbytes(&schunk, &index);
+    let (header, tail) = index.bytes.split_at(index.header_size);
+    let stored = StoredFrame {
+        file: file.filter(|_| cfg!(unix) && data_cbytes.is_some()),
+        header: header.to_vec(),
+        tail: tail.to_vec(),
+        data_cbytes: data_cbytes.unwrap_or(0),
+        is_sparse: true,
+        is_appendable: false,
+        is_only_read: true,
+        // Without the empty chunks at the end that were left out.
+        offsets: {
+            let mut offsets = index.offsets;
+            offsets.truncate(schunk.nchunks() as usize);
+            offsets
+        },
+    };
+    Ok((schunk, stored))
 }
 
-/// What [`change_sframe`] has to know about a sparse frame that was just read into
-/// `schunk`. `None` if it has to be rewritten at the first change, because C or
-/// somebody else gave several chunks the same file, or it holds no data.
-fn opened_sframe_state(
-    schunk: &Schunk,
-    path: &Path,
-    index: &SframeIndex<()>,
-) -> Option<AppendState> {
-    let is_complete = index.offsets.len() == schunk.chunks.len();
-    if cfg!(not(unix)) || !is_complete || !has_data(schunk) {
+/// Size of the chunk files of a sparse frame that was just read into `schunk`. `None` if
+/// it has to be rewritten at the first change, because C or somebody else gave several
+/// chunks the same file, or it holds no data.
+fn stored_sframe_cbytes(schunk: &Schunk, index: &SframeIndex<()>) -> Option<u64> {
+    let contents = schunk.last_contents();
+    if index.offsets.len() != contents.len() || contents.totals().nbytes == 0 {
         return None;
     }
     let mut used = std::collections::HashSet::with_capacity(index.offsets.len());
     let mut data_cbytes = 0u64;
-    for (chunk, &offset) in schunk.chunks.iter().zip(&index.offsets) {
+    for (chunk, &offset) in contents.chunks().iter().zip(&index.offsets) {
         if special_type_from_offset(offset).is_none() {
             // C cannot read a special chunk from a file, so that one is replaced too.
             if !used.insert(offset) || materialized_nbytes(chunk).is_some() {
@@ -558,27 +578,7 @@ fn opened_sframe_state(
             data_cbytes += chunk.len() as u64;
         }
     }
-    let (header, tail) = index.bytes.split_at(index.header_size);
-    Some(AppendState {
-        frame: AttachedFrame {
-            path: path.to_path_buf(),
-            storage: FrameStorage::Sparse,
-            offset: 0,
-        },
-        file: index.file?,
-        header: header.to_vec(),
-        tail: tail.to_vec(),
-        offsets: index.offsets.clone(),
-        data_cbytes,
-        is_only_read: true,
-        fingerprints: schunk.chunks.iter().map(|c| chunk_fingerprint(c)).collect(),
-    })
-}
-
-/// Whether a frame of `schunk` has any chunks, see [`chunkless_view`].
-pub(super) fn has_data(schunk: &Schunk) -> bool {
-    let has_data = |chunk: &Vec<u8>| ChunkHeader::read(chunk).map_or(true, |h| h.nbytes != 0);
-    schunk.chunks.iter().any(has_data)
+    Some(data_cbytes)
 }
 
 /// Read a sparse frame directory lazily.
@@ -897,12 +897,12 @@ mod tests {
         opened.delete_chunk(2).unwrap();
         opened.reorder_chunks(&[1, 0]).unwrap();
 
-        // Updating chunk 0 moved chunk 1 off the ID they shared.
-        assert!(path.join("00000001.chunk").is_file());
-        assert!(!path.join("00000002.chunk").exists());
-        assert!(path.join("00000003.chunk").is_file());
+        // The update gave all chunks a file of their own, numbered from zero.
+        assert!(path.join("00000000.chunk").is_file());
+        assert!(!path.join("00000001.chunk").exists());
+        assert!(path.join("00000002.chunk").is_file());
         let index = std::fs::read(path.join("chunks.b2frame")).unwrap();
-        assert_eq!(frame_offsets_from_bytes(&index, 0), vec![3, 1]);
+        assert_eq!(frame_offsets_from_bytes(&index, 0), vec![2, 0]);
         let expected = [middle.as_slice(), left.as_slice()].concat();
         assert_eq!(
             Schunk::open_sparse_frame(&path)
@@ -1061,11 +1061,13 @@ mod tests {
             (BLOSC2_ERROR_SUCCESS, Some(vec![0, 0]))
         );
         let mut mutated = duplicated.clone();
+        let offsets = blosc2_frame_get_offsets(&mutated);
+        assert_eq!(offsets, (BLOSC2_ERROR_SUCCESS, Some(vec![0, 0])));
         mutated.append_buffer(&chunk).unwrap();
         assert_eq!(mutated.nchunks(), 3);
-        let (mutated_offsets_rc, mutated_offsets) = blosc2_frame_get_offsets(&mutated);
-        assert_eq!(mutated_offsets_rc, BLOSC2_ERROR_SUCCESS);
-        assert_eq!(mutated_offsets, Some(vec![0, 2, 1]));
+        // No frame has these chunks.
+        let offsets = blosc2_frame_get_offsets(&mutated);
+        assert_eq!(offsets, (BLOSC2_ERROR_FAILURE, None));
 
         rewrite_sparse_offsets(&[0x1_0000_0000, 0x1_0000_0000]);
         let eager_err = match Schunk::open_sparse_frame(&path) {

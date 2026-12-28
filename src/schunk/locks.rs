@@ -412,8 +412,6 @@ pub(super) fn wait_for_sframe_dir(path: &Path, err: &std::io::Error) -> bool {
 thread_local! {
     /// Counts how often this thread looked for the old version of a sparse frame.
     pub(super) static SFRAME_BACKUP_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Makes all chunks look the same to [`chunk_fingerprint`] on this thread.
-    pub(super) static SAME_FINGERPRINTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Acts like a file system that does not rename directories with open files.
     pub(super) static REFUSE_LOCKED_MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Called after each step of [`frame::publish_sframe_change`], and of replacing a

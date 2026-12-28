@@ -1019,7 +1019,7 @@ mod tests {
         let offsets_end = data_end + offsets_header.cbytes as usize;
         let trailer = &frame[offsets_end..];
 
-        let first_chunk_len = schunk.chunks[0].len();
+        let first_chunk_len = schunk.stored_chunks()[0].len();
         let mut offsets_payload = vec![0u8; 16];
         offsets_payload[..8].copy_from_slice(&0u64.to_le_bytes());
         offsets_payload[8..]

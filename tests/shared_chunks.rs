@@ -553,8 +553,6 @@ fn view_of_a_file_cannot_change_its_chunk_layout() {
         assert!(view.schunk.reorder_chunks(&order).is_err());
         assert!(view.schunk.delete_chunk(0).is_err());
         assert!(view.schunk.append_buffer(&chunk_data(0)).is_err());
-        view.schunk.chunks.pop();
-        assert_eq!(view.schunk.nchunks() as usize, NCHUNKS);
         set_item(&mut view, 0, 1).unwrap();
         assert_eq!(view.schunk.nchunks() as usize, NCHUNKS);
         file.assert_matches(&array);
@@ -688,8 +686,7 @@ fn views_are_outdated_once_the_array_changes_its_chunk_layout() {
         },
         |array| array.schunk.reorder_chunks(&[1, 0, 2, 3]).unwrap(),
         |array| {
-            array.schunk.chunks.pop();
-            array.schunk.nchunks();
+            array.schunk.delete_chunk(3).unwrap();
         },
     ];
     for (idx, change) in changes.iter().enumerate() {

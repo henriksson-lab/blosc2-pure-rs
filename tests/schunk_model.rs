@@ -408,26 +408,19 @@ fn c_reads_frames_without_data_and_rust_reads_those_of_c() {
 }
 
 /// Slices, totals and the frame of a schunk in memory against the model.
-fn check_in_memory(
-    schunk: &Schunk,
-    chunks: &[Vec<u8>],
-    rng: &mut Rng,
-    totals: bool,
-) -> Result<(), String> {
+fn check_in_memory(schunk: &Schunk, chunks: &[Vec<u8>], rng: &mut Rng) -> Result<(), String> {
     if chunks_of(schunk)? != chunks {
         return Err("chunks differ".into());
     }
     let all = chunks.concat();
-    if totals {
-        let cbytes: usize = schunk.chunks().map(|c| c.len()).sum();
-        if (schunk.nbytes, schunk.cbytes) != (all.len() as i64, cbytes as i64) {
-            return Err(format!("totals {} {}", schunk.nbytes, schunk.cbytes));
-        }
+    let cbytes: usize = schunk.chunks().map(|c| c.unwrap().len()).sum();
+    if (schunk.nbytes, schunk.cbytes) != (all.len() as i64, cbytes as i64) {
+        return Err(format!("totals {} {}", schunk.nbytes, schunk.cbytes));
     }
     // All chunks but the last one have the chunk size, if there is one.
     let size = schunk.chunksize;
     let others = chunks.iter().rev().skip(1);
-    if totals && size != 0 && others.clone().any(|chunk| chunk.len() != size) {
+    if size != 0 && others.clone().any(|chunk| chunk.len() != size) {
         return Err(format!("wrong chunk size {size}"));
     }
     let frame = schunk.to_contiguous_frame();
@@ -466,7 +459,7 @@ fn vl_blocks(data: &[u8]) -> Vec<&[u8]> {
     data.chunks(data.len().div_ceil(3)).collect()
 }
 
-fn run_in_memory(vl: bool, edits: bool, seed: u64) {
+fn run_in_memory(vl: bool, seed: u64) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let cparams = CParams {
         typesize: [1, 4][rng.below(2)],
@@ -479,13 +472,11 @@ fn run_in_memory(vl: bool, edits: bool, seed: u64) {
             true => schunk.append_vlblocks(&vl_blocks(data)).unwrap(),
             false => schunk.append_buffer(data).unwrap(),
         };
-        schunk.chunks.remove(0)
+        schunk.chunk(0).unwrap().into_vec()
     };
     let mut schunk = Schunk::new(cparams.clone(), DParams::default());
     let mut chunks: Vec<Vec<u8>> = Vec::new();
     let mut log = Vec::new();
-    // An edit of the size that is not noticed leaves the totals as they were.
-    let mut totals = true;
     // How often chunks have another size: never, sometimes, or often.
     let odd = [0, 8, 2][rng.below(3)];
     const SIZE: usize = 200;
@@ -565,40 +556,11 @@ fn run_in_memory(vl: bool, edits: bool, seed: u64) {
                     let frame = schunk.to_contiguous_frame();
                     schunk = Schunk::from_contiguous_frame(&frame).unwrap();
                     // The frame has its own idea of `cbytes`, up to the next change.
-                    schunk.cbytes = schunk.chunks().map(|chunk| chunk.len() as i64).sum();
-                    totals = true;
+                    schunk.cbytes = schunk
+                        .chunks()
+                        .map(|chunk| chunk.unwrap().len() as i64)
+                        .sum();
                 }
-                Ok(0)
-            }
-            // Edits of the public vector: a chunk of the same size, another last
-            // one, more or fewer chunks, or two chunks that change places.
-            12 if edits && nchunks > 0 => {
-                let idx = rng.below(nchunks);
-                let kind = rng.below(5);
-                log.push(format!("edit {kind} at {idx}"));
-                match kind {
-                    0 => {
-                        chunks[idx] = rng.data(chunks[idx].len());
-                        schunk.chunks[idx] = new_chunk(&chunks[idx]);
-                    }
-                    1 => {
-                        chunks[nchunks - 1] = data.clone();
-                        schunk.chunks[nchunks - 1] = new_chunk(&data);
-                    }
-                    2 => {
-                        chunks.push(data.clone());
-                        schunk.chunks.push(new_chunk(&data));
-                    }
-                    3 => {
-                        chunks.remove(idx);
-                        schunk.chunks.remove(idx);
-                    }
-                    _ => {
-                        chunks.swap(idx, nchunks - 1);
-                        schunk.chunks.swap(idx, nchunks - 1);
-                    }
-                }
-                totals = false;
                 Ok(0)
             }
             _ => Ok(0),
@@ -608,10 +570,10 @@ fn run_in_memory(vl: bool, edits: bool, seed: u64) {
         }
         let result = result
             .map_err(str::to_string)
-            .and_then(|_| check_in_memory(&schunk, &chunks, &mut rng, totals));
+            .and_then(|_| check_in_memory(&schunk, &chunks, &mut rng));
         if let Err(err) = result {
             let sizes: Vec<_> = chunks.iter().map(Vec::len).collect();
-            panic!("vl {vl} edits {edits} seed {seed} step {step}: {err}; {sizes:?}; {log:?}");
+            panic!("vl {vl} seed {seed} step {step}: {err}; {sizes:?}; {log:?}");
         }
     }
 }
@@ -620,136 +582,11 @@ fn run_in_memory(vl: bool, edits: bool, seed: u64) {
 fn random_mutations_in_memory_match_model() {
     let first = env_or("SCHUNK_MODEL_SEED", 1);
     for seed in first..first + env_or("SCHUNK_MODEL_RUNS", 20) {
-        for (vl, edits) in [(false, false), (false, true), (true, false), (true, true)] {
-            run_in_memory(vl, edits, seed);
+        for vl in [false, true] {
+            run_in_memory(vl, 2 * seed);
+            run_in_memory(vl, 2 * seed + 1);
         }
     }
-}
-
-const MANY: usize = 50;
-
-/// A schunk of [`MANY`] chunks where all but those in `keep` are damaged. What looks at
-/// the others fails.
-fn damaged_except(vl: bool, keep: &[usize]) -> (Schunk, Vec<*const u8>) {
-    let mut schunk = Schunk::new(CParams::default(), DParams::default());
-    for idx in 0..MANY {
-        let data = vec![idx as u8; CHUNKSIZE];
-        match vl {
-            true => schunk.append_vlblocks(&vl_blocks(&data)).unwrap(),
-            false => schunk.append_buffer(&data).unwrap(),
-        };
-    }
-    for (idx, chunk) in schunk.chunks.iter_mut().enumerate() {
-        if !keep.contains(&idx) {
-            chunk.truncate(3);
-        }
-    }
-    let places = schunk.chunks.iter().map(|chunk| chunk.as_ptr()).collect();
-    (schunk, places)
-}
-
-#[test]
-fn small_changes_do_not_look_at_or_copy_other_chunks() {
-    let last = MANY - 1;
-    let data = vec![7u8; CHUNKSIZE];
-    let one_less = -(CHUNKSIZE as i64);
-    let one_more = CHUNKSIZE as i64;
-    for vl in [false, true] {
-        let mut other = Schunk::new(CParams::default(), DParams::default());
-        match vl {
-            true => other.append_vlblocks(&vl_blocks(&data)).unwrap(),
-            false => other.append_buffer(&data).unwrap(),
-        };
-        let chunk = &other.chunks[0];
-        let blocks = &vl_blocks(&data)[..];
-        let buffers = [&data[..]; 3];
-        let change = |schunk: &mut Schunk, name: &str| match name {
-            "replace" => schunk.replace_compressed_chunk(20, chunk),
-            "insert" => schunk.insert_chunk(20, chunk),
-            "delete" => schunk.delete_chunk(20),
-            "delete last" => schunk.delete_chunk(last as i64),
-            "append" => schunk.append_chunk(chunk),
-            "update" if vl => schunk.update_vlblocks(20, blocks),
-            "update" => schunk.update_chunk(20, &data),
-            "insert buffer" if vl => schunk.insert_vlblocks(20, blocks),
-            "insert buffer" => schunk.insert_buffer(20, &data),
-            "set_slice" => schunk.set_slice(20 * CHUNKSIZE + 5, &data[..9]).map(|()| 0),
-            _ => schunk.append_buffers(&buffers).map(|_| 0),
-        };
-        // Where the chunks behind the change go, and what it adds to `nbytes`.
-        let mut changes = vec![
-            ("replace", 0, 0),
-            ("insert", 1, one_more),
-            ("delete", -1, one_less),
-            ("delete last", 0, one_less),
-            ("append", 0, one_more),
-            ("update", 0, 0),
-            ("insert buffer", 1, one_more),
-        ];
-        if !vl {
-            changes.push(("set_slice", 0, 0));
-            changes.push(("append_buffers", 0, 3 * one_more));
-        }
-        for (name, shift, added) in changes {
-            let (mut schunk, places) = damaged_except(vl, &[20, last]);
-            let nbytes = schunk.nbytes;
-            change(&mut schunk, name).unwrap_or_else(|err| panic!("{name}, vl {vl}: {err}"));
-            assert_eq!(schunk.nbytes, nbytes + added, "{name}, vl {vl}");
-            for (idx, &place) in places.iter().enumerate() {
-                if idx == 20 || idx == last {
-                    continue;
-                }
-                let new = if idx > 20 {
-                    idx as isize + shift
-                } else {
-                    idx as isize
-                };
-                assert_eq!(schunk.chunks[new as usize].as_ptr(), place, "{name} {idx}");
-            }
-        }
-    }
-}
-
-#[test]
-fn reordering_moves_chunks_without_copying_them() {
-    let data: Vec<Vec<u8>> = (0..9u8)
-        .map(|idx| vec![idx; if idx == 8 { 100 } else { CHUNKSIZE }])
-        .collect();
-    let mut schunk = Schunk::new(CParams::default(), DParams::default());
-    for chunk in &data {
-        schunk.append_buffer(chunk).unwrap();
-    }
-    let places = |schunk: &Schunk| -> Vec<_> {
-        let chunks = schunk.chunks.iter();
-        chunks.map(|chunk| (chunk.as_ptr(), chunk.len())).collect()
-    };
-    let before = places(&schunk);
-    for order in [&[0i64, 1][..], &[0; 9], &[0, 1, 2, 3, 4, 5, 6, 7, 9]] {
-        assert!(schunk.reorder_chunks(order).is_err());
-    }
-    let order = [3i64, 1, 0, 2, 4, 8, 7, 6, 5];
-    let expected: Vec<_> = order.iter().map(|&idx| before[idx as usize]).collect();
-    // One of them is damaged, so all go back.
-    let damaged = std::mem::take(&mut schunk.chunks[6]);
-    let undone = places(&schunk);
-    assert!(schunk.reorder_chunks(&order).is_err());
-    assert_eq!(places(&schunk), undone);
-    schunk.chunks[6] = damaged;
-
-    schunk.reorder_chunks(&order).unwrap();
-    assert_eq!(places(&schunk), expected);
-    let reordered: Vec<u8> = order
-        .iter()
-        .flat_map(|&idx| data[idx as usize].clone())
-        .collect();
-    // The short chunk is in the middle now.
-    assert_eq!(schunk.chunksize, 0);
-    assert_eq!(schunk.nbytes as usize, reordered.len());
-    let start = 5 * CHUNKSIZE - 3;
-    let slice = schunk.get_slice(start, 200).unwrap();
-    assert_eq!(slice, reordered[start..start + 200]);
-    let frame = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
-    assert_eq!(frame.decompress_all().unwrap(), reordered);
 }
 
 /// C changes the frame, also into layouts that this crate does not write.
@@ -843,40 +680,6 @@ fn lazy_schunks_read_frames_changed_by_c() {
         short_inside > 20 && refused < 60,
         "{short_inside} {refused}"
     );
-}
-
-#[test]
-fn slices_do_not_look_at_other_chunks() {
-    let (schunk, _) = damaged_except(false, &[20, 21, MANY - 1]);
-    let start = 21 * CHUNKSIZE - 5;
-    let expected = [[20u8; 5], [21; 5]].concat();
-    assert_eq!(schunk.get_slice(start, 10).unwrap(), expected);
-    assert_eq!(schunk.chunk_range_for_byte_slice(start, 10), Ok(20..22));
-    // Looking at them all does fail.
-    assert!(schunk.get_slice(0, 1).is_err());
-}
-
-#[test]
-fn append_buffers_adds_all_chunks_or_none() {
-    let data = vec![1u8; CHUNKSIZE];
-    let make = || {
-        let mut schunk = Schunk::new(CParams::default(), DParams::default());
-        schunk.append_buffers(&[&data, &data]).unwrap();
-        schunk
-    };
-    let state = |schunk: &Schunk| (schunk.chunks.clone(), schunk.nbytes, schunk.cbytes);
-
-    let mut schunk = make();
-    schunk.nbytes = i64::MAX - CHUNKSIZE as i64 - 1;
-    let before = state(&schunk);
-    assert!(schunk.append_buffers(&[&data, &data]).is_err());
-    assert_eq!(state(&schunk), before);
-
-    let mut schunk = make();
-    schunk.chunks[1].truncate(3);
-    let before = state(&schunk);
-    assert!(schunk.append_buffers(&[&data, &data]).is_err());
-    assert_eq!(state(&schunk), before);
 }
 
 static BLOCKS: AtomicUsize = AtomicUsize::new(0);

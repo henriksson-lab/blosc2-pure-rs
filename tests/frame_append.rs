@@ -6,7 +6,7 @@ mod common;
 use blosc2_pure_rs::b2nd::{B2ndArray, B2ndMeta};
 use blosc2_pure_rs::compress::{self, CParams, DParams};
 use blosc2_pure_rs::constants::*;
-use blosc2_pure_rs::schunk::{frame, Schunk};
+use blosc2_pure_rs::schunk::Schunk;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -234,22 +234,12 @@ fn appended_arrays_and_vl_blocks_are_written_in_place() {
 }
 
 #[test]
-fn appends_save_direct_edits() {
+fn appends_save_direct_edits_of_metalayers() {
     for sparse in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame");
         let (mut schunk, mut chunks) = create(&path, sparse);
         for step in 0..6 {
-            if step == 2 {
-                // Same size, one byte of a stored chunk.
-                let last = schunk.chunk(0).unwrap().len() - 1;
-                schunk.chunks[0][last] ^= 1;
-                chunks[0] = compress::decompress_chunk(&schunk.chunks[0]).unwrap();
-            }
-            if step == 3 {
-                schunk.chunks.pop();
-                chunks.pop();
-            }
             if step == 4 {
                 schunk.vlmetalayers.push(blosc2_pure_rs::schunk::Metalayer {
                     name: "direct".into(),
@@ -260,13 +250,6 @@ fn appends_save_direct_edits() {
             schunk.append_buffer(chunks.last().unwrap()).unwrap();
             check(&schunk, &path, 0, &chunks);
         }
-
-        // The totals follow direct edits also when only metadata is written.
-        chunks.push(noise(8, 2 * CHUNK));
-        let chunk = compress::compress_chunk(chunks.last().unwrap(), &cparams()).unwrap();
-        schunk.chunks.push(chunk);
-        schunk.add_vlmetalayer("more", b"metadata").unwrap();
-        check(&schunk, &path, 0, &chunks);
     }
 }
 
@@ -425,51 +408,6 @@ fn failing_appends_are_undone() {
 }
 
 #[test]
-fn kind_of_directly_edited_chunks_is_saved() {
-    let dir = tempfile::tempdir().unwrap();
-    let vl = compress::compress_vl_blocks(&[b"hello", b"world!!"], &cparams()).unwrap();
-    let regular = compress::compress_chunk(&[7; 400], &cparams()).unwrap();
-    let mut to_vl = Schunk::new(cparams(), DParams::default());
-    to_vl.chunks.push(vl.clone());
-    let mut to_regular = Schunk::new(cparams(), DParams::default());
-    to_regular.append_vlblocks(&[b"hello"]).unwrap();
-    to_regular.chunks[0] = regular.clone();
-    for (idx, (schunk, data)) in [
-        (to_vl, b"helloworld!!".to_vec()),
-        (to_regular, vec![7; 400]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let from_memory = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
-        assert_eq!(from_memory.decompress_all().unwrap(), data);
-        let file = dir.path().join(format!("file{idx}"));
-        schunk.write_contiguous_frame_path(&file).unwrap();
-        let sparse = dir.path().join(format!("dir{idx}"));
-        schunk.write_sparse_frame_dir(&sparse).unwrap();
-        for path in [file, sparse] {
-            let opened = Schunk::open(path.to_str().unwrap()).unwrap();
-            assert_eq!(opened.decompress_all().unwrap(), data);
-            #[cfg(feature = "_ffi")]
-            check_with_c(&path, 0, std::slice::from_ref(&data));
-        }
-    }
-
-    // A mix is an error, and then nothing is written.
-    let mut mixed = Schunk::new(cparams(), DParams::default());
-    mixed.chunks = vec![regular, vl];
-    let path = dir.path().join("mixed");
-    assert!(mixed.write_contiguous_frame_path(&path).is_err());
-    assert!(mixed.write_sparse_frame_dir(&path).is_err());
-    assert!(frame::write_sframe_dir(&mixed, &path).is_err());
-    assert!(mixed.append_contiguous_frame_file(&path).is_err());
-    assert!(!path.exists());
-    let mut written = Vec::new();
-    assert!(frame::write_frame_to_writer(&mixed, &mut written).is_err());
-    assert!(written.is_empty());
-}
-
-#[test]
 fn masked_blocks_are_not_erased_by_writes() {
     let data: Vec<u8> = (0..16 * 1024u32)
         .flat_map(|i| (i / 3).to_le_bytes())
@@ -553,7 +491,7 @@ fn small_changes_in_memory_do_not_copy_all_chunks() {
             .min()
             .unwrap()
     };
-    let copy = fastest(&mut || drop(std::hint::black_box(schunk.chunks.clone())));
+    let copy = fastest(&mut || drop(std::hint::black_box(schunk.to_contiguous_frame())));
     let other = compress::compress_chunk(&[7; 1 << 18], &cparams()).unwrap();
     let changes: [&mut dyn FnMut(&mut Schunk); 2] = [
         // Whole chunks, so that hardly any time goes into compression.
@@ -570,27 +508,6 @@ fn small_changes_in_memory_do_not_copy_all_chunks() {
             "change {idx}: {time:?} for 10, {copy:?} for a copy of all chunks"
         );
     }
-}
-
-#[test]
-fn failing_changes_in_memory_keep_all_chunks() {
-    let mut schunk = Schunk::new(cparams(), DParams::default());
-    for seed in 0..4 {
-        schunk.append_buffer(&noise(seed, CHUNK)).unwrap();
-    }
-    let chunk = schunk.chunks[0].clone();
-    // Damage to the last chunk is always found, others are not looked at.
-    schunk.chunks[3].truncate(3);
-    let before = schunk.chunks.clone();
-    assert!(schunk.delete_chunk(0).is_err());
-    assert_eq!(schunk.chunks, before);
-    assert!(schunk.insert_chunk(1, &chunk).is_err());
-    assert!(schunk.insert_buffer(1, &noise(1, CHUNK)).is_err());
-    assert!(schunk.set_slice(3 * CHUNK, &[1]).is_err());
-    assert_eq!(schunk.chunks, before);
-    // It can still be deleted itself.
-    schunk.delete_chunk(3).unwrap();
-    assert_eq!(schunk.nbytes, 3 * CHUNK as i64);
 }
 
 #[test]
@@ -765,25 +682,6 @@ fn frame_length_follows_changes_in_memory() {
         // The estimate for super-chunks without a frame.
         let estimate = schunk.cbytes + 8 * schunk.nchunks();
         assert_eq!(schunk.frame_len().unwrap(), estimate);
-    }
-}
-
-#[test]
-fn damaged_chunks_are_not_saved() {
-    let dir = tempfile::tempdir().unwrap();
-    for len in [0, 3, 20, 40, CHUNK] {
-        for sparse in [false, true] {
-            let path = dir.path().join(format!("frame{len}{sparse}"));
-            let (mut schunk, chunks) = create(&path, sparse);
-            let before = files(&path);
-            schunk.chunks[0].truncate(len);
-            assert!(schunk.save(dir.path().join("new")).is_err());
-            assert!(!dir.path().join("new").exists());
-            assert!(schunk.append_contiguous_frame_file(&path).is_err());
-            assert!(schunk.append_buffer(&chunks[1]).is_err());
-            assert!(schunk.add_vlmetalayer("vl", b"content").is_err());
-            assert_eq!(files(&path), before, "{len}");
-        }
     }
 }
 
@@ -994,13 +892,19 @@ fn bytes_after_a_chunk_are_not_saved() {
                 schunk.append_buffer(&chunk).unwrap();
                 chunks.push(chunk);
             }
-            schunk.chunks[idx].extend([9; 13]);
+            let longer = |schunk: &Schunk| {
+                let chunk = schunk.chunk(idx).unwrap();
+                [&chunk[..], &[9; 13]].concat()
+            };
+            let chunk = longer(&schunk);
+            schunk.replace_compressed_chunk(idx, &chunk).unwrap();
             for seed in 6..8 {
                 chunks.push(noise(seed, CHUNK));
                 schunk.append_buffer(chunks.last().unwrap()).unwrap();
                 check(&schunk, &path, 0, &chunks);
             }
-            schunk.chunks[idx].extend([9; 13]);
+            let chunk = longer(&schunk);
+            schunk.replace_compressed_chunk_owned(idx, chunk).unwrap();
             assert!(schunk.delete_chunk(3).unwrap() > 0);
             chunks.remove(3);
             check(&schunk, &path, 0, &chunks);

@@ -612,35 +612,22 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
         ..Default::default()
     };
 
-    Ok(Schunk {
-        cparams,
-        dparams,
-        counted_chunks: chunks.len(),
-        // The header may be wrong about it: C can move a short last chunk forward.
-        regular_nbytes: match actual_vlblocks {
-            true => 0,
-            false => fixed_tail_chunksize(&chunks).unwrap_or(0),
-        },
-        chunks,
-        chunksize,
-        nbytes,
-        cbytes,
-        metalayers,
-        vlmetalayers: parsed_vlmetalayers.layers,
-        vlmetalayer_encoded: parsed_vlmetalayers.encoded,
-        storage: FrameStorage::Contiguous,
-        frame_offsets: Some(frame_offsets),
-        attached_frame_len: Some(frame_size as i64),
-        attached_frame: None,
-        view_parent_frame: None,
-        borrowed_frame: None,
-        variable_chunks,
-        vlblocks: actual_vlblocks,
-        shared_chunks: Mutex::new(None),
-        layout_changes: 0,
-        attached_file: None,
-        append_state: None,
-    })
+    let chunks = chunks.into_iter().map(ChunkBytes::from).collect();
+    let contents = Contents::new(chunks).map_err(|err| format!("Invalid frame: {err}"))?;
+    let mut schunk = Schunk::new(cparams, dparams);
+    schunk.backing = Backing::new(Arc::new(contents), None);
+    schunk.chunksize = chunksize;
+    schunk.variable_chunks = variable_chunks;
+    // C also counts the bytes of deleted chunks.
+    (schunk.nbytes, schunk.cbytes) = (nbytes, cbytes);
+    schunk.metalayers = metalayers;
+    schunk.vlmetalayers = parsed_vlmetalayers.layers;
+    schunk.vlmetalayer_encoded = parsed_vlmetalayers.encoded;
+    schunk.read_from = Some(Arc::new(ReadFrame {
+        offsets: frame_offsets,
+        frame_len: Some(frame_size),
+    }));
+    Ok(schunk)
 }
 
 #[cfg(test)]
@@ -1061,7 +1048,7 @@ mod tests {
         let mut special_frame = special_schunk.to_contiguous_frame();
         let special_header_size =
             i32::from_be_bytes(special_frame[11..15].try_into().unwrap()) as usize;
-        let special_pos = special_header_size + special_schunk.chunks[0].len();
+        let special_pos = special_header_size + special_schunk.stored_chunks()[0].len();
         special_frame[special_pos + BLOSC2_CHUNK_FLAGS] =
             (special_frame[special_pos + BLOSC2_CHUNK_FLAGS] & !0xe0) | (BLOSC_UDCODEC_FORMAT << 5);
         assert_eq!(
@@ -1209,7 +1196,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge-declared.b2frame");
         std::fs::write(&path, &frame).unwrap();
-        let err = read_declared_frame_from_file(&path, 0).unwrap_err();
+        let err = crate::schunk::storage::read_declared_frame_from_file(&path, 0).unwrap_err();
         assert_eq!(err, "Invalid frame size");
     }
 
@@ -1227,8 +1214,8 @@ mod tests {
         std::fs::write(&path, &frame).unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(declared).unwrap();
-        let data = read_declared_frame_from_file(&path, 0).unwrap();
-        assert_eq!(data.len() as u64, declared);
+        let data = crate::schunk::storage::read_declared_frame_from_file(&path, 0).unwrap();
+        assert_eq!(data.0.len() as u64, declared);
     }
 
     #[test]
@@ -1290,7 +1277,7 @@ mod tests {
         let mut schunk = schunk_with_typesize(1);
         schunk.append_buffer(&data).unwrap();
         schunk.append_buffer(&data).unwrap();
-        let second = schunk.chunks[0].len() as u64;
+        let second = schunk.stored_chunks()[0].len() as u64;
         let end = schunk.cbytes as u64;
         let zeros = frame::encoded_special_offset(BLOSC2_SPECIAL_ZERO);
         // What `blosc2_chunk_repeatval` makes for zero bytes.
@@ -1343,7 +1330,10 @@ mod tests {
         schunk.append_buffer(&data).unwrap();
         schunk.append_buffer(&[]).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        for (name, empty) in [("contiguous", schunk.chunks[0].len() as u64), ("sparse", 1)] {
+        for (name, empty) in [
+            ("contiguous", schunk.stored_chunks()[0].len() as u64),
+            ("sparse", 1),
+        ] {
             let path = dir.path().join(name);
             let mut offsets = vec![empty; 300_000];
             offsets[0] = 0;

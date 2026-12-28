@@ -793,7 +793,7 @@ mod tests {
             };
             header.try_write(&mut nested[idx * 32..]).unwrap();
         }
-        let mut offsets = vec![0, schunk.chunks[0].len() as u64];
+        let mut offsets = vec![0, schunk.stored_chunks()[0].len() as u64];
         offsets.extend((0..5).map(|idx| start + idx * 32));
         let frame = frame_with_offsets(&schunk, &nested, &offsets);
         let err = Schunk::from_contiguous_frame(&frame).err().unwrap();
@@ -807,7 +807,7 @@ mod tests {
         let mut schunk = schunk_with_typesize(1);
         schunk.append_buffer(&first).unwrap();
         schunk.append_buffer(&last).unwrap();
-        let second = schunk.chunks[0].len() as u64;
+        let second = schunk.stored_chunks()[0].len() as u64;
         // C writes this when a frame with a special chunk gets variable-size chunks.
         let zeros = frame::encoded_special_offset(BLOSC2_SPECIAL_ZERO);
         let frame = frame_with_offsets(&schunk, &[], &[0, zeros, second]);
@@ -905,7 +905,11 @@ mod tests {
             assert_eq!(lazy.chunk_refs().len(), 300);
             for (idx, chunk) in lazy.chunk_refs().iter().enumerate() {
                 assert_eq!(chunk.nbytes, chunks[idx].len(), "{what} {idx}");
-                assert_eq!(chunk.cbytes, eager.chunks[idx].len(), "{what} {idx}");
+                assert_eq!(
+                    chunk.cbytes,
+                    eager.stored_chunks()[idx].len(),
+                    "{what} {idx}"
+                );
                 if chunk.special.is_none() && !sparse {
                     assert_eq!(chunk.offset - lazy.chunk_refs()[0].offset, offsets[idx]);
                 }
@@ -1015,7 +1019,8 @@ mod tests {
             let mut bytes = frame_with_offsets(&schunk, &[], &offsets);
             let header_size = i32::from_be_bytes(bytes[11..15].try_into().unwrap()) as usize;
             if below(3) == 0 {
-                let chunk = schunk.chunks[..below(count)].iter().map(Vec::len);
+                let chunk = schunk.stored_chunks();
+                let chunk = chunk[..below(count)].iter().map(|chunk| chunk.len());
                 let at = header_size + chunk.sum::<usize>() + below(32);
                 bytes[at] = [0, 1, 60, 100, 255, bytes[at] ^ 1][below(6)];
             }
@@ -1033,8 +1038,9 @@ mod tests {
                     let (dir, lazy) = lazy.unwrap_or_else(|err| panic!("case {case}: {err}"));
                     assert_eq!(lazy.nchunks(), eager.nchunks(), "case {case}");
                     assert_eq!(lazy.nbytes, eager.nbytes, "case {case}");
-                    let sizes = |idx: usize| ChunkHeader::read(&eager.chunks[idx]).unwrap();
-                    for idx in 0..eager.chunks.len() {
+                    let sizes =
+                        |idx: usize| ChunkHeader::read(&eager.stored_chunks()[idx]).unwrap();
+                    for idx in 0..eager.stored_chunks().len() {
                         let (a, b) = (
                             eager.decompress_chunk(idx as i64),
                             lazy.decompress_chunk(idx as i64),
@@ -1121,7 +1127,7 @@ mod tests {
         let mut constant = schunk_with_typesize(1000);
         let value = mixed_data(1000);
         constant.append_buffer(&value.repeat(2)).unwrap();
-        let constant = constant.chunks.remove(0);
+        let constant = constant.chunk(0).unwrap().into_vec();
         assert!(constant.len() < 1100);
 
         let contiguous_and_sparse = |chunk: &[u8], count: usize| {

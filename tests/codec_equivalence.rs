@@ -648,7 +648,7 @@ fn test_zfp_b2nd_static_codec_matches_c_plugin_fixture() {
     ] {
         let rust_array = rust_b2nd_zfp_array(compcode, compcode_meta, &data);
         let rust_dense = rust_array.to_dense_buffer().unwrap();
-        let rust_chunks = rust_array.schunk.chunks.clone();
+        let rust_chunks: Vec<_> = rust_array.schunk.chunks().map(|c| c.unwrap()).collect();
         let (c_dense, c_chunks) = c_b2nd_zfp_dense_and_chunks(compcode, compcode_meta, &data);
 
         assert_eq!(
@@ -725,7 +725,10 @@ fn test_zfp_b2nd_padded_edge_blocks_from_c_decode() {
         assert_eq!(array.schunk.nchunks() as usize, 4);
         // Only decoding is compared: in precision mode the encoders can differ in the
         // last bit of a value for this data.
-        array.schunk.chunks = c_chunks;
+        for (idx, chunk) in c_chunks.iter().enumerate() {
+            let replaced = array.schunk.replace_compressed_chunk(idx as i64, chunk);
+            assert_eq!(replaced, Ok(4));
+        }
         assert_eq!(
             array.to_dense_buffer().unwrap(),
             c_dense,
@@ -772,7 +775,7 @@ fn test_zfp_with_split_blocks_matches_c() {
         )
         .unwrap();
         assert!(c_dense == data);
-        assert!(array.schunk.chunks == c_chunks);
+        assert!(array.schunk.chunks().map(|c| c.unwrap()).eq(c_chunks));
         assert!(array.to_dense_buffer().unwrap() == data);
     }
 }

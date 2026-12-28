@@ -5,9 +5,7 @@ use super::*;
 /// Chunks of a schunk at one point in time.
 pub(crate) struct ChunkSnapshot<'a> {
     pub(super) schunk: &'a Schunk,
-    /// `None` if the chunks were not shared; then only `schunk` holds them and
-    /// nobody can change them during its borrow.
-    pub(super) shared: Option<SharedTable>,
+    pub(super) contents: Arc<Contents>,
 }
 
 /// Where a byte slice is in a [`ChunkSnapshot`].
@@ -22,21 +20,18 @@ pub(super) struct LocatedSlice {
 
 impl ChunkSnapshot<'_> {
     pub(crate) fn len(&self) -> usize {
-        self.shared
-            .as_ref()
-            .map_or(self.schunk.chunks.len(), |shared| shared.table.len())
+        self.contents.len()
     }
 
     /// Compressed bytes of a chunk.
-    pub(crate) fn chunk(&self, idx: usize) -> Result<&[u8], &'static str> {
-        let own = &self.schunk.chunks;
-        match &self.shared {
-            Some(shared) if own.len() != shared.base.len() || !shared.is_own(idx) => {
-                shared.table.get(idx).map(|chunk| chunk.as_slice())
-            }
-            _ => own.get(idx).map(Vec::as_slice),
-        }
-        .ok_or("Chunk index out of range")
+    pub(crate) fn chunk(&self, idx: usize) -> Result<&ChunkBytes, &'static str> {
+        self.contents.chunk(idx)
+    }
+
+    /// Uncompressed size of all chunks but the last one, which is not larger, if there
+    /// is such a size.
+    fn regular_nbytes(&self) -> Option<usize> {
+        Some(self.contents.totals().regular_nbytes).filter(|&size| size > 0)
     }
 
     /// Reader for several chunks.
@@ -62,17 +57,25 @@ impl ChunkSnapshot<'_> {
         reader
     }
 
-    /// Find a byte slice in one pass over the chunk headers. This adds up the
-    /// sizes of the chunks instead of using [`Schunk::nbytes`], which does not
-    /// follow writes through other views.
+    /// Find a byte slice. If the chunks have different sizes, this takes one pass over
+    /// the chunk headers.
     pub(super) fn locate_slice(
         &self,
         start: usize,
         len: usize,
     ) -> Result<LocatedSlice, &'static str> {
         let end = start.checked_add(len).ok_or("Slice range overflow")?;
-        if let Some(slice) = self.locate_regular_slice(start, end) {
-            return Ok(slice);
+        if i64::try_from(end).map_or(true, |end| end > self.contents.totals().nbytes) {
+            return Err("Slice range out of bounds");
+        }
+        if let Some(size) = self.regular_nbytes().filter(|_| start < end) {
+            let chunks = start / size..end.div_ceil(size);
+            return Ok(LocatedSlice {
+                start,
+                end,
+                first_start: chunks.start * size,
+                chunks,
+            });
         }
         let mut first = None;
         let mut nbytes = 0usize;
@@ -96,32 +99,6 @@ impl ChunkSnapshot<'_> {
             end,
             chunks: first..idx,
             first_start,
-        })
-    }
-
-    /// [`Self::locate_slice`] without looking at other chunks than those of the slice
-    /// and the last one, if all have the same size.
-    fn locate_regular_slice(&self, start: usize, end: usize) -> Option<LocatedSlice> {
-        if self.shared.is_some() || start >= end {
-            return None;
-        }
-        let size = self.schunk.regular_chunk_size()?;
-        if i64::try_from(end).ok()? > self.schunk.nbytes {
-            return None;
-        }
-        let chunks = start / size..end.div_ceil(size);
-        for idx in chunks.clone() {
-            // Direct edits may have changed the size.
-            let is_last = idx + 1 == self.len();
-            if !is_last && compress::chunk_sizes(self.chunk(idx).ok()?).ok()?.0 != size {
-                return None;
-            }
-        }
-        Some(LocatedSlice {
-            start,
-            end,
-            first_start: chunks.start * size,
-            chunks,
         })
     }
 
@@ -169,22 +146,16 @@ impl ChunkSnapshot<'_> {
             }
             return Ok(chunks);
         }
-        if self.shared.is_none() {
-            if let Some(size) = self.schunk.regular_chunk_size() {
-                let mut chunks = items.chunks_of_size(size);
-                let mut is_regular = true;
-                for chunk in &mut chunks {
-                    if chunk.idx >= self.len() {
-                        return Err(INVALID_COORDINATE);
-                    }
-                    chunk.nbytes = nbytes(chunk.idx)?;
-                    // Direct edits may have changed the size.
-                    is_regular &= chunk.nbytes == size || chunk.idx + 1 == self.len();
+        if let Some(size) = self.regular_nbytes() {
+            let mut chunks = items.chunks_of_size(size);
+            // They are in order, and only the last chunk can be smaller.
+            if let Some(last) = chunks.last_mut() {
+                if last.idx >= self.len() {
+                    return Err(INVALID_COORDINATE);
                 }
-                if is_regular {
-                    return Ok(chunks);
-                }
+                last.nbytes = nbytes(last.idx)?;
             }
+            return Ok(chunks);
         }
         items.chunks_of_sizes((0..self.len()).map(nbytes))
     }
@@ -210,9 +181,6 @@ pub(crate) struct ChunkReader<'a> {
 impl ChunkReader<'_> {
     fn prepare(&mut self, idx: usize) -> Result<(), &'static str> {
         let chunk = self.chunks.chunk(idx)?;
-        if self.chunks.shared.is_some() {
-            self.chunks.schunk.publish_direct_edits(Some(idx), false);
-        }
         self.dparams.nchunk = idx as i64;
         self.dparams.typesize = self.chunks.schunk.cparams.typesize;
         compress::use_typesize_of_chunk(&mut self.dparams, chunk);
@@ -494,23 +462,22 @@ impl Schunk {
             return Err("Chunk index out of range");
         }
         let idx = nchunk as usize;
-        self.chunk_snapshot(None)?.reader().read(idx)
+        self.chunk_snapshot()?.reader().read(idx)
     }
 
     /// Read a chunk with [`ChunkSnapshot::unmasked_reader`].
     pub(super) fn decompress_unmasked(&self, idx: usize) -> Result<Vec<u8>, &'static str> {
-        self.chunk_snapshot(None)?.unmasked_reader().read(idx)
+        self.chunk_snapshot()?.unmasked_reader().read(idx)
     }
 
     /// Decompress one variable-length block from a VL-block chunk.
     pub fn decompress_vlblock(&self, nchunk: i64, nblock: usize) -> Result<Vec<u8>, &'static str> {
         let idx = usize::try_from(nchunk).unwrap_or(usize::MAX);
-        let chunks = self.chunk_snapshot(Some(idx))?;
+        let chunks = self.chunk_snapshot()?;
         let chunk = chunks.chunk(idx);
-        // `vlblocks` does not follow writes through other views.
         let vlblocks = match chunk {
             Ok(chunk) => ChunkHeader::read(chunk)?.vl_blocks(),
-            Err(_) => self.vlblocks,
+            Err(_) => self.has_vlblocks(),
         };
         if !vlblocks {
             return Err("Schunk does not contain VL-block chunks");
@@ -518,26 +485,27 @@ impl Schunk {
         compress::decompress_vl_block_with_dparams(chunk?, nblock, &chunks.dparams(idx))
     }
 
-    /// Compressed bytes of a chunk. Changes that are made later do not affect them.
+    /// Compressed bytes of a chunk, which are shared and not copied. Changes that are made
+    /// later do not affect them.
     pub fn chunk(&self, nchunk: i64) -> Result<ChunkBytes, &'static str> {
         let idx = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
-        let chunks = self.chunk_snapshot(Some(idx))?;
-        chunks
-            .chunk(idx)
-            .map(|chunk| ChunkBytes::from(chunk.to_vec()))
+        self.contents()?.chunk(idx).cloned()
     }
 
     /// Header of a compressed chunk.
     pub fn chunk_header(&self, nchunk: i64) -> Result<ChunkHeader, &'static str> {
-        let idx = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
-        ChunkHeader::read(self.chunk_snapshot(Some(idx))?.chunk(idx)?)
+        ChunkHeader::read(&self.chunk(nchunk)?)
     }
 
-    /// Compressed bytes of all chunks as they are now, one after another.
-    pub fn chunks(&self) -> impl ExactSizeIterator<Item = ChunkBytes> {
-        self.active_chunks_snapshot()
-            .into_iter()
-            .map(ChunkBytes::from)
+    /// Compressed bytes of all chunks as they are now, one after another. For a view that
+    /// is outdated, they are those from before that.
+    ///
+    /// Like [`Self::chunk`], this shares the bytes of chunks in memory and does not copy
+    /// them. Use [`Self::chunk_header`] if only the sizes are needed. Getting a chunk is
+    /// an error if it cannot be read.
+    pub fn chunks(&self) -> impl ExactSizeIterator<Item = Result<ChunkBytes, &'static str>> {
+        let contents = self.last_contents();
+        (0..contents.len()).map(move |idx| contents.chunk(idx).cloned())
     }
 
     /// Decompress a chunk by index into a caller-provided destination buffer.
@@ -551,13 +519,14 @@ impl Schunk {
             return Err("Chunk index out of range");
         }
         let idx = nchunk as usize;
-        self.chunk_snapshot(None)?.reader().read_into(idx, dest)
+        self.chunk_snapshot()?.reader().read_into(idx, dest)
     }
 
     /// Return decompressed bytes spanning the whole super-chunk.
     pub fn decompress_all(&self) -> Result<Vec<u8>, &'static str> {
-        let capacity = usize::try_from(self.nbytes).map_err(|_| "Invalid schunk nbytes")?;
-        let chunks = self.chunk_snapshot(None)?;
+        let chunks = self.chunk_snapshot()?;
+        let nbytes = chunks.contents.totals().nbytes;
+        let capacity = usize::try_from(nbytes).map_err(|_| "Invalid schunk nbytes")?;
         // A small damaged frame can claim an enormous size, so reserve it first.
         let mut out = output_with_capacity(capacity)?;
         if let Some((pool, _)) = compress::thread_pool_for_jobs(self.dparams.nthreads, chunks.len())
@@ -602,7 +571,7 @@ impl Schunk {
 
     /// Read a byte slice spanning one or more chunks.
     pub fn get_slice(&self, start: usize, len: usize) -> Result<Vec<u8>, &'static str> {
-        let chunks = self.chunk_snapshot(None)?;
+        let chunks = self.chunk_snapshot()?;
         // Only headers are read before the bounds are known to be right.
         let slice = chunks.locate_slice(start, len)?;
         chunks.read_slice(&slice)
@@ -621,7 +590,7 @@ impl Schunk {
     /// Only the blocks with these items are decompressed.
     pub fn get_sparse_items(&self, coords: &[i64]) -> Result<Vec<u8>, &'static str> {
         let items = SparseItems::new(coords, self.cparams.typesize)?;
-        let chunks = self.chunk_snapshot(None)?;
+        let chunks = self.chunk_snapshot()?;
         let located = chunks.locate_items(&items, None)?;
         let nbytes = items.nbytes()?;
         let mut out = output_with_capacity(nbytes)?;
@@ -639,7 +608,7 @@ impl Schunk {
         out: impl FnOnce() -> Result<&'a mut [u8], &'static str>,
     ) -> Result<(), &'static str> {
         let items = SparseItems::new(coords, self.cparams.typesize)?;
-        let chunks = self.chunk_snapshot(None)?;
+        let chunks = self.chunk_snapshot()?;
         let located = chunks.locate_items(&items, Some(chunk_nbytes))?;
         self.read_sparse(&items, &located, &chunks.unmasked_reader(), out()?)
     }
@@ -685,20 +654,13 @@ impl Schunk {
 
     /// Return compressed chunk offsets relative to the frame data section.
     pub fn chunk_offsets(&self) -> Vec<u64> {
-        self.publish_direct_edits(None, false);
-        let table = self
-            .shared_chunks_handle()
-            .map(|handle| Arc::clone(&lock_recovering(&handle.backing.state).table));
-        // Borrowed also from the shared table, since only their headers matter.
-        let chunks: Vec<&[u8]> = match &table {
-            Some(table) => table.iter().map(|chunk| chunk.as_slice()).collect(),
-            None => self.chunks.iter().map(Vec::as_slice).collect(),
-        };
-        let mut offsets = Vec::with_capacity(chunks.len());
+        let contents = self.last_contents();
+        let mut offsets = Vec::with_capacity(contents.len());
+        let (chunksize, _) = self.current_chunksize();
         let special_typesize =
-            frame::special_offset_typesize(self.cparams.typesize, self.chunksize as i32);
+            frame::special_offset_typesize(self.cparams.typesize, chunksize as i32);
         let mut offset = 0u64;
-        for chunk in chunks {
+        for chunk in contents.chunks() {
             if let Some(special) = frame::special_offset_for_chunk(chunk, special_typesize) {
                 offsets.push(special);
                 continue;
@@ -713,10 +675,14 @@ impl Schunk {
     /// C-name-style frame offsets accessor. Like in C, offsets that stand for
     /// special chunks have the top bit set, so they are negative.
     pub fn frame_get_offsets(&self) -> Result<Vec<i64>, &'static str> {
-        let offsets = match &self.frame_offsets {
-            Some(offsets) if !self.has_shared_chunks() => offsets.clone(),
-            _ => self.chunk_offsets(),
+        let known = match (&self.attached_frame, &self.read_from) {
+            (Some(_), _) => self.stored_frame().map(|stored| stored.offsets.clone()),
+            (None, Some(read)) if self.is_current() => Some(read.offsets.clone()),
+            _ => None,
         };
+        let offsets = known
+            .filter(|offsets| offsets.len() == self.nchunks() as usize)
+            .unwrap_or_else(|| self.chunk_offsets());
         Ok(offsets.into_iter().map(|offset| offset as i64).collect())
     }
 
@@ -737,7 +703,7 @@ impl Schunk {
         start: usize,
         len: usize,
     ) -> Result<std::ops::Range<usize>, &'static str> {
-        let chunks = self.chunk_snapshot(None)?;
+        let chunks = self.chunk_snapshot()?;
         let slice = chunks.locate_slice(start, len)?;
         if len > 0 {
             return Ok(slice.chunks);
@@ -1008,8 +974,11 @@ mod tests {
         assert_eq!(schunk.decompress_all().unwrap(), expected);
         assert_eq!(CALLS.swap(0, AtomicOrdering::SeqCst), 150);
 
-        // The total is a claim of the frame; the chunks here are harmless.
-        schunk.nbytes = i64::MAX;
+        // More than there is of address space, in chunks that take next to no memory.
+        let mut schunk = Schunk::new(schunk.cparams.clone(), schunk.dparams.clone());
+        schunk
+            .fill_special(1 << 48, BLOSC2_SPECIAL_ZERO, 1 << 30)
+            .unwrap();
         assert_eq!(schunk.decompress_all(), Err("Output allocation failed"));
         assert_eq!(CALLS.load(AtomicOrdering::SeqCst), 0);
     }
@@ -1054,7 +1023,7 @@ mod tests {
         for chunk in &chunks {
             sequential.append_buffer(chunk).unwrap();
         }
-        assert_eq!(schunk.chunks, sequential.chunks);
+        assert_eq!(schunk.stored_chunks(), sequential.stored_chunks());
     }
 
     #[test]
@@ -1204,10 +1173,10 @@ mod tests {
         let offsets = schunk.chunk_offsets();
         assert_eq!(offsets.len(), 3);
         assert_eq!(offsets[0], 0);
-        assert_eq!(offsets[1], schunk.chunks[0].len() as u64);
+        assert_eq!(offsets[1], schunk.stored_chunks()[0].len() as u64);
         assert_eq!(
             offsets[2],
-            (schunk.chunks[0].len() + schunk.chunks[1].len()) as u64
+            (schunk.stored_chunks()[0].len() + schunk.stored_chunks()[1].len()) as u64
         );
         assert_eq!(
             schunk.frame_get_offsets().unwrap(),
@@ -1355,13 +1324,14 @@ mod tests {
         schunk.write_contiguous_frame_path(&path).unwrap();
 
         let mut opened = Schunk::open(path.to_str().unwrap()).unwrap();
-        assert!(opened.frame_offsets.is_some());
         opened.update_chunk(1, b"cccc").unwrap();
-        assert!(opened.frame_offsets.is_none());
 
         let (code, offsets) = blosc2_frame_get_offsets(&opened);
         assert_eq!(code, BLOSC2_ERROR_SUCCESS);
-        assert_eq!(offsets, Some(vec![0, opened.chunks[0].len() as i64]));
+        assert_eq!(
+            offsets,
+            Some(vec![0, opened.stored_chunks()[0].len() as i64])
+        );
     }
 
     #[test]
@@ -1441,9 +1411,15 @@ mod tests {
             assert!(schunk.chunk_header(idx).is_err());
         }
 
+        // Nothing is copied, whoever hands them out.
+        let first = schunk.chunk(0).unwrap();
+        assert!(first.ptr_eq(&chunk));
+        assert!(schunk.chunks().next().unwrap().unwrap().ptr_eq(&chunk));
+        assert!(schunk.clone().chunk(0).unwrap().ptr_eq(&chunk));
+
         schunk.delete_chunk(0).unwrap();
         assert_eq!(
-            all.map(|c| c.len()).sum::<usize>(),
+            all.map(|c| c.unwrap().len()).sum::<usize>(),
             cbytes + schunk.chunk(0).unwrap().len()
         );
         assert_eq!(compress::decompress_chunk(&chunk).unwrap(), data);

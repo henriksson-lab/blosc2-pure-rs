@@ -458,7 +458,9 @@ mod tests {
         schunk.append_buffer(&last).unwrap();
         assert_eq!(schunk.chunksize, 4096);
         assert_eq!(
-            ChunkHeader::read(&schunk.chunks[1]).unwrap().special_type(),
+            ChunkHeader::read(&schunk.stored_chunks()[1])
+                .unwrap()
+                .special_type(),
             BLOSC2_SPECIAL_ZERO
         );
         assert_eq!(
@@ -466,21 +468,21 @@ mod tests {
             vec![
                 0,
                 frame::encoded_special_offset(BLOSC2_SPECIAL_ZERO),
-                schunk.chunks[0].len() as u64,
+                schunk.stored_chunks()[0].len() as u64,
             ]
         );
 
         let frame = schunk.to_contiguous_frame();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let cbytes = i64::from_be_bytes(frame[39..47].try_into().unwrap()) as usize;
-        let expected_cbytes = schunk.chunks[0].len() + schunk.chunks[2].len();
+        let expected_cbytes = schunk.stored_chunks()[0].len() + schunk.stored_chunks()[2].len();
         assert_eq!(cbytes, expected_cbytes);
 
         let data_start = header_size;
         let data_end = data_start + cbytes;
         let mut pos = data_start;
-        for chunk in [&schunk.chunks[0], &schunk.chunks[2]] {
-            assert_eq!(&frame[pos..pos + chunk.len()], chunk);
+        for chunk in [&schunk.stored_chunks()[0], &schunk.stored_chunks()[2]] {
+            assert_eq!(*chunk, frame[pos..pos + chunk.len()]);
             pos += chunk.len();
         }
         assert_eq!(pos, data_end);
@@ -497,7 +499,7 @@ mod tests {
             vec![
                 0,
                 frame::encoded_special_offset(BLOSC2_SPECIAL_ZERO),
-                schunk.chunks[0].len() as u64,
+                schunk.stored_chunks()[0].len() as u64,
             ]
         );
         assert_eq!(

@@ -1,5 +1,5 @@
 //! Changes of one schunk through several handles that share its chunks, and direct
-//! edits of its public fields. All chunk sizes may differ, unlike in b2nd arrays.
+//! edits of its metalayers. All chunk sizes may differ, unlike in b2nd arrays.
 
 use blosc2_pure_rs::compress::{compress_chunk, CParams, DParams, PrefilterParams};
 use blosc2_pure_rs::constants::BLOSC2_SPECIAL_ZERO;
@@ -54,7 +54,7 @@ fn compressed(data: &[u8]) -> Vec<u8> {
         schunk
             .fill_special(nitems, BLOSC2_SPECIAL_ZERO, data.len())
             .unwrap();
-        return schunk.chunks.remove(0);
+        return schunk.chunk(0).unwrap().into_vec();
     }
     compress_chunk(data, &cparams()).unwrap()
 }
@@ -122,7 +122,7 @@ fn check_totals(schunk: &Schunk, model: &[Vec<u8>], in_memory: bool) {
     assert_eq!(schunk.nbytes, nbytes as i64);
     assert_eq!(schunk.nchunks() as usize, model.len());
     if in_memory {
-        let cbytes: usize = schunk.chunks().map(|c| c.len()).sum();
+        let cbytes: usize = schunk.chunks().map(|c| c.unwrap().len()).sum();
         assert_eq!(schunk.cbytes, cbytes as i64);
     }
     if let (true, Some((last, rest))) = (schunk.chunksize != 0, model.split_last()) {
@@ -145,12 +145,11 @@ fn run_seed(seed: u64, dir: &Path) {
         let used = rng.below(handles.len());
         let nchunks = model.len();
         let idx = rng.below(nchunks.max(1));
-        let has_views = handles.len() > 1;
         let schunk = &mut handles[used].schunk;
         // Handle that must have correct totals after this step.
         let mut changed = Some(used);
         let mut layout_changed = false;
-        match rng.below(13) {
+        match rng.below(10) {
             0..=2 if nchunks > 0 => {
                 let len = rng.len();
                 model[idx] = rng.data(len);
@@ -190,27 +189,7 @@ fn run_seed(seed: u64, dir: &Path) {
                 schunk.cparams.prefilter = None;
                 changed = None;
             }
-            // A direct edit, seen by the others after any use of this handle.
-            5 | 6 if nchunks > 0 => {
-                schunk.update_chunk(idx as i64, &model[idx]).unwrap();
-                // In memory and without views, small changes do not look for it.
-                let recount = in_memory && !has_views;
-                let len = rng.len();
-                let edited = rng.below(nchunks);
-                model[edited] = rng.data(len);
-                schunk.chunks[edited] = compressed(&model[edited]);
-                if rng.below(2) == 0 {
-                    schunk.decompress_chunk(edited as i64).unwrap();
-                }
-                // It reaches the file with the next change.
-                if recount {
-                    let order: Vec<_> = (0..nchunks as i64).collect();
-                    schunk.reorder_chunks(&order).unwrap();
-                } else {
-                    schunk.update_chunk(idx as i64, &model[idx]).unwrap();
-                }
-            }
-            7 | 8 => {
+            5 | 6 => {
                 changed = None;
                 if handles.len() < 5 {
                     let new = view(&handles[used]);
@@ -219,7 +198,7 @@ fn run_seed(seed: u64, dir: &Path) {
                     handles.remove(used);
                 }
             }
-            9 => {
+            7 => {
                 changed = None;
                 let content = rng.data(20);
                 let result = match schunk.has_vlmetalayer("layer") {
@@ -231,7 +210,7 @@ fn run_seed(seed: u64, dir: &Path) {
                     layer = content;
                 }
             }
-            10 | 11 => {
+            8 | 9 => {
                 let mut new = model.clone();
                 let len = rng.len();
                 let data = rng.data(len);
@@ -271,32 +250,6 @@ fn run_seed(seed: u64, dir: &Path) {
                     model = new;
                     layout_changed = true;
                 }
-            }
-            // Directly added or removed chunks of the array itself.
-            _ if nchunks > 1 => {
-                let schunk = &mut handles[0].schunk;
-                schunk.update_chunk(idx as i64, &model[idx]).unwrap();
-                if rng.below(2) == 0 {
-                    model.push(rng.data(CHUNKSIZE));
-                    schunk.chunks.push(compressed(&model[nchunks]));
-                } else {
-                    model.remove(idx);
-                    schunk.chunks.remove(idx);
-                }
-                if rng.below(2) == 0 {
-                    assert_eq!(chunks_of(schunk), model);
-                }
-                match rng.below(2) {
-                    0 if in_memory => {
-                        model.push(rng.data(CHUNKSIZE));
-                        schunk.append_buffer(model.last().unwrap()).unwrap();
-                    }
-                    _ => {
-                        schunk.update_chunk(0, &model[0]).unwrap();
-                    }
-                }
-                changed = Some(0);
-                layout_changed = true;
             }
             _ => changed = None,
         }
@@ -441,7 +394,7 @@ fn direct_edits_of_vlmetalayers_are_saved() {
 }
 
 #[test]
-fn direct_edits_of_chunks_from_an_owned_frame_are_kept() {
+fn changed_chunks_from_an_owned_frame_are_kept() {
     // Also special chunks, which have no bytes of their own in the frame.
     let model = vec![noise(0), vec![0; CHUNKSIZE], noise(2), noise(3)];
     let frame = schunk_of(&model).to_contiguous_frame();
@@ -461,7 +414,8 @@ fn direct_edits_of_chunks_from_an_owned_frame_are_kept() {
         let mut expected = model.clone();
         expected[idx] = noise(9);
         let mut schunk = open();
-        schunk.chunks[idx] = compressed(&expected[idx]);
+        let chunk = compressed(&expected[idx]);
+        schunk.replace_compressed_chunk(idx as i64, &chunk).unwrap();
         assert_eq!(chunks_of(&schunk), expected);
         assert!(!is_same_frame(&schunk));
         let other = (idx + 1) % model.len();
@@ -472,7 +426,7 @@ fn direct_edits_of_chunks_from_an_owned_frame_are_kept() {
         let mut expected = model.clone();
         expected.remove(idx);
         let mut schunk = open();
-        schunk.chunks.remove(idx);
+        schunk.delete_chunk(idx as i64).unwrap();
         assert_eq!(chunks_of(&schunk), expected);
         assert!(!is_same_frame(&schunk));
         expected.push(noise(7));
@@ -480,11 +434,6 @@ fn direct_edits_of_chunks_from_an_owned_frame_are_kept() {
         assert_eq!(chunks_of(&schunk), expected);
         assert!(!is_same_frame(&schunk));
     }
-
-    // Even a single changed byte counts: stored data ends the chunk.
-    let mut schunk = open();
-    *schunk.chunks[3].last_mut().unwrap() ^= 1;
-    assert!(!is_same_frame(&schunk));
 }
 
 #[test]
@@ -503,26 +452,7 @@ fn slices_and_totals_follow_changed_chunk_sizes() {
         array.schunk.set_slice(nbytes - 1, &[1]).unwrap();
         *model[4].last_mut().unwrap() = 1;
         check_totals(&array.schunk, &model, true);
-
-        // So does a direct edit that was already seen by a read.
-        model[2] = rng.data(len);
-        array.schunk.chunks[2] = compressed(&model[2]);
-        array.schunk.decompress_chunk(2).unwrap();
-        model.push(rng.data(CHUNKSIZE));
-        array.schunk.append_buffer(&model[5]).unwrap();
-        check_chunks(&array.schunk, &model);
-        check_totals(&array.schunk, &model, true);
     }
-
-    // Chunks pushed directly are counted by the next append.
-    let mut model = vec![noise(1), noise(2)];
-    let mut schunk = schunk_of(&model);
-    model.extend([noise(3), noise(4)]);
-    schunk.chunks.push(compressed(&model[2]));
-    check_chunks(&schunk, &model[..3]);
-    schunk.append_buffer(&model[3]).unwrap();
-    check_chunks(&schunk, &model);
-    check_totals(&schunk, &model, true);
 }
 
 #[test]
@@ -544,7 +474,12 @@ fn metalayers_on_an_owned_frame_drop_the_bytes_of_deleted_chunks() {
         attached.delete_chunk(1).unwrap();
         let frame = std::fs::read(&path).unwrap();
         let open = || Schunk::from_owned_contiguous_frame(frame.clone()).unwrap();
-        let stored = |schunk: &Schunk| schunk.chunks().map(|c| c.len() as i64).sum::<i64>();
+        let stored = |schunk: &Schunk| {
+            schunk
+                .chunks()
+                .map(|c| c.unwrap().len() as i64)
+                .sum::<i64>()
+        };
 
         let mut schunk = open();
         assert!(schunk.cbytes > stored(&schunk), "vl {vl}");
@@ -557,11 +492,5 @@ fn metalayers_on_an_owned_frame_drop_the_bytes_of_deleted_chunks() {
         };
         schunk.delete_chunk(2).unwrap();
         assert_eq!(schunk.cbytes, stored(&schunk), "vl {vl}");
-
-        // A damaged chunk does not get in the way of the metalayer.
-        let mut schunk = open();
-        schunk.chunks[1].truncate(3);
-        schunk.add_vlmetalayer("layer", b"content").unwrap();
-        assert_eq!(schunk.vlmetalayer("layer"), Some(&b"content"[..]));
     }
 }

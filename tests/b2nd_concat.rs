@@ -235,13 +235,42 @@ fn concatenation_keeps_compressed_chunks() {
         chunks.insert(5 * row + 2 + idx % 3, recode_chunk(&mut second, idx as i64));
     }
     let copy = first.concatenate(&second, 1).unwrap();
+    let places: Vec<_> = (0..9)
+        .map(|idx| second.schunk.chunk(idx).unwrap())
+        .collect();
     first.concatenate_in_place(&second, 1).unwrap();
+    // Their bytes are shared. Only the last row is cut by the shape and looked at.
+    for (idx, place) in places.iter().enumerate() {
+        let joined = first.schunk.chunk((5 * (idx / 3) + 2 + idx % 3) as i64);
+        assert!(joined.unwrap().ptr_eq(place), "{idx}");
+    }
     for joined in [copy, first] {
         assert_eq!(joined.shape(), [20, 40]);
         for (idx, chunk) in chunks.iter().enumerate() {
             assert_eq!(joined.schunk.chunk(idx as i64).unwrap(), chunk);
         }
     }
+}
+
+#[test]
+fn concatenation_shares_chunks_in_memory() {
+    let first = array(&[16, 16], cparams());
+    let second = array(&[24, 16], cparams());
+    let joined = first.concatenate(&second, 0).unwrap();
+    let chunks = first.schunk.chunks().chain(second.schunk.chunks());
+    assert_eq!(joined.schunk.nchunks(), 10);
+    for (joined, chunk) in joined.schunk.chunks().zip(chunks) {
+        assert!(joined.unwrap().ptr_eq(&chunk.unwrap()));
+    }
+    // Changes of one array still leave the others alone.
+    let mut changed = joined.copy_array().unwrap();
+    changed
+        .set_slice(&[0, 0], &[40, 16], &[9; 40 * 16 * TYPESIZE])
+        .unwrap();
+    assert_eq!(
+        first.to_dense_buffer().unwrap(),
+        array(&[16, 16], cparams()).to_dense_buffer().unwrap()
+    );
 }
 
 #[test]
@@ -257,12 +286,12 @@ fn damaged_chunks_leave_the_first_array_alone() {
         let before = (first.shape().to_vec(), first.to_contiguous_frame());
         for damage in [0, 1] {
             let mut second = array(&[20, 16], cparams());
-            let chunk = &mut second.schunk.chunks[3];
-            match damage {
-                0 => chunk.truncate(chunk.len() - 1),
-                // Another uncompressed size.
-                _ => chunk[4..8].copy_from_slice(&128i32.to_le_bytes()),
-            }
+            let mut chunk = second.schunk.chunk(3).unwrap().into_vec();
+            let short = &chunk[..chunk.len() - 1];
+            assert!(second.schunk.replace_compressed_chunk(3, short).is_err());
+            // Another uncompressed size, smaller or larger.
+            chunk = compress(&vec![1; [128, 512][damage]], &second.schunk.cparams).unwrap();
+            second.schunk.replace_compressed_chunk(3, &chunk).unwrap();
             assert!(first.concatenate_in_place(&second, 1).is_err());
             assert!(first.concatenate(&second, 1).is_err());
             assert_eq!(first.shape(), before.0);

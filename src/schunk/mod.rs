@@ -24,10 +24,10 @@
 //! decompressing or even loading every chunk up front.
 
 mod c_api;
-#[allow(dead_code)]
 mod change;
 mod chunk_checks;
 mod commit;
+mod contents;
 mod edit;
 pub mod frame;
 mod lazy;
@@ -35,7 +35,6 @@ mod locks;
 mod metalayers;
 mod read;
 mod shared;
-mod sparse_ids;
 mod storage;
 #[cfg(test)]
 mod test_util;
@@ -60,6 +59,7 @@ pub use self::change::ChunkBytes;
 use self::change::*;
 use self::chunk_checks::*;
 use self::commit::*;
+use self::contents::*;
 use self::lazy::*;
 pub use self::lazy::{LazyChunkRef, LazySchunk, SchunkLazyChunkAccessor};
 use self::locks::*;
@@ -67,7 +67,6 @@ pub use self::metalayers::Metalayer;
 use self::metalayers::*;
 use self::read::*;
 use self::shared::*;
-use self::sparse_ids::*;
 pub(crate) use self::storage::FrameStorage;
 use self::storage::*;
 
@@ -91,24 +90,6 @@ pub struct Schunk {
     pub cparams: CParams,
     /// Decompression parameters used when reading chunks.
     pub dparams: DParams,
-    /// Compressed chunks stored in memory.
-    ///
-    /// Methods notice chunks that were edited here directly, and frames are always
-    /// written with the right sizes. The totals `nbytes` and `cbytes` may however
-    /// stay as they were before an edit that replaced a chunk by one of another
-    /// size: small changes update them without looking at all chunks. For the same
-    /// reason, slices can be read from or written to the wrong place after such an
-    /// edit, unless it was the last chunk, or after edits that moved a smaller last
-    /// chunk forward by removing and adding chunks. For another size, use
-    /// [`Self::replace_compressed_chunk`] instead of an edit.
-    ///
-    /// While B2ND metadata views exist, this public vector is a compatibility
-    /// snapshot: use [`Schunk`] chunk mutator methods instead of mutating it
-    /// directly so sibling views can observe shared backing changes. The views get
-    /// an edited chunk once a method reads it here, or changes anything. An edit is
-    /// ignored if a sibling wrote the same chunk after this vector was last updated,
-    /// even if that write left the chunk with the same bytes.
-    pub chunks: Vec<Vec<u8>>,
     /// Uncompressed size of each chunk's data, or 0 if it varies.
     ///
     /// After deleting chunks, and with VL-blocks, this can differ from the value that
@@ -116,7 +97,8 @@ pub struct Schunk {
     /// one size, except for a smaller last one, may say so, and the other way round.
     /// Reading does not depend on it.
     pub chunksize: usize,
-    /// Total uncompressed bytes across all chunks
+    /// Total uncompressed bytes across all chunks. This and `cbytes` only tell: the next
+    /// change of a chunk replaces values that were set here.
     pub nbytes: i64,
     /// Total compressed bytes across all chunks
     pub cbytes: i64,
@@ -127,70 +109,68 @@ pub struct Schunk {
     /// Compressed VL-metalayers by index, used only while they still belong to
     /// the public layers; see [`Self::encoded_vlmetalayer`].
     vlmetalayer_encoded: Vec<Option<EncodedVlMetalayer>>,
+    /// The compressed chunks, shared with B2ND views.
+    backing: Arc<Backing>,
+    /// Which changes of the shared chunks the totals include.
+    seen_changes: u64,
+    is_view: bool,
     storage: FrameStorage,
-    frame_offsets: Option<Vec<u64>>,
-    attached_frame_len: Option<i64>,
+    variable_chunks: bool,
     attached_frame: Option<AttachedFrame>,
     /// Frame of the array that this schunk is a B2ND view of. Chunks written
     /// through the view are stored there; its metadata is left alone.
     view_parent_frame: Option<AttachedFrame>,
+    /// `None` for an attached frame, see [`StoredFrame`].
+    read_from: Option<Arc<ReadFrame>>,
     borrowed_frame: Option<BorrowedFrame>,
-    variable_chunks: bool,
-    vlblocks: bool,
-    /// Set while B2ND views share the chunks. Locked before the backing itself.
-    shared_chunks: Mutex<Option<SharedChunksHandle>>,
-    /// Counts insertions, deletions and reorderings of chunks.
-    layout_changes: u64,
-    /// Number of chunks that the totals were computed for. It differs from the
-    /// length of the public `chunks` after a direct push or removal.
-    counted_chunks: usize,
-    /// Uncompressed size that all counted chunks have, except for a last one that may
-    /// be smaller, or 0 if that is not known to be so. The public `chunksize` can
-    /// differ from it; see [`Self::regular_chunk_size`].
-    regular_nbytes: usize,
-    /// The file that the attached frame was last written to.
-    attached_file: Option<FileIdentity>,
-    /// Set while the attached frame can be changed without rewriting it: chunks can be
-    /// added to a contiguous one, and any changes made to a sparse one.
-    append_state: Option<AppendState>,
 }
 
 impl Clone for Schunk {
+    /// The copy is independent of this schunk and of any file, but both share the memory
+    /// of the chunks until they change.
     fn clone(&self) -> Self {
-        if self.needs_active_metadata_snapshot() {
-            self.active_metadata_snapshot()
+        let mut copy = self.with_backing(Backing::new(self.last_contents(), None));
+        if self.is_current() {
+            let stored = self.attached_frame.as_ref().and(self.stored_frame());
+            copy.read_from = match stored {
+                Some(stored) => Some(Arc::new(ReadFrame {
+                    offsets: stored.offsets.clone(),
+                    frame_len: Some(stored.frame_len()),
+                })),
+                None => self.read_from.clone(),
+            };
+            copy.borrowed_frame = self.borrowed_frame.clone();
         } else {
-            self.detached_with_chunks(self.chunks.clone())
+            let contents = copy.last_contents();
+            copy.set_totals(contents.totals());
+            (copy.chunksize, copy.variable_chunks) = self.current_chunksize();
         }
+        copy.seen_changes = 0;
+        copy
     }
 }
 
 impl Schunk {
-    fn detached_with_chunks(&self, chunks: Vec<Vec<u8>>) -> Self {
+    /// The same parameters and metadata with other chunks, and without a frame.
+    fn with_backing(&self, backing: Arc<Backing>) -> Self {
         Self {
             cparams: self.cparams.clone(),
             dparams: self.dparams.clone(),
-            chunks,
             chunksize: self.chunksize,
             nbytes: self.nbytes,
             cbytes: self.cbytes,
             metalayers: self.metalayers.clone(),
             vlmetalayers: self.vlmetalayers.clone(),
             vlmetalayer_encoded: self.vlmetalayer_encoded.clone(),
+            backing,
+            seen_changes: self.seen_changes,
+            is_view: false,
             storage: self.storage,
-            frame_offsets: self.frame_offsets.clone(),
-            attached_frame_len: self.attached_frame_len,
+            variable_chunks: self.variable_chunks,
             attached_frame: None,
             view_parent_frame: None,
+            read_from: None,
             borrowed_frame: None,
-            variable_chunks: self.variable_chunks,
-            vlblocks: self.vlblocks,
-            shared_chunks: Mutex::new(None),
-            layout_changes: 0,
-            counted_chunks: self.counted_chunks,
-            regular_nbytes: self.regular_nbytes,
-            attached_file: None,
-            append_state: None,
         }
     }
 }
@@ -259,33 +239,32 @@ impl Schunk {
         Schunk {
             cparams,
             dparams,
-            chunks: Vec::new(),
             chunksize: 0,
             nbytes: 0,
             cbytes: 0,
             metalayers: Vec::new(),
             vlmetalayers: Vec::new(),
             vlmetalayer_encoded: Vec::new(),
+            backing: Backing::new(Arc::new(Contents::default()), None),
+            seen_changes: 0,
+            is_view: false,
             storage: FrameStorage::Contiguous,
-            frame_offsets: None,
-            attached_frame_len: None,
+            variable_chunks: false,
             attached_frame: None,
             view_parent_frame: None,
+            read_from: None,
             borrowed_frame: None,
-            variable_chunks: false,
-            vlblocks: false,
-            shared_chunks: Mutex::new(None),
-            layout_changes: 0,
-            counted_chunks: 0,
-            regular_nbytes: 0,
-            attached_file: None,
-            append_state: None,
         }
     }
 
     /// Number of chunks.
     pub fn nchunks(&self) -> i64 {
-        self.active_chunks_len() as i64
+        self.last_contents().len() as i64
+    }
+
+    /// Whether the chunks are made of blocks of variable length.
+    pub(super) fn has_vlblocks(&self) -> bool {
+        self.last_contents().totals().vlblocks
     }
 
     /// C-name-style accessor returning compression parameters by value.
@@ -304,7 +283,13 @@ impl Schunk {
 
     /// Deep-copy the super-chunk.
     pub fn copy_schunk(&self) -> Self {
-        self.active_metadata_snapshot()
+        let contents = self.last_contents();
+        let mut copy = self.with_backing(Backing::new(Arc::clone(&contents), None));
+        copy.seen_changes = 0;
+        copy.set_totals(contents.totals());
+        (copy.chunksize, copy.variable_chunks) =
+            ChunksizeRule::Derived.chunksize_after(self.chunksize, false, contents.totals());
+        copy
     }
 
     /// Deep-copy the super-chunk using destination compression and
@@ -347,22 +332,21 @@ impl Schunk {
         copied.vlmetalayers = self.vlmetalayers.clone();
         copied.vlmetalayer_encoded = vec![None; copied.vlmetalayers.len()];
 
-        if self.vlblocks
+        if self.has_vlblocks()
             || (schunk_cparams_raw_copy_compatible(&self.cparams, &copied.cparams)
                 && self.dparams.postfilter.is_none())
         {
-            for chunk in self.active_chunks_snapshot() {
-                copied.append_compressed_chunk_owned(chunk)?;
-            }
+            let chunks: Vec<_> = self.last_contents().chunks().to_vec();
+            copied.append_chunks(chunks)?;
         } else {
-            let chunks = self.chunk_snapshot(None)?;
+            let chunks = self.chunk_snapshot()?;
             let mut reader = chunks.unmasked_reader();
             let mut writer = copied.chunk_writer();
             for idx in 0..chunks.len() {
                 copied.append_buffer_with(&reader.read(idx)?, &mut writer)?;
             }
         }
-        if copied.chunks.is_empty() {
+        if copied.nchunks() == 0 {
             // C needs the size to add chunks to a copy that was saved.
             copied.chunksize = self.chunksize;
         }

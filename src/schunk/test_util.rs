@@ -21,6 +21,30 @@ pub(super) fn record_postfilter_nchunk(params: &mut compress::PostfilterParams<'
     0
 }
 
+impl Schunk {
+    pub(crate) fn stored_chunks(&self) -> Vec<ChunkBytes> {
+        self.last_contents().chunks().to_vec()
+    }
+
+    /// Change bytes of a stored chunk behind the back of everything else.
+    pub(crate) fn damage_chunk(&mut self, idx: usize, change: impl FnOnce(&mut Vec<u8>)) {
+        let mut state = lock_recovering(&self.backing.state);
+        Arc::make_mut(&mut state.contents).damage(idx, change);
+    }
+
+    /// Where the chunks were read from in a frame, or are in the attached one.
+    pub(super) fn known_offsets(&self) -> Option<Vec<u64>> {
+        let read = self.read_from.as_ref().filter(|_| self.is_current());
+        let stored = self.stored_frame();
+        let stored = stored.map(|stored| stored.offsets.clone());
+        stored.or_else(|| read.map(|read| read.offsets.clone()))
+    }
+
+    pub(super) fn attach(&mut self, path: PathBuf, storage: FrameStorage) {
+        self.attach_frame(path, storage, 0);
+    }
+}
+
 /// Build a frame whose offsets chunk repeats `offset` for `nchunks` chunks.
 pub(super) fn frame_with_repeated_offset(
     stored: &[u8],

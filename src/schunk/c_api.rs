@@ -232,10 +232,9 @@ pub fn blosc2_schunk_to_buffer_vec(schunk: &Schunk) -> Vec<u8> {
 /// C-name adapter for [`Schunk::to_contiguous_frame`].
 ///
 /// A schunk from [`Schunk::from_owned_contiguous_frame`] returns that frame
-/// without a copy if nothing has changed. Unlike in C, finding that out compares
-/// all chunks with the frame, so the time is linear in its size.
+/// without a copy if nothing has changed.
 pub fn blosc2_schunk_to_buffer(schunk: &Schunk) -> (i64, Option<Cow<'_, [u8]>>, bool) {
-    if validate_for_frame(schunk).is_err() {
+    if validate_info(&schunk.frame_info()).is_err() {
         return (i64::from(BLOSC2_ERROR_INVALID_PARAM), None, false);
     }
     if let Some(frame) = schunk.borrowed_contiguous_frame() {
@@ -251,33 +250,6 @@ pub fn blosc2_schunk_to_buffer(schunk: &Schunk) -> (i64, Option<Cow<'_, [u8]>>, 
         Some(Cow::Owned(frame)),
         true,
     )
-}
-
-/// Check that chunks and metalayers can be written to a frame.
-pub(super) fn validate_for_frame(schunk: &Schunk) -> std::io::Result<()> {
-    frame::validate_chunk_kinds(schunk)?;
-    validate_c_frame_metalayers(schunk)
-}
-
-fn validate_c_frame_metalayers(schunk: &Schunk) -> std::io::Result<()> {
-    if schunk.vlmetalayers.len() > BLOSC2_MAX_VLMETALAYERS {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Too many VL-metalayers",
-        ));
-    }
-    validate_metalayers_encoded_size(
-        schunk
-            .metalayers
-            .iter()
-            .map(|layer| (layer.name.as_str(), layer.content.as_slice())),
-    )
-    .and_then(|_| {
-        validate_vlmetalayers_encoded_size_parts(schunk.vlmetalayer_size_bounds()).or_else(|_| {
-            validate_vlmetalayers_encoded_size_parts(schunk.vlmetalayer_encoded_sizes())
-        })
-    })
-    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
 fn schunk_file_write_error_code(err: &std::io::Error) -> i32 {
@@ -626,7 +598,7 @@ pub fn blosc2_schunk_delete_chunk(schunk: &mut Schunk, nchunk: i64) -> i64 {
 /// C-name adapter for [`Schunk::chunk`]. The last value tells whether C would have
 /// made a copy for the caller to free.
 pub fn blosc2_schunk_get_chunk(schunk: &Schunk, nchunk: i64) -> (i32, Option<ChunkBytes>, bool) {
-    let needs_free = schunk.has_shared_chunks()
+    let needs_free = schunk.has_siblings()
         || schunk.attached_frame.is_some()
         || (schunk.borrowed_frame.is_some() && schunk.storage != FrameStorage::Contiguous);
     match schunk.chunk(nchunk) {
@@ -748,7 +720,7 @@ pub fn blosc2_schunk_frame_get_offsets(schunk: &Schunk) -> (i32, Option<Vec<i64>
 
 /// Exact C-name alias for [`Schunk::frame_get_offsets`].
 pub fn blosc2_frame_get_offsets(schunk: &Schunk) -> (i32, Option<Vec<i64>>) {
-    if schunk.frame_offsets.is_none()
+    if schunk.read_from.is_none()
         && schunk.borrowed_frame.is_none()
         && schunk.attached_frame.is_none()
     {
@@ -871,7 +843,7 @@ pub fn blosc2_schunk_get_slice_buffer(
             }
             Err(err) => return schunk_error_code(err),
         };
-    let located = schunk.chunk_snapshot(None).and_then(|chunks| {
+    let located = schunk.chunk_snapshot().and_then(|chunks| {
         let slice = chunks.locate_slice(byte_start, byte_len)?;
         Ok((chunks, slice))
     });
@@ -903,7 +875,7 @@ pub fn blosc2_schunk_get_sparse_buffer(schunk: &Schunk, coords: &[i64], dest: &m
     let is_whole = |nbytes: usize| nbytes > 0 && typesize > 0 && nbytes.is_multiple_of(typesize);
     let blocksize = usize::try_from(schunk.cparams.blocksize).unwrap_or(0);
     if schunk.variable_chunks
-        || schunk.vlblocks
+        || schunk.has_vlblocks()
         || !is_whole(schunk.chunksize)
         // 0 is an automatic size, which is made of whole items.
         || (blocksize != 0 && !is_whole(blocksize))
@@ -911,7 +883,7 @@ pub fn blosc2_schunk_get_sparse_buffer(schunk: &Schunk, coords: &[i64], dest: &m
         return BLOSC2_ERROR_INVALID_PARAM;
     }
     let result = SparseItems::new(coords, schunk.cparams.typesize).and_then(|items| {
-        let chunks = schunk.chunk_snapshot(None)?;
+        let chunks = schunk.chunk_snapshot()?;
         let located = chunks.locate_items(&items, None)?;
         schunk.read_sparse(&items, &located, &chunks.reader(), dest)
     });
@@ -961,7 +933,7 @@ pub fn blosc2_schunk_get_slice_buffer_size_c(
             }
             Err(err) => return schunk_error_code(err),
         };
-    let located = schunk.chunk_snapshot(None).and_then(|chunks| {
+    let located = schunk.chunk_snapshot().and_then(|chunks| {
         let slice = chunks.locate_slice(byte_start, byte_len)?;
         Ok((chunks, slice))
     });

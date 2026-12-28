@@ -843,10 +843,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("restored.bin");
         let mut schunk = Schunk::new(CParams::default(), DParams::default());
-        schunk.append_buffer(b"first chunk").unwrap();
-        schunk.append_buffer(b"second data").unwrap();
-        assert_eq!(schunk.chunksize, b"first chunk".len());
-        schunk.chunks[1] = b"not a valid blosc chunk".to_vec();
+        let first = b"first chunk".repeat(100);
+        schunk.append_buffer(&first).unwrap();
+        schunk.append_buffer(&b"second data".repeat(100)).unwrap();
+        assert_eq!(schunk.chunksize, first.len());
+        // The size of the first stream is larger than the chunk.
+        let mut damaged = schunk.chunk(1).unwrap().into_vec();
+        let start = i32::from_le_bytes(damaged[32..36].try_into().unwrap()) as usize;
+        damaged[start..start + 4].copy_from_slice(&i32::MAX.to_le_bytes());
+        schunk.replace_compressed_chunk(1, &damaged).unwrap();
         std::fs::write(&output, b"old destination").unwrap();
 
         let err = write_decompressed_chunks_direct(&schunk, &output).unwrap_err();
@@ -855,7 +860,7 @@ mod tests {
         assert!(err
             .to_string()
             .starts_with("Decompression error.  Error code: "));
-        assert_eq!(std::fs::read(&output).unwrap(), b"first chunk");
+        assert_eq!(std::fs::read(&output).unwrap(), first);
     }
 
     #[test]

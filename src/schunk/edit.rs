@@ -1,4 +1,6 @@
 //! Operations that change chunks.
+//!
+//! Each one describes what it does in a [`ChunkChange`]; [`Schunk::apply`] does the rest.
 
 use super::*;
 
@@ -6,10 +8,7 @@ impl Schunk {
     /// Compress and append a data buffer as a new chunk.
     /// Returns the resulting number of chunks, matching the C API.
     pub fn append_buffer(&mut self, data: &[u8]) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.append_buffer(data));
-        }
-        self.sync_active_chunks_for_mutation()?;
+        let _claim = self.begin_write()?;
         self.append_buffer_with(data, &mut self.chunk_writer())
     }
 
@@ -20,115 +19,36 @@ impl Schunk {
         data: &[u8],
         writer: &mut ChunkWriter,
     ) -> Result<i64, &'static str> {
-        if self.vlblocks {
+        if self.has_vlblocks() {
             return Err("Cannot mix regular and VL-block chunks");
         }
-        let chunk = writer.compress(self.active_chunks_len(), data)?;
-        self.nbytes
-            .checked_add(data.len() as i64)
-            .ok_or("Schunk nbytes overflow")?;
-        self.cbytes
-            .checked_add(chunk.len() as i64)
-            .ok_or("Schunk cbytes overflow")?;
-
-        if self.can_append_memory_chunk_fast() {
-            self.append_memory_chunk_fast(chunk)?;
-            return Ok(self.active_chunks_len() as i64);
-        }
-
-        self.append_chunk_staged(chunk)
+        let chunk = writer.compress(self.nchunks() as usize, data)?;
+        self.append_one_chunk(chunk.into())
     }
 
-    /// Append a checked chunk, to the attached frame as well if there is one.
-    fn append_chunk_staged(&mut self, chunk: Vec<u8>) -> Result<i64, &'static str> {
-        let mut new = vec![chunk];
-        if self.append_in_place(&mut new, None)? {
-            return Ok(self.active_chunks_len() as i64);
-        }
-        let chunk = new.pop().ok_or("Chunk index out of range")?;
-        let persistent_offsets =
-            self.persistent_offsets_after_insert(self.active_chunks_len(), &chunk);
-        let force_variable_chunksize = self.append_forces_variable_chunksize(&chunk)?;
-        let attached_append_check = self.attached_frame_append_check(&chunk)?;
-        let mut chunks = self.active_chunks_snapshot();
-        chunks.push(chunk);
-        self.commit_chunk_state_with_offsets_forced_variable_and_append_check(
-            chunks,
-            None,
-            persistent_offsets,
-            force_variable_chunksize,
-            attached_append_check,
-        )?;
-        self.remember_for_append();
-        Ok(self.active_chunks_len() as i64)
-    }
-
-    /// Whether a chunk can be pushed without staging a copy of all chunks. The
-    /// totals and flags have to describe `chunks`, which callers can edit.
-    pub(super) fn can_append_memory_chunk_fast(&self) -> bool {
-        self.borrowed_frame.is_none()
-            && !self.has_shared_chunks()
-            && self.view_parent_frame.is_none()
-            && self.attached_frame.is_none()
-            && self.frame_offsets.is_none()
-            && self.counted_chunks == self.chunks.len()
-            && match self.chunks.last() {
-                None => self.nbytes == 0 && self.cbytes == 0,
-                Some(last) => {
-                    self.cbytes > 0
-                        && ChunkHeader::read(last)
-                            .is_ok_and(|header| header.vl_blocks() == self.vlblocks)
-                }
+    fn append_one_chunk(&mut self, chunk: ChunkBytes) -> Result<i64, &'static str> {
+        if self.attached_frame.is_some() {
+            let totals = *self.contents()?.totals();
+            let is_short = |nbytes: usize| nbytes < self.chunksize;
+            if totals.nchunks > 0
+                && is_short(chunk.sizes()?.0)
+                && is_short(totals.last_nbytes)
+                && totals.nbytes < self.chunksize as i64
+            {
+                return Err("Cannot append two short chunks to frame");
             }
+        }
+        self.append_chunks(vec![chunk])
     }
 
-    fn append_memory_chunk_fast(&mut self, chunk: Vec<u8>) -> Result<(), &'static str> {
-        let vlblocks = ChunkHeader::read(&chunk)?.vl_blocks();
-        if !self.chunks.is_empty() && vlblocks != self.vlblocks {
-            return Err("Cannot mix regular and VL-block chunks");
-        }
-
-        let (chunk_nbytes, chunk_cbytes, _) = compress::chunk_sizes(&chunk)?;
-        let mut force_variable_chunksize = false;
-        let mut regular_nbytes = chunk_nbytes;
-        if let Some(last) = self.chunks.last() {
-            let (last_nbytes, _, _) = compress::chunk_sizes(last)?;
-            force_variable_chunksize = self.chunksize != 0
-                && (last_nbytes < self.chunksize || chunk_nbytes > self.chunksize);
-            let is_regular = (self.chunks.len() == 1 || last_nbytes == self.regular_nbytes)
-                && chunk_nbytes <= last_nbytes;
-            regular_nbytes = if is_regular { last_nbytes } else { 0 };
-        }
-
-        let nbytes = self
-            .nbytes
-            .checked_add(chunk_nbytes as i64)
-            .ok_or("Schunk nbytes overflow")?;
-        let cbytes = self
-            .cbytes
-            .checked_add(chunk_cbytes as i64)
-            .ok_or("Schunk cbytes overflow")?;
-        self.nbytes = nbytes;
-        self.cbytes = cbytes;
-        self.layout_changes += 1;
-        self.attached_frame_len = None;
-        self.chunks.push(chunk);
-        self.counted_chunks = self.chunks.len();
-        self.regular_nbytes = if vlblocks { 0 } else { regular_nbytes };
-
-        self.vlblocks = vlblocks;
-        if vlblocks {
-            self.chunksize = 0;
-            self.variable_chunks = true;
-        } else if self.chunks.len() == 1 {
-            self.chunksize = chunk_nbytes;
-            self.variable_chunks = self.chunksize == 0;
-        } else if force_variable_chunksize {
-            self.chunksize = 0;
-            self.variable_chunks = true;
-        }
-
-        Ok(())
+    /// Append chunks that were checked before, in one change.
+    pub(crate) fn append_chunks(&mut self, chunks: Vec<ChunkBytes>) -> Result<i64, &'static str> {
+        self.apply(ChunkChange {
+            chunksize: self.chunksize_after_append(&chunks)?,
+            edit: ChunkEdit::insert(self.nchunks() as usize, chunks),
+            ..ChunkChange::default()
+        })?;
+        Ok(self.nchunks())
     }
 
     /// Append an already-compressed chunk.
@@ -136,36 +56,22 @@ impl Schunk {
     /// The chunk is stored byte-for-byte after validating its Blosc header and
     /// regular/VL-block consistency with the existing super-chunk.
     pub fn append_chunk(&mut self, chunk: &[u8]) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.append_chunk(chunk));
-        }
-        if self.can_append_memory_chunk_fast() {
-            let cbytes = validate_compressed_chunk_bytes(chunk)?;
-            self.append_memory_chunk_fast(chunk[..cbytes].to_vec())?;
-            return Ok(self.active_chunks_len() as i64);
-        }
-        let cbytes = validate_compressed_chunk_for_schunk(self, chunk, None)?;
-        self.append_chunk_staged(chunk[..cbytes].to_vec())
+        let _claim = self.begin_write()?;
+        let cbytes = validate_compressed_chunk_for_schunk(self, chunk, false)?;
+        self.append_one_chunk(chunk[..cbytes].to_vec().into())
     }
 
     /// Append an already-compressed chunk, transferring ownership of the
     /// supplied allocation after validation.
     pub fn append_compressed_chunk_owned(
         &mut self,
-        mut chunk: Vec<u8>,
+        chunk: impl Into<ChunkBytes>,
     ) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.append_chunk(&chunk);
-        }
-        if self.can_append_memory_chunk_fast() {
-            let cbytes = validate_compressed_chunk_bytes(&chunk)?;
-            chunk.truncate(cbytes);
-            self.append_memory_chunk_fast(chunk)?;
-            return Ok(self.active_chunks_len() as i64);
-        }
-        let cbytes = validate_compressed_chunk_for_schunk(self, &chunk, None)?;
-        chunk.truncate(cbytes);
-        self.append_chunk_staged(chunk)
+        let _claim = self.begin_write()?;
+        let chunk = chunk.into();
+        let cbytes = validate_compressed_chunk_for_schunk(self, &chunk, false)?;
+        let chunk = chunk.cut(cbytes);
+        self.append_one_chunk(chunk)
     }
 
     /// C-style `blosc2_schunk_append_chunk` adapter.
@@ -184,196 +90,110 @@ impl Schunk {
         &mut self,
         buffers: &[&[u8]],
     ) -> Result<std::ops::Range<i64>, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.append_buffers(buffers));
-        }
-        self.sync_active_chunks_for_mutation()?;
-        if self.vlblocks {
+        let _claim = self.begin_write()?;
+        if self.has_vlblocks() {
             return Err("Cannot mix regular and VL-block chunks");
         }
+        let start = self.nchunks();
         if buffers.is_empty() {
-            let idx = self.active_chunks_len() as i64;
-            return Ok(idx..idx);
+            return Ok(start..start);
         }
-
-        let start = self.active_chunks_len() as i64;
         let mut writer = self.chunk_writer();
-        let chunks: Result<Vec<_>, _> = buffers
-            .iter()
-            .enumerate()
-            .map(|(idx, buffer)| writer.compress(start as usize + idx, buffer))
+        let chunks: Result<Vec<_>, _> = (start as usize..)
+            .zip(buffers)
+            .map(|(idx, buffer)| writer.compress(idx, buffer).map(ChunkBytes::from))
             .collect();
-        let mut chunks = chunks?;
-        let add_nbytes = buffers.iter().try_fold(0i64, |acc, buffer| {
-            acc.checked_add(buffer.len() as i64)
-                .ok_or("Schunk nbytes overflow")
-        })?;
-        let add_cbytes = chunks.iter().try_fold(0i64, |acc, chunk| {
-            acc.checked_add(chunk.len() as i64)
-                .ok_or("Schunk cbytes overflow")
-        })?;
-        self.nbytes
-            .checked_add(add_nbytes)
-            .ok_or("Schunk nbytes overflow")?;
-        self.cbytes
-            .checked_add(add_cbytes)
-            .ok_or("Schunk cbytes overflow")?;
-        if self.append_in_place(&mut chunks, None)? {
-            return Ok(start..self.active_chunks_len() as i64);
-        }
-        if self.can_append_memory_chunk_fast() {
-            // Damaged chunks are found before any of them is added.
-            for chunk in &chunks {
-                ChunkHeader::read(chunk)?;
-                compress::chunk_sizes(chunk)?;
-            }
-            compress::chunk_sizes(self.chunks.last().unwrap_or(&chunks[0]))?;
-            for chunk in chunks {
-                self.append_memory_chunk_fast(chunk)?;
-            }
-            return Ok(start..self.active_chunks_len() as i64);
-        }
-        let mut persistent_offsets = self.frame_offsets.as_ref().and_then(|offsets| {
-            if self.storage != FrameStorage::Sparse || offsets.len() != self.active_chunks_len() {
-                return None;
-            }
-            Some(offsets.clone())
-        });
-        let mut active_chunks = self.active_chunks_snapshot();
-        let mut ids = SparseChunkIds::default();
-        for chunk in chunks {
-            if let Some(offsets) = persistent_offsets.as_mut() {
-                let offset = ids
-                    .offset_for_chunk(offsets, &chunk, None)
-                    .ok_or("Sparse frame chunk ID overflow")?;
-                offsets.push(offset);
-            }
-            active_chunks.push(chunk);
-        }
-        self.commit_chunk_state_with_offsets(active_chunks, None, persistent_offsets)?;
-        self.remember_for_append();
-        Ok(start..self.active_chunks_len() as i64)
+        Ok(start..self.append_chunks(chunks?)?)
+    }
+
+    /// Compress blocks to one VL-block chunk with index `idx`.
+    fn compress_vlblocks(&self, idx: usize, blocks: &[&[u8]]) -> Result<ChunkBytes, &'static str> {
+        let cparams = self.chunk_writer().cparams;
+        let cparams = CParams {
+            nchunk: idx as i64,
+            ..cparams
+        };
+        compress::compress_vl_blocks(blocks, &cparams).map(ChunkBytes::from)
     }
 
     /// Compress and append independent variable-length blocks as one VL-block chunk.
     /// Returns the resulting number of chunks, matching the C API.
     pub fn append_vlblocks(&mut self, blocks: &[&[u8]]) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.append_vlblocks(blocks));
-        }
-        self.sync_active_chunks_for_mutation()?;
-        if self.active_chunks_len() != 0 && !self.vlblocks {
+        let _claim = self.begin_write()?;
+        let len = self.nchunks();
+        if len != 0 && !self.has_vlblocks() {
             return Err("Cannot mix regular and VL-block chunks");
         }
-        let mut cparams = self.cparams.clone();
-        cparams.nchunk = self.active_chunks_len() as i64;
-        cparams.schunk = self as *const Self as usize;
-        cparams.b2nd_metalayer = schunk_b2nd_metalayer(self);
-        let chunk = compress::compress_vl_blocks(blocks, &cparams)?;
-        if self.can_append_memory_chunk_fast() {
-            self.append_memory_chunk_fast(chunk)?;
-            return Ok(self.active_chunks_len() as i64);
-        }
-        let (chunk_nbytes, chunk_cbytes, _) = compress::chunk_sizes(&chunk)?;
-        self.nbytes
-            .checked_add(chunk_nbytes as i64)
-            .ok_or("Schunk nbytes overflow")?;
-        self.cbytes
-            .checked_add(chunk_cbytes as i64)
-            .ok_or("Schunk cbytes overflow")?;
-        let mut new = vec![chunk];
-        if self.append_in_place(&mut new, None)? {
-            return Ok(self.active_chunks_len() as i64);
-        }
-        let chunk = new.pop().ok_or("Chunk index out of range")?;
-        let persistent_offsets =
-            self.persistent_offsets_after_insert(self.active_chunks_len(), &chunk);
-        let mut chunks = self.active_chunks_snapshot();
-        chunks.push(chunk);
-        self.commit_chunk_state_with_offsets(chunks, None, persistent_offsets)?;
-        self.remember_for_append();
-        Ok(self.active_chunks_len() as i64)
+        let chunk = self.compress_vlblocks(len as usize, blocks)?;
+        self.append_chunks(vec![chunk])
     }
 
     /// Compress independent variable-length blocks and insert them as one
     /// VL-block chunk at `nchunk`.
     pub fn insert_vlblocks(&mut self, nchunk: i64, blocks: &[&[u8]]) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.insert_vlblocks(nchunk, blocks));
-        }
-        self.sync_active_chunks_for_mutation()?;
-        let active_len = self.active_chunks_len();
-        if active_len != 0 && !self.vlblocks {
+        let _claim = self.begin_write()?;
+        if self.nchunks() != 0 && !self.has_vlblocks() {
             return Err("Cannot mix regular and VL-block chunks");
         }
-        if nchunk < 0 || nchunk as usize > active_len {
-            return Err("Chunk index out of range");
-        }
-        let idx = nchunk as usize;
-        let mut cparams = self.cparams.clone();
-        cparams.nchunk = nchunk;
-        cparams.schunk = self as *const Self as usize;
-        cparams.b2nd_metalayer = schunk_b2nd_metalayer(self);
-        let chunk = compress::compress_vl_blocks(blocks, &cparams)?;
-        let persistent_offsets = self.persistent_offsets_after_insert(idx, &chunk);
-        self.commit_inserted_chunk(idx, chunk, persistent_offsets, false)?;
-        Ok(self.active_chunks_len() as i64)
+        let idx = self.checked_index(nchunk, self.nchunks() + 1)?;
+        let chunk = self.compress_vlblocks(idx, blocks)?;
+        self.insert_one_chunk(idx, chunk)
     }
 
     /// Compress independent variable-length blocks and replace VL-block chunk
     /// `nchunk` with the result.
     pub fn update_vlblocks(&mut self, nchunk: i64, blocks: &[&[u8]]) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.update_vlblocks(nchunk, blocks));
-        }
-        if !self.vlblocks {
+        let _claim = self.begin_write()?;
+        if !self.has_vlblocks() {
             return Err("Schunk does not contain VL-block chunks");
         }
-        if nchunk < 0 || nchunk as usize >= self.active_chunks_len() {
-            return Err("Chunk index out of range");
+        let idx = self.checked_index(nchunk, self.nchunks())?;
+        let chunk = self.compress_vlblocks(idx, blocks)?;
+        self.replace_one_chunk(idx, chunk)
+    }
+
+    fn checked_index(&self, nchunk: i64, end: i64) -> Result<usize, &'static str> {
+        match (0..end).contains(&nchunk) {
+            true => Ok(nchunk as usize),
+            false => Err("Chunk index out of range"),
         }
-        let mut cparams = self.cparams.clone();
-        cparams.nchunk = nchunk;
-        cparams.schunk = self as *const Self as usize;
-        cparams.b2nd_metalayer = schunk_b2nd_metalayer(self);
-        let chunk = compress::compress_vl_blocks(blocks, &cparams)?;
-        let persistent_offsets = self.persistent_offsets_after_update(nchunk as usize, &chunk);
-        self.commit_replaced_chunk(nchunk as usize, chunk, persistent_offsets, false)?;
-        Ok(self.active_chunks_len() as i64)
+    }
+
+    fn insert_one_chunk(&mut self, idx: usize, chunk: ChunkBytes) -> Result<i64, &'static str> {
+        self.apply(ChunkChange {
+            chunksize: self.chunksize_after_insert(idx, &chunk)?,
+            edit: ChunkEdit::insert(idx, [chunk]),
+            ..ChunkChange::default()
+        })?;
+        Ok(self.nchunks())
+    }
+
+    fn replace_one_chunk(&mut self, idx: usize, chunk: ChunkBytes) -> Result<i64, &'static str> {
+        self.replace_checked_chunks(vec![(idx, chunk)])?;
+        Ok(self.nchunks())
+    }
+
+    fn replace_checked_chunks(
+        &mut self,
+        updates: Vec<(usize, ChunkBytes)>,
+    ) -> Result<(), &'static str> {
+        self.apply(ChunkChange {
+            chunksize: self.chunksize_after_updates(&updates)?,
+            edit: ChunkEdit::replace(updates),
+            ..ChunkChange::default()
+        })
     }
 
     /// Compress and insert a data buffer before `nchunk`.
     /// Returns the resulting number of chunks, matching the C API.
     pub fn insert_buffer(&mut self, nchunk: i64, data: &[u8]) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.insert_buffer(nchunk, data));
-        }
-        self.sync_active_chunks_for_mutation()?;
-        if self.vlblocks {
+        let _claim = self.begin_write()?;
+        if self.has_vlblocks() {
             return Err("Cannot mix regular and VL-block chunks");
         }
-        let active_len = self.active_chunks_len();
-        if nchunk < 0 || nchunk as usize > active_len {
-            return Err("Chunk index out of range");
-        }
-
-        let chunk = self.chunk_writer().compress(nchunk as usize, data)?;
-        self.nbytes
-            .checked_add(data.len() as i64)
-            .ok_or("Schunk nbytes overflow")?;
-        self.cbytes
-            .checked_add(chunk.len() as i64)
-            .ok_or("Schunk cbytes overflow")?;
-        let persistent_offsets = self.persistent_offsets_after_insert(nchunk as usize, &chunk);
-        let force_variable_chunksize =
-            self.insert_forces_variable_chunksize(nchunk as usize, &chunk)?;
-        self.commit_inserted_chunk(
-            nchunk as usize,
-            chunk,
-            persistent_offsets,
-            force_variable_chunksize,
-        )?;
-        Ok(self.active_chunks_len() as i64)
+        let idx = self.checked_index(nchunk, self.nchunks() + 1)?;
+        let chunk = self.chunk_writer().compress(idx, data)?;
+        self.insert_one_chunk(idx, chunk.into())
     }
 
     /// Insert an already-compressed chunk before `nchunk`.
@@ -381,24 +201,10 @@ impl Schunk {
     /// The chunk is stored byte-for-byte after validating its Blosc header and
     /// regular/VL-block consistency with the existing super-chunk.
     pub fn insert_chunk(&mut self, nchunk: i64, chunk: &[u8]) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.insert_chunk(nchunk, chunk));
-        }
-        let cbytes = validate_compressed_chunk_for_schunk(self, chunk, None)?;
-        let chunk = &chunk[..cbytes];
-        if nchunk < 0 || nchunk as usize > self.active_chunks_len() {
-            return Err("Chunk index out of range");
-        }
-        let force_variable_chunksize =
-            self.insert_forces_variable_chunksize(nchunk as usize, chunk)?;
-        let persistent_offsets = self.persistent_offsets_after_insert(nchunk as usize, chunk);
-        self.commit_inserted_chunk(
-            nchunk as usize,
-            chunk.to_vec(),
-            persistent_offsets,
-            force_variable_chunksize,
-        )?;
-        Ok(self.active_chunks_len() as i64)
+        let _claim = self.begin_write()?;
+        let cbytes = validate_compressed_chunk_for_schunk(self, chunk, false)?;
+        let idx = self.checked_index(nchunk, self.nchunks() + 1)?;
+        self.insert_one_chunk(idx, chunk[..cbytes].to_vec().into())
     }
 
     /// Insert an already-compressed chunk before `nchunk`, transferring
@@ -406,26 +212,14 @@ impl Schunk {
     pub fn insert_compressed_chunk_owned(
         &mut self,
         nchunk: i64,
-        mut chunk: Vec<u8>,
+        chunk: impl Into<ChunkBytes>,
     ) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.insert_chunk(nchunk, &chunk);
-        }
-        let cbytes = validate_compressed_chunk_for_schunk(self, &chunk, None)?;
-        chunk.truncate(cbytes);
-        if nchunk < 0 || nchunk as usize > self.active_chunks_len() {
-            return Err("Chunk index out of range");
-        }
-        let force_variable_chunksize =
-            self.insert_forces_variable_chunksize(nchunk as usize, &chunk)?;
-        let persistent_offsets = self.persistent_offsets_after_insert(nchunk as usize, &chunk);
-        self.commit_inserted_chunk(
-            nchunk as usize,
-            chunk,
-            persistent_offsets,
-            force_variable_chunksize,
-        )?;
-        Ok(self.active_chunks_len() as i64)
+        let _claim = self.begin_write()?;
+        let chunk = chunk.into();
+        let cbytes = validate_compressed_chunk_for_schunk(self, &chunk, false)?;
+        let chunk = chunk.cut(cbytes);
+        let idx = self.checked_index(nchunk, self.nchunks() + 1)?;
+        self.insert_one_chunk(idx, chunk)
     }
 
     /// C-style `blosc2_schunk_insert_chunk` adapter.
@@ -450,16 +244,14 @@ impl Schunk {
         special: u8,
         chunksize: usize,
     ) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.fill_special(nitems, special, chunksize));
-        }
+        let _claim = self.begin_write()?;
         if nitems == 0 {
             return Ok(0);
         }
-        if self.active_chunks_len() != 0 || self.nbytes != 0 || self.cbytes != 0 {
+        if self.nchunks() != 0 || self.nbytes != 0 || self.cbytes != 0 {
             return Err("Can only fill an empty schunk");
         }
-        if self.vlblocks {
+        if self.has_vlblocks() {
             return Err("Cannot mix regular and VL-block chunks");
         }
         if !matches!(
@@ -494,26 +286,17 @@ impl Schunk {
         if nchunks > i32::MAX as usize {
             return Err("Too many chunks");
         }
-        let mut chunks = Vec::with_capacity(nchunks);
-        for idx in 0..nchunks {
-            let start = idx * chunk_nbytes;
-            let nbytes = (total_nbytes - start).min(chunk_nbytes);
-            let chunk =
-                compress::special_chunk_with_cparams_no_env(special, nbytes, &self.cparams, None)?;
-            chunks.push(chunk);
-        }
-        if self.attached_frame.is_some() {
-            // Like C, a frame keeps the requested size even for one short chunk.
-            self.commit_chunk_state_with_offsets_preserving_chunksize(
-                chunks,
-                None,
-                chunk_nbytes,
-                false,
-            )?;
-            return Ok(self.active_chunks_len() as i64);
-        }
-        self.commit_chunk_state(chunks, Some(chunk_nbytes))?;
-        Ok(self.active_chunks_len() as i64)
+        let chunks = self.special_chunks(special, None, total_nbytes, chunk_nbytes)?;
+        self.apply(ChunkChange {
+            edit: ChunkEdit::insert(0, chunks),
+            chunksize: match self.attached_frame {
+                // Like C, a frame keeps the requested size even for one short chunk.
+                Some(_) => ChunksizeRule::Fixed(chunk_nbytes),
+                None => ChunksizeRule::Derived,
+            },
+            ..ChunkChange::default()
+        })?;
+        Ok(self.nchunks())
     }
 
     /// Fill an empty super-chunk with repeat-value special chunks.
@@ -526,13 +309,11 @@ impl Schunk {
         value: &[u8],
         chunksize: usize,
     ) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.fill_repeatval(nitems, value, chunksize));
-        }
-        if self.active_chunks_len() != 0 || self.nbytes != 0 || self.cbytes != 0 {
+        let _claim = self.begin_write()?;
+        if self.nchunks() != 0 || self.nbytes != 0 || self.cbytes != 0 {
             return Err("Can only fill an empty schunk");
         }
-        if self.vlblocks {
+        if self.has_vlblocks() {
             return Err("Cannot mix regular and VL-block chunks");
         }
         let typesize = usize::try_from(self.cparams.typesize).map_err(|_| "Invalid typesize")?;
@@ -556,92 +337,60 @@ impl Schunk {
         {
             return Err("Invalid chunksize");
         }
-        let nchunks = if total_nbytes == 0 {
-            0
-        } else {
-            total_nbytes.div_ceil(chunk_nbytes)
+        let chunks = self.special_chunks(
+            BLOSC2_SPECIAL_VALUE,
+            Some(value),
+            total_nbytes,
+            chunk_nbytes,
+        )?;
+        self.apply(ChunkChange {
+            edit: ChunkEdit::insert(0, chunks),
+            chunksize: ChunksizeRule::DerivedOr(chunk_nbytes),
+            ..ChunkChange::default()
+        })?;
+        Ok(self.nchunks())
+    }
+
+    /// Special chunks for `nbytes` bytes. Those of the full size share their bytes.
+    fn special_chunks(
+        &self,
+        special: u8,
+        value: Option<&[u8]>,
+        nbytes: usize,
+        chunk_nbytes: usize,
+    ) -> Result<Vec<ChunkBytes>, &'static str> {
+        let chunk = |nbytes| {
+            compress::special_chunk_with_cparams_no_env(special, nbytes, &self.cparams, value)
+                .map(ChunkBytes::from)
         };
-        let mut chunks = Vec::with_capacity(nchunks);
-        for idx in 0..nchunks {
-            let start = idx * chunk_nbytes;
-            let nbytes = (total_nbytes - start).min(chunk_nbytes);
-            chunks.push(compress::special_chunk_with_cparams_no_env(
-                BLOSC2_SPECIAL_VALUE,
-                nbytes,
-                &self.cparams,
-                Some(value),
-            )?);
+        if nbytes == 0 {
+            return Ok(Vec::new());
         }
-        self.commit_chunk_state(chunks, Some(chunk_nbytes))?;
-        Ok(self.active_chunks_len() as i64)
+        let mut chunks = Vec::with_capacity(nbytes.div_ceil(chunk_nbytes));
+        if nbytes >= chunk_nbytes {
+            chunks.resize(nbytes / chunk_nbytes, chunk(chunk_nbytes)?);
+        }
+        if !nbytes.is_multiple_of(chunk_nbytes) {
+            chunks.push(chunk(nbytes % chunk_nbytes)?);
+        }
+        Ok(chunks)
     }
 
     /// Delete a chunk and return the resulting number of chunks, matching the C API.
     pub fn delete_chunk(&mut self, nchunk: i64) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.delete_chunk(nchunk));
-        }
-        if nchunk < 0 || nchunk as usize >= self.active_chunks_len() {
-            return Err("Chunk index out of range");
-        }
-        let idx = nchunk as usize;
-        let old_chunksize = self.chunksize;
-        let old_variable_chunks = self.variable_chunks;
-        let persistent_offsets = self.persistent_offsets_after_delete(idx);
+        let _claim = self.begin_write()?;
+        self.delete_claimed_chunk(nchunk)
+    }
 
-        if self.has_only_own_chunks() && persistent_offsets.is_none() {
-            if let Some(size) = self.known_layout() {
-                let is_last = idx + 1 == self.chunks.len();
-                if let Some(old) = self.sizes_in_layout(&self.chunks[idx], size, is_last) {
-                    self.chunks.remove(idx);
-                    self.set_totals((self.nbytes - old.0, self.cbytes - old.1));
-                    self.layout_changes += 1;
-                    return Ok(self.active_chunks_len() as i64);
-                }
-            }
-            // The other chunks are moved, not copied.
-            let mut chunks = std::mem::take(&mut self.chunks);
-            let removed = chunks.remove(idx);
-            let keep_chunksize = |staged: &mut Self| {
-                staged.chunksize = old_chunksize;
-                staged.variable_chunks = !staged.chunks.is_empty() && old_variable_chunks;
-            };
-            if let Err((err, mut chunks)) = self.commit_own_chunks(chunks, keep_chunksize) {
-                chunks.insert(idx, removed);
-                self.chunks = chunks;
-                return Err(err);
-            }
-            return Ok(self.active_chunks_len() as i64);
-        }
-
-        let mut chunks = self.active_chunks_snapshot();
-        chunks.remove(idx);
-        // A frame without data has no offsets chunk, so it cannot keep the
-        // payload of deleted chunks either and has to be rewritten instead.
-        let has_data = chunks
-            .iter()
-            .any(|chunk| compress::chunk_sizes(chunk).map_or(true, |(nbytes, _, _)| nbytes != 0));
-        if has_data
-            && self.attached_frame.as_ref().is_some_and(|attached| {
-                attached.storage == FrameStorage::Contiguous
-                    && self
-                        .frame_offsets
-                        .as_ref()
-                        .is_some_and(|offsets| offsets.len() == chunks.len() + 1)
-            })
-        {
-            match self.commit_attached_contiguous_delete_preserving_data(idx, chunks)? {
-                None => return Ok(self.active_chunks_len() as i64),
-                Some(unsaved) => chunks = unsaved,
-            }
-        }
-        self.commit_chunk_state_with_offsets_preserving_chunksize(
-            chunks,
-            persistent_offsets,
-            old_chunksize,
-            old_variable_chunks,
-        )?;
-        Ok(self.active_chunks_len() as i64)
+    fn delete_claimed_chunk(&mut self, nchunk: i64) -> Result<i64, &'static str> {
+        let idx = self.checked_index(nchunk, self.nchunks())?;
+        self.apply(ChunkChange {
+            edit: ChunkEdit::delete(idx),
+            chunksize: ChunksizeRule::Keep,
+            keeps_deleted_data: true,
+            ..ChunkChange::default()
+        })?;
+        Ok(self.nchunks())
     }
 
     /// C-style `blosc2_schunk_delete_chunk` adapter.
@@ -658,33 +407,22 @@ impl Schunk {
 
     /// Delete a chunk and return its decompressed data.
     pub fn delete_chunk_data(&mut self, nchunk: i64) -> Result<Vec<u8>, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.delete_chunk_data(nchunk));
-        }
-        let idx = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
+        let _claim = self.begin_write()?;
+        let idx = self.checked_index(nchunk, self.nchunks())?;
         let data = self.decompress_unmasked(idx)?;
-        self.delete_chunk(nchunk)?;
+        self.delete_claimed_chunk(nchunk)?;
         Ok(data)
     }
 
     /// Replace a chunk with newly compressed data.
     pub fn update_chunk(&mut self, nchunk: i64, data: &[u8]) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.update_chunk(nchunk, data));
-        }
-        if self.vlblocks {
+        let _claim = self.begin_write()?;
+        if self.has_vlblocks() {
             return Err("Cannot update a VL-block schunk with regular chunks");
         }
-        if nchunk < 0 || nchunk as usize >= self.active_chunks_len() {
-            return Err("Chunk index out of range");
-        }
-
-        let idx = nchunk as usize;
-        let chunk = self.chunk_writer().compress(nchunk as usize, data)?;
-        let force_variable_chunksize = self.update_forces_variable_chunksize(idx, &chunk)?;
-        let persistent_offsets = self.persistent_offsets_after_update(idx, &chunk);
-        self.commit_replaced_chunk(idx, chunk, persistent_offsets, force_variable_chunksize)?;
-        Ok(self.active_chunks_len() as i64)
+        let idx = self.checked_index(nchunk, self.nchunks())?;
+        let chunk = self.chunk_writer().compress(idx, data)?;
+        self.replace_one_chunk(idx, chunk.into())
     }
 
     /// Compressor for chunks of this schunk, which must not be moved meanwhile.
@@ -709,211 +447,86 @@ impl Schunk {
     /// An error leaves the chunks and the frame as they were.
     pub(crate) fn replace_chunks(
         &mut self,
-        updates: Vec<(usize, Vec<u8>)>,
+        updates: Vec<(usize, ChunkBytes)>,
     ) -> Result<(), &'static str> {
-        if self.vlblocks {
+        if self.has_vlblocks() {
             return Err("Cannot update a VL-block schunk with regular chunks");
         }
-        if updates.iter().any(|(idx, _)| *idx >= self.chunks.len()) {
-            return Err("Chunk index out of range");
-        }
-        if let Some((nbytes, cbytes)) =
-            self.totals_after_tail_change(&[], &None, &[], &[], &updates)?
-        {
-            for (idx, chunk) in updates {
-                self.chunks[idx] = chunk;
-            }
-            self.nbytes = nbytes;
-            self.cbytes = cbytes;
-            self.attached_frame_len = None;
-            return Ok(());
-        }
-        let mut offsets = match self.storage {
-            FrameStorage::Sparse => self.frame_offsets.clone(),
-            FrameStorage::Contiguous => None,
-        };
-        let mut force_variable_chunksize = false;
-        let mut ids = SparseChunkIds::default();
-        for (idx, chunk) in &updates {
-            force_variable_chunksize |= self.update_forces_variable_chunksize(*idx, chunk)?;
-            offsets = offsets.and_then(|mut offsets| {
-                let old = *offsets.get(*idx)?;
-                offsets[*idx] = ids.offset_for_chunk(&offsets, chunk, Some(old))?;
-                Some(offsets)
-            });
-        }
-        self.commit_replaced_chunks(updates, offsets, force_variable_chunksize)
+        self.replace_checked_chunks(sorted_by_index(updates))
     }
 
     /// Delete the chunks `deleted`, append `appended`, insert zero chunks so that
     /// they end up at the indexes `fresh`, then store the `replaced` chunks and
     /// the b2nd metalayer. Index lists are sorted; `fresh` and `replaced` count
-    /// in the new order. All of it is one commit, or nothing when it fails.
+    /// in the new order. All of it is one change, or nothing when it fails.
     pub(crate) fn rearrange_chunks(
         &mut self,
         deleted: &[usize],
         appended: Option<Vec<u8>>,
         fresh: &[usize],
         zero_nbytes: usize,
-        replaced: Vec<(usize, Vec<u8>)>,
+        replaced: Vec<(usize, ChunkBytes)>,
         b2nd: &[u8],
     ) -> Result<(), &'static str> {
-        let old_len = self.active_chunks_len();
-        let new_len = (old_len + usize::from(appended.is_some()) + fresh.len())
-            .checked_sub(deleted.len())
-            .ok_or("Chunk index out of range")?;
-        if deleted.last().is_some_and(|&idx| idx >= old_len)
-            || fresh.last().is_some_and(|&idx| idx >= new_len)
-            || replaced.iter().any(|&(idx, _)| idx >= new_len)
-        {
-            return Err("Chunk index out of range");
+        const OUT_OF_RANGE: &str = "Chunk index out of range";
+        let old_len = self.nchunks() as usize;
+        let kept_len = old_len.checked_sub(deleted.len()).ok_or(OUT_OF_RANGE)?;
+        if deleted.last().is_some_and(|&idx| idx >= old_len) {
+            return Err(OUT_OF_RANGE);
         }
         let layout_changed = !deleted.is_empty() || appended.is_some() || !fresh.is_empty();
-        if self.vlblocks && (layout_changed || !replaced.is_empty()) {
+        if self.has_vlblocks() && (layout_changed || !replaced.is_empty()) {
             return Err("Cannot mix regular and VL-block chunks");
         }
-        if self.view_parent_frame.is_some() {
+        if self.is_view_of_attached_frame() {
             return Err("Cannot add or remove chunks through a view of a file-backed array");
         }
         let metalayers = self.metalayers_with_b2nd(b2nd)?;
-        // Another shape makes views wrong even if the chunks stay: they would clear
-        // the items that they take for padding.
-        let shape_changed = self.metalayer("b2nd") != Some(b2nd);
-        let layout_changes = self.layout_changes + u64::from(layout_changed || shape_changed);
-        let zero = match fresh.is_empty() {
-            true => Vec::new(),
-            false => {
+
+        let mut inserted: Vec<(usize, ChunkBytes)> = Vec::new();
+        if !fresh.is_empty() {
+            let zero =
                 synthetic_special_chunk_for_params(BLOSC2_SPECIAL_ZERO, zero_nbytes, &self.cparams)
-                    .map_err(|_| "Invalid special zero chunk")?
-            }
-        };
-
-        if let Some((nbytes, cbytes)) =
-            self.totals_after_tail_change(deleted, &appended, fresh, &zero, &replaced)?
-        {
-            if old_len == 0 || self.regular_nbytes != self.chunksize {
-                self.regular_nbytes = if old_len == 0 { self.chunksize } else { 0 };
-            }
-            let tail_fresh: Vec<_> = fresh.iter().map(|&idx| idx - old_len).collect();
-            let tail = appended.into_iter().collect();
-            self.chunks
-                .extend(with_inserted(tail, &tail_fresh, || zero.clone()));
-            for (idx, chunk) in replaced {
-                self.chunks[idx] = chunk;
-            }
-            self.nbytes = nbytes;
-            self.cbytes = cbytes;
-            self.attached_frame_len = None;
-            self.counted_chunks = self.chunks.len();
-            self.metalayers = metalayers;
-            self.layout_changes = layout_changes;
-            return Ok(());
+                    .map_err(|_| "Invalid special zero chunk")?;
+            let zero = ChunkBytes::from(zero);
+            inserted.extend(fresh.iter().map(|&idx| (idx, zero.clone())));
         }
-
-        let only_appends = deleted.is_empty()
-            && fresh.iter().all(|&idx| idx >= old_len)
-            && replaced.iter().all(|&(idx, _)| idx >= old_len);
-        if only_appends && self.append_state.is_some() {
-            let fresh: Vec<_> = fresh.iter().map(|&idx| idx - old_len).collect();
-            let appended = appended.iter().cloned().collect();
-            let mut new = with_inserted(appended, &fresh, || zero.clone());
-            for (idx, chunk) in &replaced {
-                new[*idx - old_len] = chunk.clone();
+        if let Some(chunk) = appended {
+            // It follows the chunks that stay.
+            let mut at = 0;
+            while inserted
+                .get(at)
+                .is_some_and(|&(idx, _)| idx <= kept_len + at)
+            {
+                at += 1;
             }
-            let metadata = (
-                metalayers.clone(),
+            inserted.insert(at, (kept_len + at, chunk.into()));
+        }
+        let mut replaced_old = Vec::with_capacity(replaced.len());
+        for (idx, chunk) in sorted_by_index(replaced) {
+            match inserted.binary_search_by_key(&idx, |&(idx, _)| idx) {
+                Ok(at) => inserted[at].1 = chunk,
+                Err(before) => {
+                    replaced_old.push((index_before_deletion(deleted, idx - before), chunk));
+                }
+            }
+        }
+        self.apply(ChunkChange {
+            edit: ChunkEdit {
+                replaced: replaced_old,
+                deleted: deleted.to_vec(),
+                inserted,
+                order: None,
+            },
+            chunksize: ChunksizeRule::Derived,
+            is_new_shape: self.metalayer("b2nd") != Some(b2nd),
+            metadata: Some((
+                metalayers,
                 self.vlmetalayers.clone(),
                 self.encoded_vlmetalayers(),
-            );
-            if self.append_in_place(&mut new, Some(metadata))? {
-                self.layout_changes = layout_changes;
-                return Ok(());
-            }
-        }
-
-        // Sparse frames keep the files of the chunks that stay.
-        let offsets = self
-            .frame_offsets
-            .as_ref()
-            .filter(|offsets| self.storage == FrameStorage::Sparse && offsets.len() == old_len)
-            .and_then(|old| {
-                let mut offsets = without_indexes(old.clone(), deleted);
-                let mut ids = SparseChunkIds::default();
-                if let Some(chunk) = &appended {
-                    offsets.push(ids.offset_for_chunk(&offsets, chunk, None)?);
-                }
-                if !fresh.is_empty() {
-                    let zero = ids.offset_for_chunk(&offsets, &zero, None)?;
-                    offsets = with_inserted(offsets, fresh, || zero);
-                }
-                for (idx, chunk) in &replaced {
-                    let old = offsets[*idx];
-                    offsets[*idx] = ids.offset_for_chunk(&offsets, chunk, Some(old))?;
-                }
-                Some(offsets)
-            });
-
-        if let Some(totals) =
-            self.totals_after_rearranging(deleted, &appended, fresh, &zero, &replaced)
-        {
-            let mut chunks = without_indexes(std::mem::take(&mut self.chunks), deleted);
-            chunks.extend(appended);
-            self.chunks = with_inserted(chunks, fresh, || zero.clone());
-            for (idx, chunk) in replaced {
-                self.chunks[idx] = chunk;
-            }
-            self.set_totals(totals);
-            self.set_known_chunksize(false);
-            self.metalayers = metalayers;
-            self.layout_changes = layout_changes;
-            return Ok(());
-        }
-
-        // In memory the chunks are moved, not copied. Damaged ones, the only
-        // reason for an error from there on, are found before.
-        let in_memory = self.attached_frame.is_none();
-        let chunks = if in_memory {
-            let mut nbytes = 0i64;
-            for chunk in self.chunks.iter().chain(&appended) {
-                ChunkHeader::read(chunk)?;
-                nbytes = nbytes
-                    .checked_add(compress::chunk_sizes(chunk)?.0 as i64)
-                    .ok_or("Schunk nbytes overflow")?;
-            }
-            i64::try_from(zero_nbytes)
-                .ok()
-                .and_then(|zero| zero.checked_mul(fresh.len() as i64))
-                .and_then(|fresh| fresh.checked_add(nbytes))
-                .ok_or("Schunk nbytes overflow")?;
-            std::mem::take(&mut self.chunks)
-        } else {
-            self.active_chunks_snapshot()
-        };
-        let mut chunks = without_indexes(chunks, deleted);
-        chunks.extend(appended);
-        let mut chunks = with_inserted(chunks, fresh, || zero.clone());
-        for (idx, chunk) in replaced {
-            chunks[idx] = chunk;
-        }
-
-        let mut staged = self.detached_with_chunks(chunks);
-        staged.metalayers = metalayers;
-        staged.attached_frame = self.attached_frame.clone();
-        staged.recompute_metadata_from_current_chunks()?;
-        if staged.chunks.is_empty() {
-            staged.chunksize = self.chunksize;
-        }
-        staged.frame_offsets =
-            offsets.and_then(|offsets| frame::normalized_sparse_offsets(&staged, &offsets));
-        staged.persist_attached_frame(self.append_state.as_ref())?;
-
-        self.metalayers = std::mem::take(&mut staged.metalayers);
-        self.adopt_staged_chunk_state(staged);
-        self.layout_changes = layout_changes;
-        if only_appends {
-            self.remember_for_append();
-        }
-        Ok(())
+            )),
+            keeps_deleted_data: false,
+        })
     }
 
     /// Replace a chunk with an already-compressed chunk.
@@ -925,26 +538,19 @@ impl Schunk {
         nchunk: i64,
         chunk: &[u8],
     ) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.replace_compressed_chunk(nchunk, chunk));
-        }
-        let cbytes = validate_compressed_chunk_bytes(chunk)?;
-        if nchunk < 0 || nchunk as usize >= self.active_chunks_len() {
-            return Err("Chunk index out of range");
-        }
-        let cbytes = validate_compressed_chunk_for_schunk(self, chunk, Some(nchunk as usize))
-            .map(|checked_cbytes| checked_cbytes.min(cbytes))?;
-        let chunk = &chunk[..cbytes];
-        let force_variable_chunksize =
-            self.update_forces_variable_chunksize(nchunk as usize, chunk)?;
-        let persistent_offsets = self.persistent_offsets_after_update(nchunk as usize, chunk);
-        self.commit_replaced_chunk(
-            nchunk as usize,
-            chunk.to_vec(),
-            persistent_offsets,
-            force_variable_chunksize,
-        )?;
-        Ok(self.active_chunks_len() as i64)
+        let _claim = self.begin_write()?;
+        let (idx, cbytes) = self.check_replacement(nchunk, chunk)?;
+        self.replace_one_chunk(idx, chunk[..cbytes].to_vec().into())
+    }
+
+    /// Index and compressed size of a chunk that replaces another one.
+    fn check_replacement(&self, nchunk: i64, chunk: &[u8]) -> Result<(usize, usize), &'static str> {
+        validate_compressed_chunk_bytes(chunk)?;
+        let idx = self.checked_index(nchunk, self.nchunks())?;
+        Ok((
+            idx,
+            validate_compressed_chunk_for_schunk(self, chunk, true)?,
+        ))
     }
 
     /// Replace a chunk with an already-compressed chunk, transferring ownership
@@ -952,28 +558,12 @@ impl Schunk {
     pub fn replace_compressed_chunk_owned(
         &mut self,
         nchunk: i64,
-        mut chunk: Vec<u8>,
+        chunk: impl Into<ChunkBytes>,
     ) -> Result<i64, &'static str> {
-        if self.has_shared_chunks() {
-            return self.replace_compressed_chunk(nchunk, &chunk);
-        }
-        let cbytes = validate_compressed_chunk_bytes(&chunk)?;
-        if nchunk < 0 || nchunk as usize >= self.active_chunks_len() {
-            return Err("Chunk index out of range");
-        }
-        let cbytes = validate_compressed_chunk_for_schunk(self, &chunk, Some(nchunk as usize))
-            .map(|checked_cbytes| checked_cbytes.min(cbytes))?;
-        chunk.truncate(cbytes);
-        let force_variable_chunksize =
-            self.update_forces_variable_chunksize(nchunk as usize, &chunk)?;
-        let persistent_offsets = self.persistent_offsets_after_update(nchunk as usize, &chunk);
-        self.commit_replaced_chunk(
-            nchunk as usize,
-            chunk,
-            persistent_offsets,
-            force_variable_chunksize,
-        )?;
-        Ok(self.active_chunks_len() as i64)
+        let _claim = self.begin_write()?;
+        let chunk = chunk.into();
+        let (idx, cbytes) = self.check_replacement(nchunk, &chunk)?;
+        self.replace_one_chunk(idx, chunk.cut(cbytes))
     }
 
     /// C-style `blosc2_schunk_update_chunk` adapter.
@@ -999,16 +589,14 @@ impl Schunk {
     /// The replacement length defines the slice length; chunk boundaries and
     /// uncompressed chunk sizes are preserved.
     pub fn set_slice(&mut self, start: usize, data: &[u8]) -> Result<(), &'static str> {
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.set_slice(start, data));
-        }
-        let chunks = self.chunk_snapshot(None)?;
+        let _claim = self.begin_write()?;
+        let chunks = self.chunk_snapshot()?;
         let slice = chunks.locate_slice(start, data.len())?;
         let end = slice.end;
         if data.is_empty() {
             return Ok(());
         }
-        if self.vlblocks {
+        if self.has_vlblocks() {
             return Err("Cannot set byte slices on VL-block chunks");
         }
 
@@ -1039,11 +627,11 @@ impl Schunk {
                     &writer.cparams,
                     writer.decode_user_data,
                 )? {
-                    replacements.push((idx, chunk));
+                    replacements.push((idx, ChunkBytes::from(chunk)));
                 } else {
                     let mut chunk_data = reader.read(idx)?;
                     chunk_data[local_start..local_end].copy_from_slice(replacement);
-                    replacements.push((idx, writer.compress(idx, &chunk_data)?));
+                    replacements.push((idx, writer.compress(idx, &chunk_data)?.into()));
                 }
             }
             if chunk_end >= end {
@@ -1056,22 +644,12 @@ impl Schunk {
             return Err("Slice range out of bounds");
         }
 
-        let mut persistent_offsets = self.frame_offsets.as_ref().and_then(|offsets| {
-            if self.storage != FrameStorage::Sparse || offsets.len() != chunks.len() {
-                return None;
-            }
-            Some(offsets.clone())
-        });
-        if let Some(offsets) = persistent_offsets.as_mut() {
-            let mut ids = SparseChunkIds::default();
-            for (idx, chunk) in &replacements {
-                let old_offset = offsets[*idx];
-                offsets[*idx] = ids
-                    .offset_for_chunk(offsets, chunk, Some(old_offset))
-                    .ok_or("Sparse frame chunk ID overflow")?;
-            }
-        }
-        self.commit_replaced_chunks(replacements, persistent_offsets, false)
+        // Else the table of the chunks would be copied.
+        drop(chunks);
+        self.apply(ChunkChange {
+            edit: ChunkEdit::replace(replacements),
+            ..ChunkChange::default()
+        })
     }
 
     /// Overwrite an item slice `[start, stop)` using `self.cparams.typesize`.
@@ -1094,46 +672,13 @@ impl Schunk {
         if self.is_view_of_attached_frame() {
             return Err("Cannot reorder chunks through a view of a file-backed array");
         }
-        if self.has_shared_chunks() {
-            return self.mutate_shared(|schunk| schunk.reorder_chunks(order));
-        }
-        if order.len() != self.chunks.len() {
-            return Err("Invalid chunk permutation");
-        }
-        let mut seen = vec![false; order.len()];
-        for &idx in order {
-            let seen = usize::try_from(idx).ok().and_then(|idx| seen.get_mut(idx));
-            if seen.is_none_or(|seen| std::mem::replace(seen, true)) {
-                return Err("Invalid chunk permutation");
-            }
-        }
-
-        // The chunks are moved, not copied. Only a damaged one can give an error from here on.
-        let reorder = |mut chunks: Vec<Vec<u8>>| -> Vec<_> {
-            let take = |&idx: &i64| std::mem::take(&mut chunks[idx as usize]);
-            order.iter().map(take).collect()
-        };
-        let persistent_offsets = self.persistent_offsets_after_reorder(order);
-        if !self.has_only_own_chunks() || persistent_offsets.is_some() {
-            let reordered = reorder(self.active_chunks_snapshot());
-            self.commit_chunk_state_with_offsets(reordered, None, persistent_offsets)?;
-            self.layout_changes += 1;
-            return Ok(());
-        }
-        // This also counts chunks that were edited directly.
-        let reordered = reorder(std::mem::take(&mut self.chunks));
-        let mut staged = self.detached_with_chunks(reordered);
-        staged.storage = self.storage;
-        if let Err(err) = staged.recompute_metadata_from_current_chunks() {
-            self.chunks = vec![Vec::new(); order.len()];
-            for (&idx, chunk) in order.iter().zip(staged.chunks) {
-                self.chunks[idx as usize] = chunk;
-            }
-            return Err(err);
-        }
-        self.adopt_staged_chunk_state(staged);
-        self.layout_changes += 1;
-        Ok(())
+        let _claim = self.begin_write()?;
+        let order: Result<Vec<_>, _> = order.iter().map(|&idx| usize::try_from(idx)).collect();
+        let order = order.map_err(|_| "Invalid chunk permutation")?;
+        self.apply(ChunkChange {
+            edit: ChunkEdit::reorder(order),
+            ..ChunkChange::default()
+        })
     }
 
     /// C-style `blosc2_schunk_reorder_offsets` adapter.
@@ -1142,6 +687,12 @@ impl Schunk {
             .map(|()| BLOSC2_ERROR_SUCCESS)
             .unwrap_or_else(schunk_error_code)
     }
+}
+
+/// As a [`ChunkEdit`] has them.
+fn sorted_by_index(mut chunks: Vec<(usize, ChunkBytes)>) -> Vec<(usize, ChunkBytes)> {
+    chunks.sort_by_key(|&(idx, _)| idx);
+    chunks
 }
 
 #[cfg(test)]
@@ -1685,20 +1236,22 @@ mod tests {
         let data: Vec<u8> = (0..512u32).flat_map(|i| i.to_le_bytes()).collect();
         schunk.append_buffer(&data).unwrap();
 
-        let header = ChunkHeader::read(&schunk.chunks[0]).unwrap();
+        let header = ChunkHeader::read(&schunk.stored_chunks()[0]).unwrap();
         let block2_bstart_pos = header.header_len() + 2 * 4;
         let block2_start = i32::from_le_bytes(
-            schunk.chunks[0][block2_bstart_pos..block2_bstart_pos + 4]
+            schunk.stored_chunks()[0][block2_bstart_pos..block2_bstart_pos + 4]
                 .try_into()
                 .unwrap(),
         ) as usize;
-        schunk.chunks[0][block2_start..block2_start + 4].copy_from_slice(&i32::MAX.to_le_bytes());
+        schunk.damage_chunk(0, |bytes| {
+            bytes[block2_start..block2_start + 4].copy_from_slice(&i32::MAX.to_le_bytes());
+        });
         assert!(schunk.decompress_all().is_err());
 
         let replacement = vec![0xa5u8; 128];
         schunk.set_slice(0, &replacement).unwrap();
         assert_eq!(
-            compress::get_items(&schunk.chunks[0], 0, 128 / 4).unwrap(),
+            compress::get_items(&schunk.stored_chunks()[0], 0, 128 / 4).unwrap(),
             replacement
         );
         assert!(schunk.decompress_all().is_err());
@@ -1719,20 +1272,22 @@ mod tests {
         let data: Vec<u8> = (0..512u32).flat_map(|i| i.to_le_bytes()).collect();
         schunk.append_buffer(&data).unwrap();
 
-        let header = ChunkHeader::read(&schunk.chunks[0]).unwrap();
+        let header = ChunkHeader::read(&schunk.stored_chunks()[0]).unwrap();
         let block2_bstart_pos = header.header_len() + 2 * 4;
         let block2_start = i32::from_le_bytes(
-            schunk.chunks[0][block2_bstart_pos..block2_bstart_pos + 4]
+            schunk.stored_chunks()[0][block2_bstart_pos..block2_bstart_pos + 4]
                 .try_into()
                 .unwrap(),
         ) as usize;
-        schunk.chunks[0][block2_start..block2_start + 4].copy_from_slice(&i32::MAX.to_le_bytes());
+        schunk.damage_chunk(0, |bytes| {
+            bytes[block2_start..block2_start + 4].copy_from_slice(&i32::MAX.to_le_bytes());
+        });
         assert!(schunk.decompress_all().is_err());
 
         let replacement = vec![0x3cu8; 32];
         schunk.set_slice(16, &replacement).unwrap();
         assert_eq!(
-            compress::get_items(&schunk.chunks[0], 4, 8).unwrap(),
+            compress::get_items(&schunk.stored_chunks()[0], 4, 8).unwrap(),
             replacement
         );
         assert!(schunk.decompress_all().is_err());
@@ -1970,7 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn test_schunk_append_rejects_overflowed_totals() {
+    fn test_edited_totals_do_not_count() {
         let cparams = CParams {
             compcode: BLOSC_LZ4,
             clevel: 5,
@@ -1980,18 +1535,14 @@ mod tests {
             ..Default::default()
         };
         let mut schunk = Schunk::new(cparams, DParams::default());
-        schunk.nbytes = i64::MAX;
-
-        assert!(schunk.append_buffer(&[1, 2, 3, 4]).is_err());
-        assert_eq!(schunk.chunksize, 0);
-        assert!(schunk.chunks.is_empty());
-
-        schunk.nbytes = 0;
-        schunk.cbytes = i64::MAX;
-        assert!(schunk.append_buffer(&[1, 2, 3, 4]).is_err());
-        assert_eq!(schunk.nbytes, 0);
-        assert_eq!(schunk.chunksize, 0);
-        assert!(schunk.chunks.is_empty());
+        // The fields are public, but the schunk knows better.
+        for value in [i64::MAX, -1, 0] {
+            (schunk.nbytes, schunk.cbytes) = (value, value);
+            schunk.append_buffer(&[1, 2, 3, 4]).unwrap();
+            assert_eq!(schunk.nbytes, 4 * schunk.nchunks());
+            let cbytes: usize = schunk.stored_chunks().iter().map(|c| c.len()).sum();
+            assert_eq!(schunk.cbytes, cbytes as i64);
+        }
     }
 
     #[test]
@@ -2168,7 +1719,7 @@ mod tests {
         let mut stream =
             frame::FixedFrameStreamWriter::new(&template, std::io::Cursor::new(Vec::new()))
                 .unwrap();
-        for chunk in &schunk.chunks {
+        for chunk in &schunk.stored_chunks() {
             stream.append_compressed_chunk(chunk).unwrap();
         }
         let streamed = dir.path().join("tail-stream.b2frame");
@@ -2191,7 +1742,7 @@ mod tests {
         let regular = |len| {
             let mut schunk = schunk_with_typesize(1);
             schunk.append_buffer(&mixed_data(len)).unwrap();
-            schunk.chunks.remove(0)
+            schunk.chunk(0).unwrap().into_vec()
         };
         let vl = compress::compress_vl_blocks(&[b"one", b"three"], &CParams::default()).unwrap();
         for (chunks, other) in [
@@ -2203,7 +1754,7 @@ mod tests {
         ] {
             let mut schunk = schunk_with_typesize(1);
             schunk.append_chunk(&chunks[0]).unwrap();
-            let first = schunk.chunks[0].as_ptr();
+            let first = schunk.stored_chunks()[0].as_ptr();
             schunk
                 .append_compressed_chunk_owned(chunks[1].clone())
                 .unwrap();
@@ -2217,13 +1768,11 @@ mod tests {
                 schunk.append_chunk(other),
                 Err("Cannot mix regular and VL-block chunks")
             );
-            assert_eq!(schunk.chunks[0].as_ptr(), first);
-            assert_eq!(schunk.chunks, chunks);
+            assert_eq!(schunk.stored_chunks()[0].as_ptr(), first);
+            assert_eq!(schunk.stored_chunks(), chunks);
 
             let mut staged = schunk_with_typesize(1);
             for chunk in &chunks {
-                // Known frame offsets rule out the short way.
-                staged.frame_offsets = Some(Vec::new());
                 staged.append_chunk(chunk).unwrap();
             }
             for schunk in [
@@ -2232,22 +1781,13 @@ mod tests {
                     .copy_schunk_with_params(schunk.cparams.clone(), schunk.dparams.clone())
                     .unwrap(),
             ] {
-                assert_eq!(schunk.chunks, staged.chunks);
+                assert_eq!(schunk.stored_chunks(), staged.stored_chunks());
                 assert_eq!(schunk.nbytes, staged.nbytes);
                 assert_eq!(schunk.cbytes, staged.cbytes);
                 assert_eq!(schunk.chunksize, staged.chunksize);
                 assert_eq!(schunk.variable_chunks, staged.variable_chunks);
-                assert_eq!(schunk.vlblocks, staged.vlblocks);
+                assert_eq!(schunk.has_vlblocks(), staged.has_vlblocks());
             }
-
-            // Chunks put in place directly are still counted.
-            let mut edited = schunk_with_typesize(1);
-            edited.chunks.push(chunks[0].clone());
-            edited.append_chunk(&chunks[1]).unwrap();
-            assert_eq!(
-                edited.nbytes as usize,
-                edited.decompress_all().unwrap().len()
-            );
         }
     }
 
@@ -2281,5 +1821,178 @@ mod tests {
         ] {
             assert_eq!(err.unwrap(), "Invalid frame: invalid chunk header");
         }
+    }
+
+    const CHUNKSIZE: usize = 800;
+    const MANY: usize = 50;
+
+    /// Bytes cut into VL blocks.
+    fn vl_blocks(data: &[u8]) -> Vec<&[u8]> {
+        data.chunks(data.len().div_ceil(3)).collect()
+    }
+
+    /// A schunk of [`MANY`] chunks where all but those in `keep` are damaged. What looks at
+    /// the others fails.
+    fn damaged_except(vl: bool, keep: &[usize]) -> (Schunk, Vec<*const u8>) {
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        for idx in 0..MANY {
+            let data = vec![idx as u8; CHUNKSIZE];
+            match vl {
+                true => schunk.append_vlblocks(&vl_blocks(&data)).unwrap(),
+                false => schunk.append_buffer(&data).unwrap(),
+            };
+        }
+        for idx in (0..MANY).filter(|idx| !keep.contains(idx)) {
+            schunk.damage_chunk(idx, |bytes| bytes.truncate(3));
+        }
+        let chunks = schunk.stored_chunks();
+        let places = chunks.iter().map(|chunk| chunk.as_ptr()).collect();
+        (schunk, places)
+    }
+
+    #[test]
+    fn small_changes_do_not_look_at_or_copy_other_chunks() {
+        let last = MANY - 1;
+        let data = vec![7u8; CHUNKSIZE];
+        let one_less = -(CHUNKSIZE as i64);
+        let one_more = CHUNKSIZE as i64;
+        for vl in [false, true] {
+            let mut other = Schunk::new(CParams::default(), DParams::default());
+            match vl {
+                true => other.append_vlblocks(&vl_blocks(&data)).unwrap(),
+                false => other.append_buffer(&data).unwrap(),
+            };
+            let chunk = &other.chunk(0).unwrap();
+            let blocks = &vl_blocks(&data)[..];
+            let buffers = [&data[..]; 3];
+            let change = |schunk: &mut Schunk, name: &str| match name {
+                "replace" => schunk.replace_compressed_chunk(20, chunk),
+                "insert" => schunk.insert_chunk(20, chunk),
+                "delete" => schunk.delete_chunk(20),
+                "delete last" => schunk.delete_chunk(last as i64),
+                "append" => schunk.append_chunk(chunk),
+                "update" if vl => schunk.update_vlblocks(20, blocks),
+                "update" => schunk.update_chunk(20, &data),
+                "insert buffer" if vl => schunk.insert_vlblocks(20, blocks),
+                "insert buffer" => schunk.insert_buffer(20, &data),
+                "set_slice" => schunk.set_slice(20 * CHUNKSIZE + 5, &data[..9]).map(|()| 0),
+                _ => schunk.append_buffers(&buffers).map(|_| 0),
+            };
+            // Where the chunks behind the change go, and what it adds to `nbytes`.
+            let mut changes = vec![
+                ("replace", 0, 0),
+                ("insert", 1, one_more),
+                ("delete", -1, one_less),
+                ("delete last", 0, one_less),
+                ("append", 0, one_more),
+                ("update", 0, 0),
+                ("insert buffer", 1, one_more),
+            ];
+            if !vl {
+                changes.push(("set_slice", 0, 0));
+                changes.push(("append_buffers", 0, 3 * one_more));
+            }
+            for (name, shift, added) in changes {
+                let (mut schunk, places) = damaged_except(vl, &[20, last]);
+                let nbytes = schunk.nbytes;
+                change(&mut schunk, name).unwrap_or_else(|err| panic!("{name}, vl {vl}: {err}"));
+                assert_eq!(schunk.nbytes, nbytes + added, "{name}, vl {vl}");
+                let chunks = schunk.stored_chunks();
+                for (idx, &place) in places.iter().enumerate() {
+                    if idx == 20 || idx == last {
+                        continue;
+                    }
+                    let new = if idx > 20 {
+                        idx as isize + shift
+                    } else {
+                        idx as isize
+                    };
+                    assert_eq!(chunks[new as usize].as_ptr(), place, "{name} {idx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reordering_moves_chunks_without_copying_them() {
+        let data: Vec<Vec<u8>> = (0..9u8)
+            .map(|idx| vec![idx; if idx == 8 { 100 } else { CHUNKSIZE }])
+            .collect();
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        for chunk in &data {
+            schunk.append_buffer(chunk).unwrap();
+        }
+        let places = |schunk: &Schunk| -> Vec<_> {
+            let chunks = schunk.stored_chunks();
+            let chunks = chunks.iter();
+            chunks.map(|chunk| (chunk.as_ptr(), chunk.len())).collect()
+        };
+        let before = places(&schunk);
+        for order in [&[0i64, 1][..], &[0; 9], &[0, 1, 2, 3, 4, 5, 6, 7, 9]] {
+            assert!(schunk.reorder_chunks(order).is_err());
+        }
+        let order = [3i64, 1, 0, 2, 4, 8, 7, 6, 5];
+        let expected: Vec<_> = order.iter().map(|&idx| before[idx as usize]).collect();
+        schunk.reorder_chunks(&order).unwrap();
+        assert_eq!(places(&schunk), expected);
+        let reordered: Vec<u8> = order
+            .iter()
+            .flat_map(|&idx| data[idx as usize].clone())
+            .collect();
+        // The short chunk is in the middle now.
+        assert_eq!(schunk.chunksize, 0);
+        assert_eq!(schunk.nbytes as usize, reordered.len());
+        let start = 5 * CHUNKSIZE - 3;
+        let slice = schunk.get_slice(start, 200).unwrap();
+        assert_eq!(slice, reordered[start..start + 200]);
+        let frame = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        assert_eq!(frame.decompress_all().unwrap(), reordered);
+    }
+
+    #[test]
+    fn slices_do_not_look_at_other_chunks() {
+        let (schunk, _) = damaged_except(false, &[20, 21, MANY - 1]);
+        let start = 21 * CHUNKSIZE - 5;
+        let expected = [[20u8; 5], [21; 5]].concat();
+        assert_eq!(schunk.get_slice(start, 10).unwrap(), expected);
+        assert_eq!(schunk.chunk_range_for_byte_slice(start, 10), Ok(20..22));
+        // Looking at another one does fail.
+        assert!(schunk.get_slice(0, 1).is_err());
+    }
+
+    #[test]
+    fn append_buffers_adds_all_chunks_or_none() {
+        let data = vec![1u8; CHUNKSIZE];
+        let make = || {
+            let mut schunk = Schunk::new(CParams::default(), DParams::default());
+            schunk.append_buffers(&[&data, &data]).unwrap();
+            schunk
+        };
+        let state = |schunk: &Schunk| (schunk.stored_chunks(), schunk.nbytes, schunk.cbytes);
+
+        let mut schunk = make();
+        let before = state(&schunk);
+        // The second one cannot be compressed.
+        schunk.cparams.prefilter = Some(|params| -i32::from(params.nchunk == 3));
+        assert!(schunk.append_buffers(&[&data, &data]).is_err());
+        assert_eq!(state(&schunk), before);
+    }
+
+    #[test]
+    fn failing_changes_in_memory_keep_all_chunks() {
+        let mut schunk = schunk_with_typesize(4);
+        for _ in 0..4 {
+            schunk.append_buffer(&mixed_data(CHUNKSIZE)).unwrap();
+        }
+        schunk.damage_chunk(2, |bytes| bytes.truncate(3));
+        let state = |schunk: &Schunk| (schunk.stored_chunks(), schunk.nbytes, schunk.cbytes);
+        let before = state(&schunk);
+        // The first of the chunks can be written, the second cannot be read.
+        assert!(schunk.set_slice(CHUNKSIZE, &[1; CHUNKSIZE + 1]).is_err());
+        assert!(schunk.delete_chunk_data(2).is_err());
+        schunk.cparams.prefilter = Some(|_| -1);
+        assert!(schunk.insert_buffer(1, &mixed_data(CHUNKSIZE)).is_err());
+        assert!(schunk.update_chunk(1, &mixed_data(CHUNKSIZE)).is_err());
+        assert_eq!(state(&schunk), before);
     }
 }

@@ -37,36 +37,16 @@ pub(super) fn synthetic_special_chunk_for_params(
     Ok(chunk)
 }
 
+/// Check a chunk that is added, or that replaces one. Returns its length.
 pub(super) fn validate_compressed_chunk_for_schunk(
     schunk: &Schunk,
     chunk: &[u8],
-    replacing: Option<usize>,
+    is_replacement: bool,
 ) -> Result<usize, &'static str> {
     let cbytes = validate_compressed_chunk_bytes(chunk)?;
-    let chunk = &chunk[..cbytes];
-    let header = ChunkHeader::read(chunk)?;
-    let new_vl = header.vl_blocks();
-    if schunk.known_layout().is_some() {
-        return match new_vl == schunk.vlblocks {
-            true => Ok(cbytes),
-            false => Err("Cannot mix regular and VL-block chunks"),
-        };
-    }
-    let active_chunks = schunk.active_chunks();
-    let existing_vl = active_chunks
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| Some(*idx) != replacing)
-        .try_fold(None, |seen, (_, stored)| {
-            let stored_vl = ChunkHeader::read(stored)?.vl_blocks();
-            match seen {
-                Some(prev) if prev != stored_vl => Err("Cannot mix regular and VL-block chunks"),
-                Some(prev) => Ok(Some(prev)),
-                None => Ok(Some(stored_vl)),
-            }
-        })?;
-
-    if existing_vl.is_some_and(|existing_vl| existing_vl != new_vl) {
+    let vlblocks = ChunkHeader::read(chunk)?.vl_blocks();
+    let totals = *schunk.contents()?.totals();
+    if totals.nchunks > usize::from(is_replacement) && totals.vlblocks != vlblocks {
         return Err("Cannot mix regular and VL-block chunks");
     }
     Ok(cbytes)
@@ -87,36 +67,4 @@ pub(super) fn chunk_header_typesize(typesize: i32) -> u8 {
     } else {
         typesize as u8
     }
-}
-
-pub(super) fn fixed_tail_chunksize(chunks: &[Vec<u8>]) -> Result<usize, &'static str> {
-    let Some((first, rest)) = chunks.split_first() else {
-        return Ok(0);
-    };
-    let (first_nbytes, _, _) = compress::chunk_sizes(first)?;
-    for (idx, chunk) in rest.iter().enumerate() {
-        let (chunk_nbytes, _, _) = compress::chunk_sizes(chunk)?;
-        let is_last = idx + 1 == rest.len();
-        if chunk_nbytes != first_nbytes && (!is_last || chunk_nbytes > first_nbytes) {
-            return Ok(0);
-        }
-    }
-    Ok(first_nbytes)
-}
-
-pub(super) fn chunks_compatible_with_fixed_chunksize(
-    chunks: &[Vec<u8>],
-    chunksize: usize,
-) -> Result<bool, &'static str> {
-    if chunksize == 0 {
-        return Ok(false);
-    }
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let (chunk_nbytes, _, _) = compress::chunk_sizes(chunk)?;
-        let is_last = idx + 1 == chunks.len();
-        if chunk_nbytes > chunksize || (!is_last && chunk_nbytes != chunksize) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }

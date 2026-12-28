@@ -155,7 +155,7 @@ fn single_changes_only_write_what_changed() {
     let _blosc2 = common::Blosc2::new();
     type Change = fn(&mut Schunk, &mut Vec<Vec<u8>>, u32);
     // With the number of files, one of which is the index.
-    let changes: [(&str, usize, Change); 11] = [
+    let changes: [(&str, usize, Change); 10] = [
         ("update", 2, |schunk, chunks, step| {
             chunks[7] = data(step, CHUNK);
             schunk.update_chunk(7, &chunks[7]).unwrap();
@@ -204,13 +204,6 @@ fn single_changes_only_write_what_changed() {
                 .add_vlmetalayer(&format!("vl{step}"), &content)
                 .unwrap();
         }),
-        ("direct edit", 3, |schunk, chunks, step| {
-            // It is found and saved with the next change.
-            chunks[2] = data(step, CHUNK);
-            schunk.chunks[2] = schunk_of(&chunks[2..3]).chunks.remove(0);
-            chunks[7] = data(step + 100, CHUNK);
-            schunk.update_chunk(7, &chunks[7]).unwrap();
-        }),
     ];
     let dir = tempfile::tempdir().unwrap();
     for (name, count, change) in changes {
@@ -234,6 +227,100 @@ fn single_changes_only_write_what_changed() {
                 check(&path, &chunks);
             }
         }
+    }
+}
+
+/// C takes no ID that is larger than the frame has bytes, so a small frame has to be
+/// written with IDs from zero now and then. That must not happen each time from then on,
+/// and readers of older versions must not get chunks of the new one.
+#[test]
+fn small_frames_seldom_start_ids_again() {
+    let _others = OTHER_WRITES.write().unwrap_or_else(|err| err.into_inner());
+    #[cfg(feature = "_ffi")]
+    let _blosc2 = common::Blosc2::new();
+    const LEN: usize = 100;
+    const UPDATES: u32 = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    // Update number `n` changes chunk `n % 3`, so versions are never more than 2 apart.
+    let mut chunks: Vec<_> = (0..3).map(|n| data(n, LEN)).collect();
+    schunk_of(&chunks).write_sparse_frame_dir(&path).unwrap();
+    let mut schunk = open(&path);
+    let mut opened = vec![(Schunk::open_lazy_frame(&path).unwrap(), chunks.clone())];
+    /// Lets the readers end also if the test fails.
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    // Index files that follow each other within a tick of the clock look the same. Then
+    // the error only tells that the chunk is gone.
+    let is_outdated = |err: &str| err.contains("was rewritten") || err.contains("No such file");
+    let is_done = &AtomicBool::new(false);
+    let mut rewritten = 0;
+    std::thread::scope(|scope| {
+        let done = Done(is_done);
+        let read = || {
+            let version = |chunk: Vec<u8>| u32::from_le_bytes(chunk[..4].try_into().unwrap());
+            let mut found = 0;
+            while !is_done.load(Ordering::Relaxed) {
+                let lazy = Schunk::open_lazy_frame(&path).unwrap();
+                let versions: Vec<_> = (0..12)
+                    .filter_map(|n| match lazy.decompress_chunk(n % 3) {
+                        // The first bytes are the number itself.
+                        Ok(chunk) => Some((n % 3, version(chunk))),
+                        Err(err) => {
+                            assert!(is_outdated(&err), "{err}");
+                            None
+                        }
+                    })
+                    .collect();
+                for &(idx, one) in &versions {
+                    assert_eq!(i64::from(one % 3), idx);
+                    let is_near = |&(_, other): &(i64, u32)| one.abs_diff(other) <= 2;
+                    assert!(versions.iter().all(is_near), "{versions:?}");
+                }
+                found += versions.len();
+            }
+            found
+        };
+        let readers: Vec<_> = (0..2).map(|_| scope.spawn(read)).collect();
+        let directory = |path: &Path| std::fs::File::open(path).ok().map(|_| inode(path));
+        for n in 3..UPDATES + 3 {
+            let idx = n as usize % 3;
+            chunks[idx] = data(n, LEN);
+            // An open directory keeps its inode from being used again.
+            #[cfg(unix)]
+            let _old = std::fs::File::open(&path).unwrap();
+            let before = directory(&path);
+            schunk.update_chunk(idx as i64, &chunks[idx]).unwrap();
+            let is_new = directory(&path) != before;
+            rewritten += usize::from(is_new);
+            for (lazy, chunks) in &opened {
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    match lazy.decompress_chunk(idx as i64) {
+                        Ok(found) => assert!(found == *chunk, "wrong data of chunk {idx}"),
+                        Err(err) => assert!(is_outdated(&err), "{err}"),
+                    }
+                }
+            }
+            if is_new || n % 100 == 0 {
+                check(&path, &chunks);
+            }
+            opened.truncate(1 + (n % 4) as usize);
+            opened.push((Schunk::open_lazy_frame(&path).unwrap(), chunks.clone()));
+        }
+        drop(done);
+        for reader in readers {
+            assert!(reader.join().unwrap() > 0);
+        }
+    });
+    if cfg!(unix) {
+        // An ID must be smaller than the size of the three chunks by 32.
+        let ids = schunk.cbytes as usize - 32;
+        assert_eq!(rewritten, UPDATES as usize / (ids - 2));
+        assert!((1..10).contains(&rewritten), "{rewritten}");
     }
 }
 
@@ -368,7 +455,7 @@ fn random_changes_agree_in_memory_on_disk_and_with_c() {
             for pos in (1..count).rev() {
                 order.swap(pos, rng.below(pos + 1));
             }
-            let edited = schunk_of(std::slice::from_ref(&new)).chunks.remove(0);
+            let edited = schunk_of(std::slice::from_ref(&new)).chunk(0).unwrap();
             let before = std::fs::File::open(&path);
             let directory = inode(&path);
             for schunk in [&mut memory, &mut handles[0]] {
@@ -379,12 +466,9 @@ fn random_changes_agree_in_memory_on_disk_and_with_c() {
                     4 if count > 0 => schunk.reorder_chunks(&order),
                     5 => schunk.set_slice(start, slice),
                     6 => schunk.append_buffers(&[&new, &new]).map(|_| ()),
-                    7 if count > 0 => {
-                        schunk.chunks[idx] = edited.clone();
-                        // Also counts the edited chunk.
-                        let same: Vec<i64> = (0..count as i64).collect();
-                        schunk.reorder_chunks(&same)
-                    }
+                    7 if count > 0 => schunk
+                        .replace_compressed_chunk(idx as i64, &edited)
+                        .map(|_| ()),
                     8 => {
                         let _ = schunk.try_remove_vlmetalayer("vl").unwrap();
                         schunk.add_vlmetalayer("vl", &new)
@@ -498,8 +582,13 @@ fn files_in_the_way_do_no_harm() {
                 // Nobody can tell what that is, so it is not replaced.
                 std::fs::create_dir(file(next)).unwrap();
                 let before = files(&path);
-                assert!(schunk.append_buffer(&data(200 + step, CHUNK)).is_err());
-                assert_eq!(files(&path), before);
+                let new = data(200 + step, CHUNK);
+                match schunk.append_buffer(&new) {
+                    // All chunks got new IDs, and there is no other one in its place.
+                    Ok(_) => chunks.push(new),
+                    Err(_) => assert_eq!(files(&path), before),
+                }
+                assert!(file(next).is_dir());
                 assert!(chunks_of(&schunk) == chunks);
                 chunks[idx] = data(200 + step, CHUNK);
                 schunk.update_chunk(idx as i64, &chunks[idx]).unwrap();
@@ -764,53 +853,11 @@ fn updates_of_a_few_bits_are_saved() {
             0 | 1 => assert!(schunk.update_chunk(step as i64 % 3, new).is_ok()),
             2 => schunk.set_slice(step % 3 * LEN, new).unwrap(),
             _ => {
-                let chunk = stored(std::slice::from_ref(new)).chunks.remove(0);
+                let chunk = stored(std::slice::from_ref(new)).chunk(0).unwrap();
                 let count = schunk.update_compressed_chunk_c(step as i64 % 3, &chunk, true);
                 assert_eq!(count, 3);
             }
         }
         assert!(chunks_of(&open(&path)) == chunks, "{step}: bits {bits:?}");
     }
-}
-
-#[test]
-fn direct_edits_of_two_bits_are_saved() {
-    let _others = OTHER_WRITES.read().unwrap_or_else(|err| err.into_inner());
-    const LEN: usize = 128;
-    const HEADER: usize = 32;
-    let dir = tempfile::tempdir().unwrap();
-    let pairs = (0..64).flat_map(|one| (0..64).map(move |two| (3 * 64 + one, 7 * 64 + two)));
-    let words = (0..LEN / 8 - 4).map(|word| (word * 64 + 63, (word + 4) * 64 + 28));
-    let pairs: Vec<_> = pairs.chain(words).collect();
-    std::thread::scope(|scope| {
-        for sparse in [false, true] {
-            let path = dir.path().join(format!("frame{sparse}"));
-            let pairs = &pairs;
-            scope.spawn(move || {
-                let mut chunks = vec![data(1, LEN), data(2, LEN)];
-                match sparse {
-                    true => stored(&chunks).write_sparse_frame_dir(&path).unwrap(),
-                    false => stored(&chunks).to_file(path.to_str().unwrap()).unwrap(),
-                }
-                let mut schunk = open(&path);
-                for (step, &(one, two)) in pairs.iter().enumerate() {
-                    flip(&mut chunks[0], &[one, two]);
-                    flip(&mut schunk.chunks[0][HEADER..], &[one, two]);
-                    if step % 50 == 0 {
-                        // Contiguous frames are only changed in place after this.
-                        chunks.truncate(2);
-                        while schunk.nchunks() > 2 {
-                            schunk.delete_chunk(2).unwrap();
-                        }
-                        chunks.push(data(step as u32, LEN));
-                        schunk.append_buffer(&chunks[2]).unwrap();
-                    }
-                    let content = (step as u32).to_le_bytes();
-                    schunk.update_metalayer("fixed", &content).unwrap();
-                    let saved = chunks_of(&open(&path));
-                    assert!(saved == chunks, "sparse {sparse}, bits {one} and {two}");
-                }
-            });
-        }
-    });
 }

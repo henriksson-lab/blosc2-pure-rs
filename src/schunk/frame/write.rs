@@ -2,124 +2,95 @@
 
 use super::*;
 
-/// Whether the chunks are made of variable-length blocks. They are public, so
-/// `Schunk::vlblocks` may be out of date.
-pub(in crate::schunk) fn has_vlblocks(schunk: &Schunk) -> bool {
-    schunk
-        .chunks
-        .first()
-        .and_then(|chunk| ChunkHeader::read(chunk).ok())
-        .is_some_and(|header| header.vl_blocks())
+/// A frame that is written as a whole.
+pub(in crate::schunk) struct FrameParts<'a> {
+    pub(in crate::schunk) info: FrameInfo<'a>,
+    chunks: Vec<&'a ChunkBytes>,
 }
 
-/// Frames cannot hold regular chunks and chunks with VL-blocks together, nor
-/// chunks that are damaged or cut off.
-pub(in crate::schunk) fn validate_chunk_kinds(schunk: &Schunk) -> std::io::Result<()> {
-    let is_damaged = |chunk: &Vec<u8>| {
-        ChunkHeader::read(chunk).is_err()
-            || !compress::chunk_sizes(chunk).is_ok_and(|(_, cbytes, _)| cbytes <= chunk.len())
-    };
-    if schunk.chunks.iter().any(is_damaged) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Cannot write a damaged chunk to a frame",
-        ));
+impl<'a> FrameParts<'a> {
+    pub(in crate::schunk) fn new(
+        info: FrameInfo<'a>,
+        chunks: impl Iterator<Item = &'a ChunkBytes>,
+    ) -> Self {
+        // Without data there are no chunks, see `Metadata::frame_info`.
+        let chunks = chunks.take(info.nchunks).collect();
+        Self { info, chunks }
     }
-    let vlblocks = has_vlblocks(schunk);
-    let is_other_kind = |chunk: &Vec<u8>| {
-        ChunkHeader::read(chunk).is_ok_and(|header| header.vl_blocks() != vlblocks)
-    };
-    if schunk.chunks.iter().any(is_other_kind) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Cannot mix regular and VL-block chunks",
-        ));
-    }
-    Ok(())
-}
 
-/// Return a chunkless view of a schunk whose chunks hold no data at all.
-///
-/// C treats every frame with zero `nbytes` as having no chunks and expects
-/// the trailer right after the header, so neither empty chunks nor an
-/// offsets chunk may be written.
-pub(super) fn chunkless_view(schunk: &Schunk) -> Option<Schunk> {
-    let has_data = |chunk: &Vec<u8>| ChunkHeader::read(chunk).map_or(true, |h| h.nbytes != 0);
-    if schunk.chunks.is_empty() || schunk.chunks.iter().any(has_data) {
-        return None;
+    /// Find places for all chunks, one after another in the data section, or with IDs
+    /// counted from zero in a sparse frame.
+    pub(super) fn layout(&self, is_sparse: bool) -> StoredFrame {
+        let special_typesize = self.info.special_typesize();
+        let mut data_cbytes = 0u64;
+        let mut next_id = 0u64;
+        let place = |chunk: &&ChunkBytes| {
+            if let Some(special) = special_offset_for_chunk(chunk, special_typesize) {
+                return special;
+            }
+            let place = if is_sparse { next_id } else { data_cbytes };
+            next_id += 1;
+            data_cbytes += stored_frame_chunk_len(chunk, special_typesize) as u64;
+            place
+        };
+        let offsets: Vec<u64> = self.chunks.iter().map(place).collect();
+        let (header, tail) = header_and_tail(&self.info, &offsets, data_cbytes, is_sparse);
+        StoredFrame {
+            file: None,
+            header,
+            tail,
+            offsets,
+            data_cbytes,
+            is_sparse,
+            is_appendable: false,
+            is_only_read: false,
+        }
     }
-    let mut view = schunk.detached_with_chunks(Vec::new());
-    view.frame_offsets = None;
-    view.variable_chunks = false;
-    view.vlblocks = false;
-    Some(view)
-}
 
-/// `schunk` with its chunks as they are now, copied only if views share them.
-pub(super) fn with_current_chunks(schunk: &Schunk) -> Cow<'_, Schunk> {
-    match schunk.has_shared_chunks() {
-        true => Cow::Owned(schunk.clone()),
-        false => Cow::Borrowed(schunk),
+    /// The chunks that are not only an offset, as they are stored, with their index.
+    pub(super) fn stored_chunks(
+        &self,
+    ) -> impl Iterator<Item = (usize, std::io::Result<Cow<'a, [u8]>>)> + '_ {
+        let special_typesize = self.info.special_typesize();
+        self.chunks
+            .iter()
+            .enumerate()
+            .filter_map(move |(idx, &chunk)| {
+                let stored = stored_frame_chunk(chunk, special_typesize).transpose()?;
+                Some((idx, stored))
+            })
+    }
+
+    /// Write a contiguous frame, and tell what it is like.
+    pub(in crate::schunk) fn write_to(
+        &self,
+        writer: &mut impl Write,
+    ) -> std::io::Result<StoredFrame> {
+        let layout = self.layout(false);
+        writer.write_all(&layout.header)?;
+        for (_, chunk) in self.stored_chunks() {
+            writer.write_all(&chunk?)?;
+        }
+        writer.write_all(&layout.tail)?;
+        Ok(layout)
     }
 }
 
 /// Write a frame from a schunk.
 pub fn write_frame(schunk: &Schunk) -> Vec<u8> {
-    let schunk = with_current_chunks(schunk);
-    let view = chunkless_view(&schunk);
-    let schunk = view.as_ref().unwrap_or(&schunk);
-    let info = schunk.frame_info();
-    let special_typesize = info.special_typesize();
-    let cbytes: i64 = schunk
-        .chunks
-        .iter()
-        .map(|chunk| stored_frame_chunk_len(chunk, special_typesize) as i64)
-        .sum();
-
-    // Build header first to know its size
-    let header = build_header(&info, cbytes);
-    let header_size = header.len();
-
-    // Build the offset index as a Blosc2 chunk with int64 offsets
-    let offsets_data = build_offsets(schunk, header_size, special_typesize);
-    let offsets_chunk = if !offsets_data.is_empty() {
-        build_offsets_chunk(&offsets_data)
-    } else {
-        Vec::new()
-    };
-
-    // Build trailer
-    let trailer = build_trailer(&info);
-
-    // Assemble the frame
-    let frame_size = header_size + cbytes as usize + offsets_chunk.len() + trailer.len();
-    let mut frame = Vec::with_capacity(frame_size);
-    frame.extend_from_slice(&header);
-
-    // Data chunks
-    for chunk in &schunk.chunks {
-        let stored = stored_frame_chunk(chunk, special_typesize);
-        if let Some(stored) = stored.expect("special chunk was checked for its length") {
-            frame.extend_from_slice(&stored);
-        }
-    }
-
-    // Offset index
-    frame.extend_from_slice(&offsets_chunk);
-
-    // Trailer
-    frame.extend_from_slice(&trailer);
-
-    // Update frame_size in header (bytes 16-23, big-endian uint64)
-    let actual_size = frame.len() as u64;
-    frame[16..24].copy_from_slice(&actual_size.to_be_bytes());
-
+    let contents = schunk.last_contents();
+    let mut frame = Vec::new();
+    let written = schunk.frame_parts(&contents).write_to(&mut frame);
+    written.expect("special chunks were checked for their length");
     frame
 }
 
 /// Write a frame directly to a writer without materializing the whole frame.
 pub fn write_frame_to_writer<W: Write>(schunk: &Schunk, writer: &mut W) -> std::io::Result<()> {
-    write_frame_to_writer_active_chunks(&with_current_chunks(schunk), writer)
+    let contents = schunk.last_contents();
+    let parts = schunk.frame_parts(&contents);
+    validate_info(&parts.info)?;
+    parts.write_to(writer).map(|_| ())
 }
 
 /// Seekable writer for fixed-size regular contiguous frames.
@@ -130,7 +101,7 @@ pub fn write_frame_to_writer<W: Write>(schunk: &Schunk, writer: &mut W) -> std::
 /// variable-sized or VL-block sequences so those stay on the general
 /// [`Schunk`] path.
 pub struct FixedFrameStreamWriter<W: Write + Seek> {
-    schunk: Schunk,
+    metadata: OwnedMetadata,
     writer: W,
     offsets: Vec<u64>,
     nbytes: i64,
@@ -144,17 +115,12 @@ pub struct FixedFrameStreamWriter<W: Write + Seek> {
 
 impl<W: Write + Seek> FixedFrameStreamWriter<W> {
     pub fn new(template: &Schunk, mut writer: W) -> std::io::Result<Self> {
-        let mut schunk = template.clone();
-        schunk.chunks.clear();
-        schunk.nbytes = 0;
-        schunk.cbytes = 0;
-        schunk.chunksize = 0;
-        schunk.variable_chunks = false;
-        schunk.vlblocks = false;
-        let header = build_header(&schunk.frame_info(), 0);
+        let metadata = template.metadata().owned();
+        let info = metadata.as_metadata().frame_info(&Totals::default());
+        let header = build_header(&info, 0);
         writer.write_all(&header)?;
         Ok(Self {
-            schunk,
+            metadata,
             writer,
             offsets: Vec::new(),
             nbytes: 0,
@@ -205,8 +171,10 @@ impl<W: Write + Seek> FixedFrameStreamWriter<W> {
             self.chunksize = chunk_nbytes;
         }
 
-        let special_typesize =
-            special_offset_typesize(self.schunk.cparams.typesize, self.chunksize as i32);
+        let special_typesize = special_offset_typesize(
+            self.metadata.as_metadata().cparams.typesize,
+            self.chunksize as i32,
+        );
         if let Some(special) = special_offset_for_chunk(chunk, special_typesize) {
             self.offsets.push(special);
         } else {
@@ -251,12 +219,6 @@ impl<W: Write + Seek> FixedFrameStreamWriter<W> {
 
     pub fn finish(mut self) -> std::io::Result<W> {
         self.finished = true;
-        self.schunk.nbytes = self.nbytes;
-        self.schunk.cbytes = self.cbytes;
-        self.schunk.chunksize = self.chunksize;
-        self.schunk.variable_chunks = false;
-        self.schunk.vlblocks = false;
-
         let info = FrameInfo {
             nchunks: self.offsets.len(),
             nbytes: self.nbytes,
@@ -264,100 +226,27 @@ impl<W: Write + Seek> FixedFrameStreamWriter<W> {
                 true => -1,
                 false => self.chunksize as i32,
             },
-            ..self.schunk.frame_info()
+            ..self.metadata.as_metadata().frame_info(&Totals::default())
         };
-        let mut header = build_header(&info, self.data_cbytes as i64);
+        let (header, tail) = header_and_tail(&info, &self.offsets, self.data_cbytes, false);
         if header.len() != self.header_len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "streamed frame header size changed",
             ));
         }
-        let offsets_data = offsets_bytes(&self.offsets);
-        let offsets_chunk = if offsets_data.is_empty() {
-            Vec::new()
-        } else {
-            build_offsets_chunk(&offsets_data)
-        };
-        let trailer = build_trailer(&info);
-        let frame_size =
-            header.len() + self.data_cbytes as usize + offsets_chunk.len() + trailer.len();
-        header[16..24].copy_from_slice(&(frame_size as u64).to_be_bytes());
 
         self.writer.seek(SeekFrom::Start(0))?;
         self.writer.write_all(&header)?;
         self.writer.seek(SeekFrom::End(0))?;
-        self.writer.write_all(&offsets_chunk)?;
-        self.writer.write_all(&trailer)?;
+        self.writer.write_all(&tail)?;
         self.writer.flush()?;
         Ok(self.writer)
     }
 }
 
-fn write_frame_to_writer_active_chunks<W: Write>(
-    schunk: &Schunk,
-    writer: &mut W,
-) -> std::io::Result<()> {
-    validate_for_frame(schunk)?;
-    let view = chunkless_view(schunk);
-    let schunk = view.as_ref().unwrap_or(schunk);
-    let info = schunk.frame_info();
-    let special_typesize = info.special_typesize();
-    let cbytes: i64 = schunk
-        .chunks
-        .iter()
-        .map(|chunk| stored_frame_chunk_len(chunk, special_typesize) as i64)
-        .sum();
-
-    let mut header = build_header(&info, cbytes);
-    let offsets_data = build_offsets(schunk, header.len(), special_typesize);
-    let offsets_chunk = if offsets_data.is_empty() {
-        Vec::new()
-    } else {
-        build_offsets_chunk(&offsets_data)
-    };
-    let trailer = build_trailer(&info);
-
-    let frame_size = header.len() + cbytes as usize + offsets_chunk.len() + trailer.len();
-    header[16..24].copy_from_slice(&(frame_size as u64).to_be_bytes());
-
-    writer.write_all(&header)?;
-    for chunk in &schunk.chunks {
-        if let Some(stored) = stored_frame_chunk(chunk, special_typesize)? {
-            writer.write_all(&stored)?;
-        }
-    }
-    writer.write_all(&offsets_chunk)?;
-    writer.write_all(&trailer)?;
-    Ok(())
-}
-
-/// Build the contiguous-frame offsets array: little-endian `u64` offsets
-/// for each chunk relative to the start of the data section (offset 0
-/// being the first chunk just after the header).
-fn build_offsets(schunk: &Schunk, _header_size: usize, special_typesize: usize) -> Vec<u8> {
-    let nchunks = schunk.chunks.len();
-    if nchunks == 0 {
-        return Vec::new();
-    }
-
-    let mut offsets = Vec::with_capacity(nchunks * 8);
-    let mut coffset: u64 = 0;
-
-    for chunk in &schunk.chunks {
-        if let Some(special) = special_offset_for_chunk(chunk, special_typesize) {
-            offsets.extend_from_slice(&special.to_le_bytes());
-            continue;
-        }
-        offsets.extend_from_slice(&coffset.to_le_bytes());
-        coffset += stored_frame_chunk_len(chunk, special_typesize) as u64;
-    }
-
-    offsets
-}
-
 /// Header, and offsets chunk plus trailer, of a frame whose chunks take up
-/// `cbytes` at `offsets`. The chunks must hold data.
+/// `cbytes` at `offsets`.
 pub(in crate::schunk) fn header_and_tail(
     info: &FrameInfo<'_>,
     offsets: &[u64],
@@ -365,7 +254,10 @@ pub(in crate::schunk) fn header_and_tail(
     sparse: bool,
 ) -> (Vec<u8>, Vec<u8>) {
     let mut header = build_header(info, cbytes as i64);
-    let mut tail = build_offsets_chunk(&offsets_bytes(offsets));
+    let mut tail = match offsets.is_empty() {
+        true => Vec::new(),
+        false => build_offsets_chunk(&offsets_bytes(offsets)),
+    };
     tail.extend(build_trailer(info));
     let mut frame_size = (header.len() + tail.len()) as u64;
     if sparse {
@@ -377,34 +269,11 @@ pub(in crate::schunk) fn header_and_tail(
     (header, tail)
 }
 
-/// The chunk without bytes behind its end, which direct edits can leave there.
-pub(in crate::schunk) fn without_extra_bytes(chunk: &[u8]) -> &[u8] {
-    compress::chunk_sizes(chunk)
-        .ok()
-        .and_then(|(_, cbytes, _)| chunk.get(..cbytes))
-        .unwrap_or(chunk)
-}
-
 pub(in crate::schunk) fn stored_frame_chunk_len(chunk: &[u8], special_typesize: usize) -> usize {
     if special_offset_for_chunk(chunk, special_typesize).is_some() {
         return 0;
     }
-    materialized_nbytes(chunk).map_or(without_extra_bytes(chunk).len(), |nbytes| {
-        BLOSC_EXTENDED_HEADER_LENGTH + nbytes
-    })
-}
-
-pub(in crate::schunk) fn frame_data_cbytes(schunk: &Schunk) -> i64 {
-    let schunk = with_current_chunks(schunk);
-    if chunkless_view(&schunk).is_some() {
-        return 0;
-    }
-    let special_typesize = schunk.frame_info().special_typesize();
-    schunk
-        .chunks
-        .iter()
-        .map(|chunk| stored_frame_chunk_len(chunk, special_typesize) as i64)
-        .sum()
+    materialized_nbytes(chunk).map_or(chunk.len(), |nbytes| BLOSC_EXTENDED_HEADER_LENGTH + nbytes)
 }
 
 /// What the frame stores for `chunk`, of [`stored_frame_chunk_len`] bytes, or
@@ -417,59 +286,11 @@ pub(in crate::schunk) fn stored_frame_chunk(
         return Ok(None);
     }
     if materialized_nbytes(chunk).is_none() {
-        return Ok(Some(Cow::Borrowed(without_extra_bytes(chunk))));
+        return Ok(Some(Cow::Borrowed(chunk)));
     }
     materialized_special_chunk_for_frame(chunk)
         .map(|chunk| Some(Cow::Owned(chunk)))
         .map_err(std::io::Error::other)
-}
-
-impl Schunk {
-    /// What a frame of this schunk says about it. The chunks must not be shared.
-    pub(in crate::schunk) fn frame_info(&self) -> FrameInfo<'_> {
-        FrameInfo {
-            cparams: &self.cparams,
-            dparams: &self.dparams,
-            metalayers: &self.metalayers,
-            vlmetalayers: &self.vlmetalayers,
-            vlmetalayer_encoded: &self.vlmetalayer_encoded,
-            nchunks: self.chunks.len(),
-            nbytes: self
-                .chunks
-                .iter()
-                .filter_map(|chunk| ChunkHeader::read(chunk).ok())
-                .map(|header| i64::from(header.nbytes))
-                .sum(),
-            chunksize: derive_frame_chunksize(self),
-            vlblocks: has_vlblocks(self),
-        }
-    }
-}
-
-/// Determine the `chunksize` value to record in the frame header.
-/// Returns the fixed chunk size when every chunk has the same uncompressed
-/// size, or `0` when chunks are variable-sized.
-pub(in crate::schunk) fn derive_frame_chunksize(schunk: &Schunk) -> i32 {
-    if schunk.chunks.is_empty() {
-        return i32::try_from(schunk.chunksize)
-            .ok()
-            .filter(|&chunksize| chunksize > 0)
-            .unwrap_or(-1);
-    }
-    let vlblocks = has_vlblocks(schunk);
-    if schunk.chunksize > 0
-        && !vlblocks
-        && chunks_compatible_with_fixed_chunksize(&schunk.chunks, schunk.chunksize).unwrap_or(false)
-    {
-        return i32::try_from(schunk.chunksize).unwrap_or(0);
-    }
-    if schunk.variable_chunks && !vlblocks {
-        return 0;
-    }
-    fixed_tail_chunksize(&schunk.chunks)
-        .ok()
-        .and_then(|chunksize| i32::try_from(chunksize).ok())
-        .unwrap_or(0)
 }
 
 /// Wrap the offsets payload in a Blosc2 chunk using C-Blosc2's default
@@ -777,7 +598,7 @@ mod tests {
             change(&mut opened);
             let index = std::fs::read(sparse_path.join("chunks.b2frame")).unwrap();
             let ids = frame_offsets_from_bytes(&index, 0);
-            assert_eq!(opened.frame_offsets.as_ref(), Some(&ids), "change {idx}");
+            assert_eq!(opened.known_offsets().as_ref(), Some(&ids), "change {idx}");
             let mut files: Vec<String> = ids.iter().map(|id| format!("{id:08x}.chunk")).collect();
             files.push("chunks.b2frame".to_string());
             files.sort_unstable();
@@ -1094,7 +915,9 @@ mod tests {
             schunk.decompress_chunk(0).unwrap()
         );
         assert_eq!(restored.decompress_vlblock(0, 1).unwrap(), b"green-green\0");
-        assert!(ChunkHeader::read(&restored.chunks[0]).unwrap().vl_blocks());
+        assert!(ChunkHeader::read(&restored.stored_chunks()[0])
+            .unwrap()
+            .vl_blocks());
 
         let mut regular = Schunk::new(CParams::default(), DParams::default());
         regular.append_buffer(b"regular").unwrap();
@@ -1172,7 +995,7 @@ mod tests {
         let schunk2 = Schunk::from_contiguous_frame(&frame).unwrap();
 
         assert_eq!(schunk2.nbytes, data.len() as i64);
-        assert_eq!(schunk2.cbytes, schunk.chunks[0].len() as i64);
+        assert_eq!(schunk2.cbytes, schunk.stored_chunks()[0].len() as i64);
         assert_eq!(schunk2.chunksize, data.len());
         assert_eq!(schunk2.decompress_chunk(0).unwrap(), data);
     }
