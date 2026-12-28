@@ -631,10 +631,10 @@ impl SframeStagingDir {
     }
 
     /// Make lazy handles notice that this is another frame.
-    fn new_identity(&self) -> std::io::Result<Option<FileIdentity>> {
+    fn new_identity(&self, target: &Path) -> std::io::Result<Option<FileIdentity>> {
         let index = std::fs::metadata(self.path.join("chunks.b2frame"))?;
         let identity = FileIdentity::of_written(&index);
-        FrameVersion::publish(&std::fs::metadata(&self.path)?);
+        FrameVersion::publish(&std::fs::metadata(&self.path)?, target);
         Ok(identity)
     }
 
@@ -646,7 +646,7 @@ impl SframeStagingDir {
         if let Ok(metadata) = std::fs::metadata(target) {
             let _ = std::fs::set_permissions(&self.path, metadata.permissions());
         }
-        let identity = self.new_identity()?;
+        let identity = self.new_identity(target)?;
         // This never replaces a directory with anything in it.
         match std::fs::rename(&self.path, target) {
             Ok(()) => return Ok(Some(identity)),
@@ -675,7 +675,7 @@ impl SframeStagingDir {
         #[cfg(unix)]
         self.take_file_permissions(target)?;
         let _lock = lock_sframe_for_writing(sframe_slot(target));
-        let identity = self.new_identity()?;
+        let identity = self.new_identity(target)?;
         let has_no_locks = matches!(lock, SframeLock::Unsupported);
         if has_no_locks && !target.exists() {
             std::fs::rename(&self.path, target)?;

@@ -47,7 +47,7 @@ impl SframeDir {
         #[cfg(not(unix))]
         let metadata = std::fs::metadata(path)?;
         Ok(Self {
-            version: FrameVersion::of(&metadata),
+            version: FrameVersion::of(&metadata, path),
             #[cfg(unix)]
             _open: open,
             #[cfg(not(unix))]

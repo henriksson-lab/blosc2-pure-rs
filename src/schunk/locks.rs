@@ -101,7 +101,7 @@ impl FileIdentity {
     }
 }
 
-/// Files and directories that a [`LazySchunk`] was opened from, by device and inode.
+/// Files and directories that a [`LazySchunk`] was opened from, by [`frame_key`].
 static WATCHED_FRAMES: PerProcess<Mutex<std::collections::BTreeMap<(u64, u64), Weak<FrameWatch>>>> =
     PerProcess::new(Mutex::default);
 
@@ -143,8 +143,8 @@ pub(super) struct FrameVersion {
 impl FrameVersion {
     /// `metadata` of the contiguous file or sparse directory, while it cannot be
     /// replaced or is held open.
-    pub(super) fn of(metadata: &std::fs::Metadata) -> Self {
-        let file = inode_of(metadata);
+    pub(super) fn of(metadata: &std::fs::Metadata, path: &Path) -> Self {
+        let file = frame_key(metadata, path);
         let mut watched = lock_recovering(WATCHED_FRAMES.get());
         let watch = watched.get(&file).and_then(Weak::upgrade);
         let watch = watch.unwrap_or_else(|| {
@@ -162,7 +162,9 @@ impl FrameVersion {
     }
 
     pub(super) fn check(&self, metadata: &std::fs::Metadata) -> Result<(), String> {
-        let is_same = inode_of(metadata) == self.watch.file
+        // Without inodes these are zeros.
+        let inode = inode_of(metadata);
+        let is_same = (cfg!(not(unix)) || inode == self.watch.file)
             && CreationTime::of(metadata) == self.created
             && !self.watch.is_gone.load(Ordering::SeqCst);
         #[cfg(not(unix))]
@@ -175,21 +177,28 @@ impl FrameVersion {
         }
     }
 
-    /// Note that a new file or directory is about to be put in place. If it has the
-    /// inode of a watched one, that one does not exist any more.
-    pub(super) fn publish(metadata: &std::fs::Metadata) {
-        if cfg!(unix) {
-            let file = inode_of(metadata);
-            let watch = lock_recovering(WATCHED_FRAMES.get()).remove(&file);
-            if let Some(watch) = watch.and_then(|watch| watch.upgrade()) {
-                watch.is_gone.store(true, Ordering::SeqCst);
-            }
+    /// Note that a new file or directory is about to be put at `path`. If it has the
+    /// inode of a watched one, that one does not exist any more. Without inodes, the one
+    /// at `path` does not: its time and size alone could be those of the new one.
+    pub(super) fn publish(metadata: &std::fs::Metadata, path: &Path) {
+        let file = frame_key(metadata, path);
+        let watch = lock_recovering(WATCHED_FRAMES.get()).remove(&file);
+        if let Some(watch) = watch.and_then(|watch| watch.upgrade()) {
+            watch.is_gone.store(true, Ordering::SeqCst);
         }
     }
 }
 
 pub(super) const FRAME_REWRITTEN: &str =
     "The frame was rewritten after it was opened, open it again";
+
+/// Device and inode, or a hash of the path where there are no such things.
+fn frame_key(metadata: &std::fs::Metadata, path: &Path) -> (u64, u64) {
+    match cfg!(unix) {
+        true => inode_of(metadata),
+        false => (0, path_hash(path)),
+    }
+}
 
 /// Device and inode, or zeros where there are no such things.
 pub(super) fn inode_of(metadata: &std::fs::Metadata) -> (u64, u64) {
@@ -310,8 +319,13 @@ static SFRAME_WRITERS: PerProcess<[Mutex<()>; LOCKS]> =
 /// Index of the locks of a sparse frame directory. It is the same for all paths to
 /// it, also while the directory is being replaced and does not exist.
 pub(super) fn sframe_slot(dir: &Path) -> usize {
+    (path_hash(dir) % SFRAME_LOCKS.len() as u64) as usize
+}
+
+/// The same for all paths to a file or directory, whether it exists or not.
+fn path_hash(path: &Path) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let dir = resolve_sframe_dir(dir);
+    let dir = resolve_sframe_dir(path);
     let resolved = match (dir.parent(), dir.file_name()) {
         (Some(parent), Some(name)) => {
             let parent = match parent.as_os_str().is_empty() {
@@ -324,7 +338,7 @@ pub(super) fn sframe_slot(dir: &Path) -> usize {
     };
     let mut hasher = DefaultHasher::new();
     resolved.unwrap_or(dir).hash(&mut hasher);
-    (hasher.finish() % LOCKS as u64) as usize
+    hasher.finish()
 }
 
 /// Keep the files of a sparse frame from being changed by another thread.

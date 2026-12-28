@@ -243,7 +243,7 @@ fn read_lazy_frame_from(
     let metadata = file
         .metadata()
         .map_err(|e| format!("Failed to stat frame file: {e}"))?;
-    let version = FrameVersion::of(&metadata);
+    let version = FrameVersion::of(&metadata, path);
     let file_len = metadata.len();
     let remaining_len = file_len
         .checked_sub(base_offset)

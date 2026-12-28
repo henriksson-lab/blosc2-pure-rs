@@ -1500,7 +1500,7 @@ mod tests {
             let metadata = std::fs::metadata(&path).unwrap();
 
             // This does not depend on the file system.
-            let mut version = FrameVersion::of(&metadata);
+            let mut version = FrameVersion::of(&metadata, &path);
             version.created = CreationTime(None);
             assert!(version.check(&metadata).is_ok());
             if let Some(created) = CreationTime::of(&metadata).0 {

@@ -304,8 +304,12 @@ impl ContiguousFrameStagingFile {
     pub(super) fn publish(mut self, target: &Path) -> std::io::Result<Option<FileIdentity>> {
         let metadata = std::fs::metadata(&self.path)?;
         let identity = FileIdentity::of_written(&metadata);
-        FrameVersion::publish(&metadata);
+        FrameVersion::publish(&metadata, target);
         std::fs::rename(&self.path, target)?;
+        if cfg!(not(unix)) {
+            // For handles that got the old file since then.
+            FrameVersion::publish(&metadata, target);
+        }
         self.cleanup = false;
         Ok(identity)
     }
@@ -588,7 +592,7 @@ impl Schunk {
         let offset = metadata.len();
         if offset == 0 {
             // It may just have been created.
-            FrameVersion::publish(&metadata);
+            FrameVersion::publish(&metadata, path.as_ref());
         }
         let write = || {
             let mut writer = BufWriter::new(&file);
