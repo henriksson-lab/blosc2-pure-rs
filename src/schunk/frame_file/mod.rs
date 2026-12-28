@@ -26,6 +26,11 @@
 //!   short header is not affected.
 //! - **Handles** of the same file in this process know about each other. Chunks that a
 //!   [`Snapshot`] can still read are neither overwritten nor cut off.
+//! - **Other processes** are not known. With [`StdioParams::locking`] they wait while a frame
+//!   is read or changed, if they lock it as well. See [`Snapshot`] for what readers get. A
+//!   writer finds [`FrameError::Changed`] if its version is not the present one. To change
+//!   what is there now, call [`Snapshot::lock`], [`FrameFile::refresh`] and
+//!   [`FrameFile::commit`] in this order, and hold the lock until the end.
 //! - **Other processes** can read without a lock, but may get an error or, rarely, a wrong
 //!   chunk if they hold on to a version while two edits happen. On Unix, writers of this
 //!   crate lock the file (`flock`) for each edit. C does not know this lock.
@@ -39,11 +44,12 @@ mod version;
 pub use plan::{trailer_with, Edit, MetadataEdit};
 pub use storage::{DiskFile, FileKey, Storage};
 pub(super) use store::FrameStore;
-pub(super) use version::VersionPin;
+pub(super) use version::{Mark, VersionPin};
 pub use version::{Snapshot, Version};
 
 use crate::constants::*;
 use crate::schunk::frame;
+use crate::schunk::frame_lock::{wait_for_frame, FrameLockGuard, StdioParams};
 use free_space::{FreeSpace, LIMIT};
 use plan::{is_new, new_index, NewChunk, Part, Plan};
 use std::borrow::Cow;
@@ -253,21 +259,23 @@ impl State {
         }
     }
 
-    /// Continue with what is in the file now, while others still read older versions.
+    /// Continue with what somebody else put into the file, while others still read older
+    /// versions. Those find out that their chunks may be gone.
     fn replace(&mut self, version: Arc<Version>, list: Option<StoredList>) {
+        let pinned = self.pinned.iter().filter_map(|(_, old)| old.upgrade());
+        for old in pinned.chain([self.version.clone()]) {
+            old.is_lost.store(true, Ordering::SeqCst);
+        }
+        self.go_on_with(version, list);
+    }
+
+    fn go_on_with(&mut self, version: Arc<Version>, list: Option<StoredList>) {
         let old = std::mem::replace(self, Self::new(version, list));
         self.next_pin = old.next_pin;
         self.pinned = old.pinned;
         self.pin(old.version);
         self.pinned
             .retain(|(_, version)| version.strong_count() > 0);
-        for version in self
-            .pinned
-            .iter()
-            .filter_map(|(_, version)| version.upgrade())
-        {
-            version.is_lost.store(true, Ordering::SeqCst);
-        }
         if !self.pinned.is_empty() {
             let used = self
                 .pinned
@@ -512,7 +520,19 @@ impl<S: Storage> std::ops::Deref for FrameFile<S> {
 impl FrameFile<DiskFile> {
     /// Open the frame that starts at byte `offset` of a file.
     pub fn open(path: impl AsRef<Path>, offset: u64, writable: bool) -> Result<Self, FrameError> {
-        Self::with_storage(DiskFile::open(path, writable)?, offset)
+        Self::open_with(path, offset, writable, StdioParams::default())
+    }
+
+    pub fn open_with(
+        path: impl AsRef<Path>,
+        offset: u64,
+        writable: bool,
+        params: StdioParams,
+    ) -> Result<Self, FrameError> {
+        if params.is_locking() {
+            wait_for_frame(path.as_ref(), offset)?;
+        }
+        Self::with_storage(DiskFile::open_with(path, writable, params)?, offset)
     }
 }
 
@@ -523,13 +543,20 @@ struct Changes<'a> {
     tail_at: u64,
     tail: Vec<u8>,
     header: Vec<u8>,
+    /// Of the next version.
+    mark: Mark,
 }
 
 impl<S: Storage> FrameFile<S> {
-    pub fn with_storage(store: S, base: u64) -> Result<Self, FrameError> {
+    pub fn with_storage(mut store: S, base: u64) -> Result<Self, FrameError> {
+        let guard = store.lock_frame(false)?;
+        if guard.is_some() && !store.is_current() {
+            // It was replaced before we had the lock.
+            store = store.reopen()?;
+        }
         let store = Arc::new(store);
         let shared = Shared::of(&*store, base)?;
-        let version = Self::present_version(&store, base, &shared)?;
+        let version = Self::present_version(&store, base, &shared, guard.as_ref())?;
         Ok(Self {
             snapshot: Snapshot {
                 store,
@@ -546,19 +573,23 @@ impl<S: Storage> FrameFile<S> {
         store: &Arc<S>,
         base: u64,
         shared: &Shared,
+        guard: Option<&FrameLockGuard>,
     ) -> Result<Arc<Version>, FrameError> {
         let mut state = lock(&shared.state);
-        if let Some(state) = &*state {
+        if let Some(state) = state.as_ref().filter(|_| shared.is_current(guard)) {
             if state.version.is_in(&**store, base).unwrap_or(false) {
+                shared.has_looked(guard);
                 return Ok(state.version.clone());
             }
         }
         let (version, list) = Version::load(&**store, base)?;
         let version = Arc::new(version);
+        shared.set_marks(vec![version.mark()]);
         match &mut *state {
             Some(state) => state.replace(version.clone(), list),
             None => *state = Some(State::new(version.clone(), list)),
         }
+        shared.has_looked(guard);
         Ok(version)
     }
 
@@ -569,13 +600,14 @@ impl<S: Storage> FrameFile<S> {
 
     /// Go on with the version that is in the file now. Tells whether it is another one.
     pub fn refresh(&mut self) -> Result<bool, FrameError> {
+        let guard = self.store.lock_frame(false)?;
         if !self.store.is_current() {
             let options = self.options;
             *self = Self::with_storage(self.store.reopen()?, self.base)?;
             self.options = options;
             return Ok(true);
         }
-        let version = Self::present_version(&self.store, self.base, &self.shared)?;
+        let version = Self::present_version(&self.store, self.base, &self.shared, guard.as_ref())?;
         let is_other = !Arc::ptr_eq(&version, &self.snapshot.version);
         self.snapshot.version = version;
         Ok(is_other)
@@ -586,6 +618,7 @@ impl<S: Storage> FrameFile<S> {
         &mut self,
         change: impl FnOnce(&mut Self, &mut State) -> Result<T, FrameError>,
     ) -> Result<T, FrameError> {
+        let frame_guard = self.store.lock_frame(true)?;
         let shared = self.shared.clone();
         let is_poisoned = shared.state.is_poisoned();
         let mut guard = lock(&shared.state);
@@ -593,6 +626,7 @@ impl<S: Storage> FrameFile<S> {
             shared.state.clear_poison();
             if let Some(state) = &mut *guard {
                 let (version, list) = Version::load(&*self.store, self.base)?;
+                shared.set_marks(vec![version.mark()]);
                 state.replace(Arc::new(version), list);
             }
         }
@@ -601,11 +635,13 @@ impl<S: Storage> FrameFile<S> {
             .as_ref()
             .is_some_and(|state| Arc::ptr_eq(&state.version, &self.snapshot.version));
         if !is_present
+            || !shared.is_current(frame_guard.as_ref())
             || !self.store.is_current()
             || !self.version.is_in(&*self.store, self.base)?
         {
             return Err(FrameError::Changed);
         }
+        shared.has_looked(frame_guard.as_ref());
         let state = guard.as_mut().expect("checked before");
         state.prepare(&*self.store, self.base)?;
         change(self, state)
@@ -624,6 +660,8 @@ impl<S: Storage> FrameFile<S> {
         edit: &Edit,
         target: Option<&(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), FrameError> {
+        // Others that use locks see the edit as a whole.
+        let _guard = self.store.lock_frame(true)?;
         let mut rest = edit.replaced.as_slice();
         loop {
             let mut bytes = 0;
@@ -956,7 +994,7 @@ impl<S: Storage> FrameFile<S> {
             offsets,
             places,
             index_len as u64,
-            list_len as u64,
+            &tail[index_len..index_len + list_len],
             hash,
         );
         let changes = Changes {
@@ -964,6 +1002,7 @@ impl<S: Storage> FrameFile<S> {
             tail_at,
             tail,
             header,
+            mark: version.mark(),
         };
         let next = Next {
             version,
@@ -1032,12 +1071,13 @@ impl<S: Storage> FrameFile<S> {
             header[CBYTES..CBYTES + 8].copy_from_slice(&0u64.to_be_bytes());
             let hash = hash_of_parts(&[&[], &[], &plan.trailer]);
             let trailer = plan.trailer.clone();
-            let version = Version::new(header.clone(), trailer, vec![], vec![], 0, 0, hash);
+            let version = Version::new(header.clone(), trailer, vec![], vec![], 0, &[], hash);
             let changes = Changes {
                 chunks: Vec::new(),
                 tail_at,
                 tail,
                 header,
+                mark: version.mark(),
             };
             let not_synced = self.publish(state, room, changes)?;
             let lengths = Vec::new();
@@ -1124,7 +1164,16 @@ impl<S: Storage> FrameFile<S> {
             return Err(err.into());
         }
 
-        self.switch(&old.header, &changes.header)?;
+        // Readers take either one from here on.
+        self.shared
+            .set_marks(vec![old.mark(), changes.mark.clone()]);
+        let switched = self.switch(&old.header, &changes.header);
+        match &switched {
+            Ok(()) => self.shared.set_marks(vec![changes.mark]),
+            Err(FrameError::Unknown(_)) => {}
+            Err(_) => self.shared.set_marks(vec![old.mark()]),
+        }
+        switched?;
         let mut not_synced = None;
         state.is_unsynced = true;
         if self.options.sync {
@@ -1251,8 +1300,11 @@ impl<S: Storage> FrameFile<S> {
         let (version, list) = Version::load(&*store, self.base)?;
         let version = Arc::new(version);
         let shared = Shared::of(&*store, self.base)?;
+        shared.go_on_from(&self.shared);
+        shared.set_marks(vec![version.mark()]);
         if Arc::ptr_eq(&shared, &self.shared) {
-            state.replace(version.clone(), list);
+            // Others read the old file.
+            state.go_on_with(version.clone(), list);
             state.unknown_pins = None;
         } else {
             *lock(&shared.state) = Some(State::new(version.clone(), list));

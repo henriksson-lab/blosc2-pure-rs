@@ -1,6 +1,8 @@
 //! Where a frame is stored, and who else in this process uses it.
 
+use super::version::Mark;
 use super::{lock, State};
+use crate::schunk::frame_lock::{FrameLock, FrameLockGuard, StdioParams, LOCK_FAILED};
 use crate::schunk::locks::resolve_symlink;
 use crate::schunk::storage::ContiguousFrameStagingFile;
 use std::collections::BTreeMap;
@@ -33,6 +35,11 @@ pub trait Storage: Send + Sync + Sized {
     /// Return when all that was written is on the disk.
     fn sync(&self) -> io::Result<()>;
 
+    /// The lock of [`FrameLock`], if locking is on. It is taken before anything else.
+    fn lock_frame(&self, exclusive: bool) -> io::Result<Option<FrameLockGuard>> {
+        let _ = exclusive;
+        Ok(None)
+    }
     /// Keep other processes that ask for the lock from changing the file.
     fn lock(&self) -> io::Result<()> {
         Ok(())
@@ -63,11 +70,32 @@ pub struct DiskFile {
     file: File,
     path: PathBuf,
     writable: bool,
+    frame_lock: Option<Arc<FrameLock>>,
 }
 
 impl DiskFile {
     pub fn open(path: impl AsRef<Path>, writable: bool) -> io::Result<Self> {
+        Self::open_with(path, writable, StdioParams::default())
+    }
+
+    pub fn open_with(
+        path: impl AsRef<Path>,
+        writable: bool,
+        params: StdioParams,
+    ) -> io::Result<Self> {
         let path = path.as_ref();
+        let frame_lock = match params.is_locking() {
+            true => Some(FrameLock::new(path, false)?),
+            false => None,
+        };
+        Self::open_locked(path, writable, frame_lock)
+    }
+
+    fn open_locked(
+        path: &Path,
+        writable: bool,
+        frame_lock: Option<Arc<FrameLock>>,
+    ) -> io::Result<Self> {
         // Opening a FIFO would wait for a writer.
         if !std::fs::metadata(path)?.is_file() {
             return Err(io::Error::new(
@@ -81,6 +109,7 @@ impl DiskFile {
             // The working directory can change later.
             path: std::path::absolute(path)?,
             writable,
+            frame_lock,
         })
     }
 
@@ -91,34 +120,39 @@ impl DiskFile {
     }
 }
 
-impl Storage for DiskFile {
-    #[cfg(unix)]
-    fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<()> {
-        std::os::unix::fs::FileExt::read_exact_at(&self.file, buf, pos)
-    }
+#[cfg(unix)]
+pub(super) fn read_file_at(file: &File, buf: &mut [u8], pos: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, pos)
+}
 
-    #[cfg(windows)]
-    fn read_at(&self, mut buf: &mut [u8], mut pos: u64) -> io::Result<()> {
-        while !buf.is_empty() {
-            match std::os::windows::fs::FileExt::seek_read(&self.file, buf, pos) {
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(done) => {
-                    buf = &mut buf[done..];
-                    pos += done as u64;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) => return Err(err),
+#[cfg(windows)]
+pub(super) fn read_file_at(file: &File, mut buf: &mut [u8], mut pos: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(file, buf, pos) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(done) => {
+                buf = &mut buf[done..];
+                pos += done as u64;
             }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
         }
-        Ok(())
     }
+    Ok(())
+}
 
-    #[cfg(not(any(unix, windows)))]
+#[cfg(not(any(unix, windows)))]
+pub(super) fn read_file_at(file: &File, buf: &mut [u8], pos: u64) -> io::Result<()> {
+    use std::io::{Read, Seek};
+    let _seek = DiskFile::seek_lock();
+    let mut file = file;
+    file.seek(io::SeekFrom::Start(pos))?;
+    file.read_exact(buf)
+}
+
+impl Storage for DiskFile {
     fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<()> {
-        use std::io::{Read, Seek};
-        let _seek = Self::seek_lock();
-        (&self.file).seek(io::SeekFrom::Start(pos))?;
-        (&self.file).read_exact(buf)
+        read_file_at(&self.file, buf, pos)
     }
 
     #[cfg(unix)]
@@ -162,6 +196,16 @@ impl Storage for DiskFile {
         self.file.sync_data()
     }
 
+    fn lock_frame(&self, exclusive: bool) -> io::Result<Option<FrameLockGuard>> {
+        let Some(lock) = &self.frame_lock else {
+            return Ok(None);
+        };
+        match exclusive {
+            true => lock.exclusive().map(Some),
+            false => lock.shared().map(Some),
+        }
+    }
+
     /// Only on Unix. A lock of Windows would keep others from reading, too.
     fn lock(&self) -> io::Result<()> {
         if !cfg!(unix) {
@@ -180,8 +224,17 @@ impl Storage for DiskFile {
                         "another process keeps the frame file locked",
                     ));
                 }
-                // Some network file systems have no locks.
-                Err(std::fs::TryLockError::Error(_)) => return Ok(()),
+                Err(std::fs::TryLockError::Error(err))
+                    if err.kind() == io::ErrorKind::Interrupted => {}
+                // Some network file systems have no locks. Without locking nothing keeps two
+                // processes from changing a frame at once there, as always in C.
+                Err(std::fs::TryLockError::Error(_)) if self.frame_lock.is_none() => {
+                    return Ok(());
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    let what = format!("{LOCK_FAILED}: {err}");
+                    return Err(io::Error::new(err.kind(), what));
+                }
             }
         }
     }
@@ -210,7 +263,8 @@ impl Storage for DiskFile {
     }
 
     fn reopen(&self) -> io::Result<Self> {
-        Self::open(&self.path, self.writable)
+        // Somebody may hold the lock through this handle.
+        Self::open_locked(&self.path, self.writable, self.frame_lock.clone())
     }
 
     fn replace(&self, content: &[u8], sync: bool) -> io::Result<Self> {
@@ -252,6 +306,16 @@ impl Storage for DiskFile {
 #[derive(Debug, Default)]
 pub(super) struct Shared {
     pub state: Mutex<Option<State>>,
+    /// Where to find the versions that this process knows to be in the file: the present
+    /// one, and during a switch also the next one. If there is another one, somebody else
+    /// changed the frame. Reading must not wait for `state`, which a long edit locks.
+    marks: Mutex<Vec<Mark>>,
+    /// What [`FrameLockGuard::seq`] was when `state` was last known to be in the file. With
+    /// another number somebody else may have changed the frame, even if all bytes that we
+    /// compare are the same again.
+    seq: Mutex<Option<u64>>,
+    /// Nobody else can use the frame.
+    is_alone: bool,
 }
 
 impl Shared {
@@ -259,7 +323,10 @@ impl Shared {
     pub fn of<S: Storage>(store: &S, base: u64) -> io::Result<Arc<Self>> {
         static FRAMES: Mutex<BTreeMap<(FileKey, u64), Weak<Shared>>> = Mutex::new(BTreeMap::new());
         let Some(key) = store.key()? else {
-            return Ok(Arc::default());
+            return Ok(Arc::new(Self {
+                is_alone: true,
+                ..Self::default()
+            }));
         };
         let mut frames = lock(&FRAMES);
         if let Some(shared) = frames.get(&(key.clone(), base)).and_then(Weak::upgrade) {
@@ -269,6 +336,42 @@ impl Shared {
         let shared = Arc::default();
         frames.insert((key, base), Arc::downgrade(&shared));
         Ok(shared)
+    }
+
+    pub fn is_alone(&self) -> bool {
+        self.is_alone
+    }
+
+    /// Whether nobody else can have changed the frame since the last look at it, going by the
+    /// lock. Without one this is true, and only the bytes tell.
+    pub fn is_current(&self, guard: Option<&FrameLockGuard>) -> bool {
+        let seq = *lock(&self.seq);
+        guard.is_none_or(|guard| seq.is_some_and(|seq| guard.is_current(seq)))
+    }
+
+    /// Call this after a look at the frame that was under `guard`.
+    pub fn has_looked(&self, guard: Option<&FrameLockGuard>) {
+        if let Some(guard) = guard {
+            *lock(&self.seq) = Some(guard.seq());
+        }
+    }
+
+    /// This frame was just written in place of the one of `old`, under its lock.
+    pub fn go_on_from(&self, old: &Self) {
+        let seq = *lock(&old.seq);
+        *lock(&self.seq) = seq;
+    }
+
+    pub fn set_marks(&self, marks: Vec<Mark>) {
+        *lock(&self.marks) = marks;
+    }
+
+    /// Whether the file has a version that this process knows, so that nobody else can have
+    /// used the space of the chunks in it, or of those that a [`super::Snapshot`] holds.
+    pub fn has_known_version<S: Storage>(&self, store: &S, base: u64) -> bool {
+        let marks = lock(&self.marks).clone();
+        let read = |buf: &mut [u8], pos| store.read_at(buf, pos);
+        marks.iter().any(|mark| mark.is_in(read, base))
     }
 }
 

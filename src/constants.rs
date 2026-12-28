@@ -183,6 +183,8 @@ pub const BLOSC2_ERROR_METALAYER_NOT_FOUND: i32 = -34;
 pub const BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED: i32 = -35;
 /// C API return code: tuner failure.
 pub const BLOSC2_ERROR_TUNER: i32 = -36;
+/// Frame lock failure.
+pub const BLOSC2_ERROR_LOCK: i32 = -37;
 
 /// Built-in I/O backend ID: filesystem.
 pub const BLOSC2_IO_FILESYSTEM: i32 = 0;

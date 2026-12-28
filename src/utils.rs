@@ -334,7 +334,11 @@ pub fn blosc2_remove_urlpath(path: impl Blosc2UrlPathArg) -> i32 {
         return blosc2_remove_dir(path);
     }
     match std::fs::remove_file(path) {
-        Ok(()) => BLOSC2_ERROR_SUCCESS,
+        Ok(()) => {
+            // The lock file of a contiguous frame, if there is one.
+            let _ = std::fs::remove_file(crate::schunk::sidecar_path(path, false));
+            BLOSC2_ERROR_SUCCESS
+        }
         Err(_) => BLOSC2_ERROR_FILE_REMOVE,
     }
 }

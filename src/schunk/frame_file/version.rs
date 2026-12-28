@@ -1,12 +1,13 @@
 //! Reading: what a frame file held at some time.
 
 use super::free_space::{FreeSpace, LIMIT};
-use super::storage::{Shared, Storage};
-use super::{corrupt, FrameError};
+use super::storage::{read_file_at, Shared, Storage};
+use super::{corrupt, FrameError, FrameFile};
 use crate::constants::*;
 use crate::header::ChunkHeader;
 use crate::schunk::frame::{self, FrameChunkSpec};
-use crate::schunk::Metalayer;
+use crate::schunk::{FrameLockGuard, Metalayer};
+use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -63,8 +64,89 @@ pub struct Version {
     pub(super) list_len: u64,
     /// Hash of index, list and trailer.
     pub(super) tail_hash: u64,
-    /// Somebody else changed the frame after this version, so its chunks may be gone.
+    /// The hash at the end of the list, if there is one.
+    list_hash: [u8; 8],
+    /// Somebody else changed the frame after this version, and may have used its space.
     pub(super) is_lost: AtomicBool,
+}
+
+/// Few bytes that tell whether a version is still in the file. The header alone would not
+/// do: after thousands of edits the same one can come again. The list has a hash of the index
+/// in it, but C writes no lists.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::schunk) struct Mark {
+    header: Arc<[u8]>,
+    /// Where the hash of the list is, counted from the start of the frame.
+    list: Option<(u64, [u8; 8])>,
+}
+
+impl Mark {
+    pub(super) fn new(header: &[u8], trailer_len: usize, list_hash: Option<[u8; 8]>) -> Self {
+        let end = u64::from_be_bytes(be(header, FRAME_LEN)) - trailer_len as u64;
+        Self {
+            header: header.into(),
+            list: list_hash.map(|hash| (end - 8, hash)),
+        }
+    }
+
+    /// False if it cannot be read.
+    pub(super) fn is_in(
+        &self,
+        read: impl Fn(&mut [u8], u64) -> std::io::Result<()>,
+        base: u64,
+    ) -> bool {
+        is_at(&self.header, self.list, |buf, pos| read(buf, base + pos))
+    }
+
+    pub(in crate::schunk) fn is_in_file(&self, file: &File, base: u64) -> bool {
+        self.is_in(|buf, pos| read_file_at(file, buf, pos), base)
+    }
+
+    /// The mark of the frame at `base`, if there is one that is complete.
+    pub(in crate::schunk) fn read(file: &File, base: u64) -> Option<Self> {
+        let size = file.metadata().ok()?.len().checked_sub(base)?;
+        let read = |pos: u64, len: u64| {
+            pos.checked_add(len).filter(|&end| end <= size)?;
+            let mut part = zeroed(len).ok()?;
+            read_file_at(file, &mut part, base + pos).ok()?;
+            Some(part)
+        };
+        let start = read(0, HEADER_MIN as u64)?;
+        let header_len = u64::try_from(i32::from_be_bytes(be(&start, 11))).ok()?;
+        let frame_len = u64::from_be_bytes(be(&start, FRAME_LEN));
+        let header = read(0, header_len.max(HEADER_MIN as u64))?;
+        let end = read(
+            frame_len.checked_sub(TRAILER_END as u64)?,
+            TRAILER_END as u64,
+        )?;
+        let trailer_len = u32::from_be_bytes(be(&end, 1));
+        let trailer = frame_len.checked_sub(trailer_len.into())?;
+        let list = trailer
+            .checked_sub(LIST_END as u64)
+            .and_then(|at| read(at, LIST_END as u64))
+            .filter(|list| list.starts_with(LIST_MAGIC));
+        Some(Self {
+            header: header.into(),
+            list: list.map(|list| (trailer - 8, hash_of_list(&list))),
+        })
+    }
+}
+
+/// Whether the bytes of a [`Mark`] are there. This runs after each chunk that is read, so it
+/// does not allocate, as the header can have large metalayers.
+fn is_at(
+    header: &[u8],
+    list: Option<(u64, [u8; 8])>,
+    read: impl Fn(&mut [u8], u64) -> std::io::Result<()>,
+) -> bool {
+    let is_part = |pos: u64, expected: &[u8]| {
+        let mut found = [0; 4096];
+        let found = &mut found[..expected.len()];
+        read(found, pos).is_ok() && found == expected
+    };
+    let mut parts = (0..).step_by(4096).zip(header.chunks(4096));
+    parts.all(|(pos, part)| is_part(pos, part))
+        && list.is_none_or(|(pos, hash)| is_part(pos, &hash))
 }
 
 /// List of free space as stored.
@@ -104,6 +186,11 @@ pub(super) fn hash_of_parts(parts: &[&[u8]]) -> u64 {
         .flat_map(|part| XXH64(part, 0).to_le_bytes())
         .collect();
     XXH64(&hashes, 0)
+}
+
+/// The last 8 bytes of a list, which hash what the list is for.
+fn hash_of_list(list: &[u8]) -> [u8; 8] {
+    list.last_chunk().copied().unwrap_or_default()
 }
 
 fn list_hash(cbytes: u64, header_len: usize, index: &[u8], pairs: &[u8], numbers: &[u8]) -> u64 {
@@ -207,7 +294,7 @@ impl Version {
         offsets: Vec<u64>,
         by_place: Vec<u64>,
         index_len: u64,
-        list_len: u64,
+        list: &[u8],
         tail_hash: u64,
     ) -> Self {
         Self {
@@ -223,10 +310,25 @@ impl Version {
             offsets,
             by_place: by_place.into(),
             index_len,
-            list_len,
+            list_len: list.len() as u64,
             tail_hash,
+            list_hash: hash_of_list(list),
             is_lost: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn mark(&self) -> Mark {
+        let hash = (self.list_len > 0).then_some(self.list_hash);
+        Mark::new(&self.header, self.trailer.len(), hash)
+    }
+
+    /// Whether the [`Self::mark`] is in `file`.
+    fn is_marked_in(&self, file: &File, base: u64) -> bool {
+        let end = self.frame_len() - self.trailer.len() as u64;
+        let list = (self.list_len > 0).then(|| (end - 8, self.list_hash));
+        is_at(&self.header, list, |buf, pos| {
+            read_file_at(file, buf, base + pos)
+        })
     }
 
     /// Read the frame at `base`, while other processes may change it.
@@ -326,7 +428,7 @@ impl Version {
                 return Err(corrupt("no data, but no trailer behind the header"));
             }
             let hash = hash_of_parts(&[&[], &[], &trailer]);
-            let mut version = Self::new(header, trailer, vec![], vec![], 0, 0, hash);
+            let mut version = Self::new(header, trailer, vec![], vec![], 0, &[], hash);
             version.frame_len = frame_len;
             return Ok((version, None));
         }
@@ -403,6 +505,7 @@ impl Version {
             index_len,
             list_len: stored.len() as u64,
             tail_hash: hash,
+            list_hash: hash_of_list(&stored),
             is_lost: AtomicBool::new(false),
         };
         Ok((version, list))
@@ -596,6 +699,18 @@ impl Version {
 
 /// A version of a frame that can be read as long as this exists, whatever other handles in
 /// this process change.
+///
+/// Another process does not know who reads here. When it changed the frame twice, the space
+/// of a chunk may hold another one. Then reading gives [`FrameError::Changed`], never a wrong
+/// chunk, on these terms:
+///
+/// - With locking on (see [`crate::schunk::FrameLock`]) nobody changes the frame during a
+///   read. If somebody did before, the version counts as lost, even if the chunk may still be
+///   there. This holds for all writers that lock, also C. Call [`Self::lock`] to read several
+///   chunks of the same version.
+/// - Without locking, a look at the header after the read tells the same. This works for
+///   writers of this crate, as they overwrite nothing before the header shows another
+///   version. C moves chunks before it writes the header, so its changes can go unnoticed.
 #[derive(Debug)]
 pub struct Snapshot<S: Storage> {
     pub(super) store: Arc<S>,
@@ -642,20 +757,18 @@ impl<S: Storage> From<Snapshot<S>> for VersionPin {
 }
 
 impl VersionPin {
-    /// Whether chunks that were read before this are those of the version. `read_header`
-    /// must fill its argument from the start of the frame. Every change by this process
-    /// is fine, but after one by somebody else nobody knows.
-    pub fn is_intact(&self, mut read_header: impl FnMut(&mut [u8]) -> bool) -> bool {
-        let mut header = vec![0; self.version.header.len()];
-        if read_header(&mut header) && header == self.version.header {
+    /// Whether chunks that were read from `file` before this, where the frame starts at
+    /// `base`, are those of the version. Every change by this process is fine, but after one
+    /// by somebody else nobody knows.
+    pub fn is_intact(&self, file: &File, base: u64) -> bool {
+        if self.version.is_marked_in(file, base) {
             return true;
         }
         // Nobody in this process changes the header now.
         let state = super::lock(&self.shared.state);
-        let is_present = state.as_ref().is_some_and(|state| {
-            header.resize(state.version.header.len(), 0);
-            read_header(&mut header) && header == state.version.header
-        });
+        let is_present = state
+            .as_ref()
+            .is_some_and(|state| state.version.is_marked_in(file, base));
         is_present && !self.version.is_lost.load(Ordering::SeqCst)
     }
 }
@@ -682,10 +795,48 @@ impl<S: Storage> Snapshot<S> {
         .map_err(FrameError::Corrupt)
     }
 
+    /// Keep others that use locks from changing the frame, or from reading it, too. `None` if
+    /// locking is off. The version that this holds may be lost already.
+    pub fn lock(&self, exclusive: bool) -> Result<Option<FrameLockGuard>, FrameError> {
+        Ok(self.store.lock_frame(exclusive)?)
+    }
+
+    /// Do `read` so that the result belongs to this version.
+    fn read_checked<T>(&self, read: impl Fn() -> Result<T, FrameError>) -> Result<T, FrameError> {
+        let is_lost = || self.version.is_lost.load(Ordering::SeqCst);
+        // This also notes that this version is lost.
+        let look = |guard: Option<&FrameLockGuard>| {
+            FrameFile::present_version(&self.store, self.base, &self.shared, guard)
+        };
+        if let Some(guard) = self.store.lock_frame(false)? {
+            if !self.shared.is_current(Some(&guard)) {
+                look(Some(&guard))?;
+            }
+            return match is_lost() {
+                true => Err(FrameError::Changed),
+                false => read(),
+            };
+        }
+        if self.shared.is_alone() {
+            return read();
+        }
+        for _ in 0..50 {
+            if is_lost() {
+                break;
+            }
+            let result = read();
+            if self.shared.has_known_version(&*self.store, self.base) && !is_lost() {
+                return result;
+            }
+            look(None)?;
+        }
+        Err(FrameError::Changed)
+    }
+
     pub fn chunk_header(&self, idx: usize) -> Result<ChunkHeader, FrameError> {
         let offset = self.offset(idx)?;
         if is_stored(offset) {
-            return self.version.header_at(&*self.store, self.base, offset);
+            return self.read_checked(|| self.version.header_at(&*self.store, self.base, offset));
         }
         ChunkHeader::read(&self.special_chunk(idx, offset)?)
             .map_err(|_| corrupt("invalid special chunk"))
@@ -695,7 +846,7 @@ impl<S: Storage> Snapshot<S> {
     pub fn read_chunk(&self, idx: usize) -> Result<Vec<u8>, FrameError> {
         let offset = self.offset(idx)?;
         match is_stored(offset) {
-            true => self.read_stored(offset),
+            true => self.read_checked(|| self.read_stored(offset)),
             false => self.special_chunk(idx, offset),
         }
     }
