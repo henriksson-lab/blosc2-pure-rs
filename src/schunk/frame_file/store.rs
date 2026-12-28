@@ -165,7 +165,7 @@ impl Snapshot<DiskFile> {
 
     /// Whether [`FrameFile`] was the last to change the frame.
     pub(in crate::schunk) fn has_free_list(&self) -> bool {
-        self.version.stamp.is_some()
+        self.version.stamp().is_some()
     }
 }
 

@@ -52,11 +52,11 @@ Not checked by C: overlaps, gaps, order, and `cbytes` against the sum of the chu
   Without it, every append would leave a gap as large as the index.
 - **Free list**, directly before the trailer:
 
-      compressed pairs of u64 | "b2free\0\3" | count u32 | length of the pairs u32 | flags u32 | 0 u32 | stamp 16 bytes | XXH64
+      compressed pairs of u64 | "b2free\0\3" | count u32 | length of the pairs u32 | flags u32 (1 incomplete, 2 looked for more, 4 has readers) | 0 u32 | stamp 16 bytes | XXH64
 
   All numbers are little-endian. A pair is the distance from the end of the gap before, and the length. Flag 1: there can be
-  gaps that are not listed. Flag 2: reading headers to find more was of no use. The hash covers `cbytes`, `header_len`, the hash
-  of the index, the hash of the pairs, and the fields before it. The stamp is explained in "Knowing a version again". The space from the last chunk to the index
+  gaps that are not listed. Flag 2: reading headers to find more was of no use. The hash covers
+  a hash of `cbytes`, `header_len`, index and pairs, and the fields before it. The stamp is explained in "Knowing a version again". The space from the last chunk to the index
   is not listed, as it follows from the other fields. Gaps below 1/16 of the mean chunk are left out.
 - **Spare**: only there after a kill, or if other data follow the frame. See "Data behind the frame".
 - **`frame_len` is one more than before, modulo 4096.** Up to 4095 bytes before the index are used for that. Open readers
@@ -132,6 +132,14 @@ Claim: if header, stamp and trailer are those that we know, no chunk has moved o
   damaged by C. A chunk can then reach over the place of others that the old index has, but we take none of these places for free.
 - An edit of ours that was killed or failed before its switch only wrote to free space.
 - A copy of the file that is written back holds the chunks from when it had this stamp.
+
+**Older versions that a process still reads.** Process A holds a snapshot of version 1 and switches to version 2. The chunks that only version 1
+has are free for others, in the list, behind the last chunk or in front of the first one. If process B writes there and is killed before its switch, header and
+stamp are still those of version 2, and A would take what B wrote for its own old chunk. So A sets a flag in the list ("has readers"). The first edit
+of another process then puts a new stamp into the end of the list (48 bytes, in place), before it writes or cuts anything. A looks at the stamp
+after each read, and gives an error from then on. For a frame without chunks, a file that goes on behind the marker is the flag, and the marker gets the stamp.
+Leaving the gaps out of the list would not be enough: the space behind the last chunk is always free, and without a valid list the gaps are found
+by the headers of chunks. It would also lose the space until `compact` when A is killed.
 
 ### The header write
 - Bytes 16-46: `frame_len` (16-23), flags, `nbytes` (30-37), `cbytes` (39-46): 31 bytes. Up to byte 61 if the chunk size

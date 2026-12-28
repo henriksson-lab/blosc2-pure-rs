@@ -8,8 +8,9 @@ use crate::header::ChunkHeader;
 use crate::schunk::frame::{self, FrameChunkSpec};
 use crate::schunk::{FrameLockGuard, Metalayer};
 use std::fs::File;
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use zstd_pure_rs::common::xxhash::XXH64;
 
@@ -37,6 +38,10 @@ const LIST_STAMP: usize = 24;
 const LIST_IS_INCOMPLETE: u32 = 1;
 /// Set if looking for more was of no use.
 const LIST_IS_PROBED: u32 = 2;
+/// Set if the process that wrote this still read older versions. Their chunks count as free,
+/// but nobody else may write there before the stamp is another one, see
+/// [`super::FrameFile::claim`].
+const LIST_HAS_READERS: u32 = 4;
 
 /// Parts of a file that are longer than this must not have a hole of this size.
 const DENSE_STEP: u64 = 16 << 20;
@@ -87,6 +92,7 @@ pub(super) enum Presence {
 pub(super) struct ListFlags {
     pub is_complete: bool,
     pub is_probed: bool,
+    pub has_readers: bool,
 }
 
 /// Header, index and trailer of a frame, as they were when it was opened or changed.
@@ -107,15 +113,21 @@ pub struct Version {
     /// The offsets of stored chunks in ascending order, each one once.
     by_place: OnceLock<Vec<u64>>,
     pub(super) index_len: u64,
-    /// The end of the list of free space, with a hash of all before it.
-    list_end: Vec<u8>,
     /// Hash of index and trailer, if there is no list.
     tail_hash: u64,
-    /// `None` if C wrote it last.
-    pub(super) stamp: Option<Stamp>,
-    mark: Mark,
+    seal: Mutex<Arc<Seal>>,
     /// Somebody else changed the frame after this version, and may have used its space.
     pub(super) is_lost: AtomicBool,
+}
+
+/// What tells a version from others with the same content.
+#[derive(Debug)]
+pub(super) struct Seal {
+    /// `None` if C wrote it last.
+    pub stamp: Option<Stamp>,
+    /// The end of the list of free space, with a hash of all before it.
+    list_end: Vec<u8>,
+    pub mark: Mark,
 }
 
 /// Bytes before the trailer that belong to a [`Mark`]: stamp and hash of the list, or the end
@@ -217,6 +229,19 @@ pub(super) struct StoredList {
     pairs: Vec<u8>,
     count: usize,
     pub flags: ListFlags,
+    /// See [`hash_of_list`].
+    hash: u64,
+}
+
+impl StoredList {
+    /// The end of the list with another stamp, for the same version without readers.
+    pub fn with_stamp(&self, stamp: &Stamp) -> Vec<u8> {
+        let flags = ListFlags {
+            has_readers: false,
+            ..self.flags
+        };
+        end_with(self.hash, self.pairs.len(), self.count, flags, stamp)
+    }
 }
 
 pub(super) fn be<const N: usize>(data: &[u8], at: usize) -> [u8; N] {
@@ -271,14 +296,10 @@ fn read_dense<S: Storage>(store: &S, pos: u64, len: u64) -> Result<Vec<u8>, Fram
     Ok(data)
 }
 
-fn list_hash(cbytes: u64, header_len: usize, index: &[u8], pairs: &[u8], numbers: &[u8]) -> u64 {
-    let mut bound = Vec::with_capacity(64);
-    bound.extend_from_slice(&cbytes.to_le_bytes());
-    bound.extend_from_slice(&(header_len as u64).to_le_bytes());
-    bound.extend_from_slice(&XXH64(index, 0).to_le_bytes());
-    bound.extend_from_slice(&XXH64(pairs, 0).to_le_bytes());
-    bound.extend_from_slice(numbers);
-    XXH64(&bound, 0)
+/// Of all that a list belongs to. The end of the list has a hash of this and of itself.
+fn hash_of_list(cbytes: u64, header_len: usize, index: &[u8], pairs: &[u8]) -> u64 {
+    let place = [cbytes.to_le_bytes(), (header_len as u64).to_le_bytes()].concat();
+    hash_of_parts(&[&place, index, pairs])
 }
 
 /// Compressed pairs for [`finish_list`]: the distance of each gap from the end of the one
@@ -307,9 +328,14 @@ pub(super) fn finish_list(
     flags: ListFlags,
     stamp: &Stamp,
 ) -> Vec<u8> {
+    let hash = hash_of_list(cbytes, header_len, index, pairs);
+    end_with(hash, pairs.len(), count, flags, stamp)
+}
+
+fn end_with(hash: u64, pairs_len: usize, count: usize, flags: ListFlags, stamp: &Stamp) -> Vec<u8> {
     let mut end = LIST_MAGIC.to_vec();
     end.extend_from_slice(&(count as u32).to_le_bytes());
-    end.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+    end.extend_from_slice(&(pairs_len as u32).to_le_bytes());
     let mut bits = 0u32;
     if !flags.is_complete {
         bits |= LIST_IS_INCOMPLETE;
@@ -317,12 +343,20 @@ pub(super) fn finish_list(
     if flags.is_probed {
         bits |= LIST_IS_PROBED;
     }
+    if flags.has_readers {
+        bits |= LIST_HAS_READERS;
+    }
     end.extend_from_slice(&bits.to_le_bytes());
     end.extend_from_slice(&[0; 4]);
     end.extend_from_slice(stamp);
-    let hash = list_hash(cbytes, header_len, index, pairs, &end[8..40]);
+    let hash = hash_of_end(hash, &end);
     end.extend_from_slice(&hash.to_le_bytes());
     end
+}
+
+/// The hash that the end of a list has in its last 8 bytes.
+fn hash_of_end(hash: u64, end: &[u8]) -> u64 {
+    XXH64(&[&hash.to_le_bytes(), &end[8..40]].concat(), 0)
 }
 
 impl StoredList {
@@ -382,10 +416,14 @@ impl Version {
         stamp: Option<Stamp>,
     ) -> Self {
         Self {
-            mark: match offsets.is_empty() {
-                true => Mark::of_empty(&header, stamp),
-                false => Mark::of_chunks(&header, trailer.len() as u64, list),
-            },
+            seal: Mutex::new(Arc::new(Seal {
+                mark: match offsets.is_empty() {
+                    true => Mark::of_empty(&header, stamp),
+                    false => Mark::of_chunks(&header, trailer.len() as u64, list),
+                },
+                list_end: end_of_list(list),
+                stamp,
+            })),
             frame_len: u64::from_be_bytes(be(&header, FRAME_LEN)),
             nbytes: i64::from_be_bytes(be(&header, NBYTES)),
             cbytes: match offsets.is_empty() {
@@ -398,15 +436,38 @@ impl Version {
             offsets,
             by_place: by_place.into(),
             index_len,
-            list_end: end_of_list(list),
             tail_hash: 0,
-            stamp,
             is_lost: AtomicBool::new(false),
         }
     }
 
     pub(super) fn mark(&self) -> Mark {
-        self.mark.clone()
+        self.seal().mark.clone()
+    }
+
+    pub(super) fn stamp(&self) -> Option<Stamp> {
+        self.seal().stamp
+    }
+
+    pub(super) fn seal(&self) -> Arc<Seal> {
+        super::lock(&self.seal).clone()
+    }
+
+    /// What this version has with another stamp. `list_end` is empty without chunks.
+    pub(super) fn new_seal(&self, stamp: Stamp, list_end: Vec<u8>) -> Seal {
+        Seal {
+            mark: match self.offsets.is_empty() {
+                true => Mark::of_empty(&self.header, Some(stamp)),
+                false => Mark::of_chunks(&self.header, self.trailer.len() as u64, &list_end),
+            },
+            list_end,
+            stamp: Some(stamp),
+        }
+    }
+
+    /// The file has this now.
+    pub(super) fn set_seal(&self, seal: Seal) {
+        *super::lock(&self.seal) = Arc::new(seal);
     }
 
     /// Read the frame at `base`, while other processes may change it.
@@ -593,10 +654,12 @@ impl Version {
             offsets,
             by_place: OnceLock::new(),
             index_len,
-            mark,
+            seal: Mutex::new(Arc::new(Seal {
+                mark,
+                stamp: list.as_ref().map(|_| be(&list_end, LIST_STAMP)),
+                list_end,
+            })),
             tail_hash,
-            stamp: list.as_ref().map(|_| be(&list_end, LIST_STAMP)),
-            list_end,
             is_lost: AtomicBool::new(false),
         };
         Ok((version, list))
@@ -626,8 +689,8 @@ impl Version {
             return none;
         }
         let mut stored = read_dense(store, pos, pairs_len)?;
-        let hash = list_hash(cbytes, header_len, index, &stored, &end[8..40]);
-        if hash.to_le_bytes() != end[40..] {
+        let hash = hash_of_list(cbytes, header_len, index, &stored);
+        if hash_of_end(hash, &end).to_le_bytes() != end[40..] {
             return none;
         }
         let list = StoredList {
@@ -636,7 +699,9 @@ impl Version {
             flags: ListFlags {
                 is_complete: number(16) & LIST_IS_INCOMPLETE == 0,
                 is_probed: number(16) & LIST_IS_PROBED != 0,
+                has_readers: number(16) & LIST_HAS_READERS != 0,
             },
+            hash,
         };
         stored.extend(end);
         Ok((Some(list), stored))
@@ -649,19 +714,21 @@ impl Version {
             true => self.frame_len + MARKER_STAMP as u64,
             false => self.list_end_at() + LIST_STAMP as u64,
         };
-        self.stamp.map(|stamp| (at, stamp))
+        self.stamp().map(|stamp| (at, stamp))
     }
 
     /// Whether both were the same state of one file.
     pub(super) fn is_same(&self, other: &Self) -> bool {
-        self.stamp == other.stamp && self.header == other.header && self.trailer == other.trailer
+        self.stamp() == other.stamp()
+            && self.header == other.header
+            && self.trailer == other.trailer
     }
 
     pub(super) fn has_chunks(&self) -> bool {
         !self.offsets.is_empty()
     }
 
-    fn list_end_at(&self) -> u64 {
+    pub(super) fn list_end_at(&self) -> u64 {
         self.frame_len - self.trailer.len() as u64 - LIST_END as u64
     }
 
@@ -677,7 +744,7 @@ impl Version {
 
     /// Length of the file if the frame starts it and nothing else is in there.
     pub(super) fn file_len(&self) -> u64 {
-        match self.offsets.is_empty() && self.stamp.is_some() {
+        match self.offsets.is_empty() && self.stamp().is_some() {
             true => self.frame_len + MARKER,
             false => self.frame_len,
         }
@@ -708,14 +775,15 @@ impl Version {
                 _ => Presence::Likely,
             });
         }
-        if self.stamp.is_some() {
+        let seal = self.seal();
+        if seal.stamp.is_some() {
             let end = read_part(
                 store,
                 base + self.list_end_at(),
                 LIST_END as u64 + trailer_len,
             )?;
             let (list_end, trailer) = end.split_at(LIST_END);
-            return Ok(match list_end == self.list_end && trailer == self.trailer {
+            return Ok(match list_end == seal.list_end && trailer == self.trailer {
                 true => Presence::Sure,
                 false => Presence::No,
             });
@@ -864,7 +932,8 @@ impl Version {
 ///   chunks of the same version.
 /// - Without locking, a look at the header after the read tells the same. This works for
 ///   writers of this crate, as they overwrite nothing before the header shows another
-///   version. C moves chunks before it writes the header, so its changes can go unnoticed.
+///   version, or this one another stamp if older ones are still read. C moves chunks
+///   before it writes the header, so its changes can go unnoticed.
 #[derive(Debug)]
 pub struct Snapshot<S: Storage> {
     /// Knows which versions are in use. This goes before the file is closed, as another file
@@ -916,14 +985,14 @@ impl VersionPin {
     /// `base`, are those of the version. Every change by this process is fine, but after one
     /// by somebody else nobody knows.
     pub fn is_intact(&self, file: &File, base: u64) -> bool {
-        if self.version.mark.is_in_file(file, base) {
+        if self.version.seal().mark.is_in_file(file, base) {
             return true;
         }
         // Nobody in this process changes the header now.
         let state = super::lock(&self.shared.state);
         let is_present = state
             .as_ref()
-            .is_some_and(|state| state.version.mark.is_in_file(file, base));
+            .is_some_and(|state| state.version.seal().mark.is_in_file(file, base));
         is_present && !self.version.is_lost.load(Ordering::SeqCst)
     }
 }
@@ -972,7 +1041,10 @@ impl<S: Storage> Snapshot<S> {
             FrameFile::present_version(&self.store, self.base, &self.shared, guard)
         };
         if let Some(guard) = self.store.lock_frame(false)? {
-            if !self.shared.is_current(Some(&guard)) {
+            // The number in a lock file that was removed starts again.
+            let is_known =
+                || self.shared.is_alone() || self.shared.has_known_version(&*self.store, self.base);
+            if !self.shared.is_current(Some(&guard)) || !is_known() {
                 look(Some(&guard))?;
             }
             return match is_lost() {
@@ -991,7 +1063,12 @@ impl<S: Storage> Snapshot<S> {
             if self.shared.has_known_version(&*self.store, self.base) && !is_lost() {
                 return result;
             }
-            look(None)?;
+            match look(None) {
+                // Others change it so often that no whole version could be read.
+                Err(FrameError::Corrupt(_)) => break,
+                Err(FrameError::Io(err)) if err.kind() == ErrorKind::UnexpectedEof => break,
+                looked => looked?,
+            };
         }
         Err(FrameError::Changed)
     }

@@ -3,11 +3,15 @@
 mod frame_file_util;
 
 use blosc2_pure_rs::compress::{self, CParams, DParams};
-use blosc2_pure_rs::schunk::frame_file::{trailer_with, Edit, FrameError, FrameFile, Storage};
+use blosc2_pure_rs::schunk::frame_file::{
+    trailer_with, DiskFile, Edit, FileKey, FrameError, FrameFile, Replaced, Storage,
+};
 use blosc2_pure_rs::schunk::{LazySchunk, Metalayer, Schunk, StdioParams};
 use frame_file_util::random::{run, Mem, R};
 use frame_file_util::Memory;
 use std::borrow::Cow;
+use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
@@ -812,4 +816,245 @@ fn others_can_use_a_new_file_at_once() {
     expected.sort_unstable();
     assert!(data == expected);
     assert!(std::fs::read(&path).unwrap().ends_with(b"other data"));
+}
+
+/// Ends the process when it is going to change the header.
+struct KilledBeforeSwitch(DiskFile);
+
+impl Storage for KilledBeforeSwitch {
+    fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<()> {
+        self.0.read_at(buf, pos)
+    }
+    fn write_at(&self, buf: &[u8], pos: u64) -> io::Result<()> {
+        if pos < 87 {
+            std::process::abort();
+        }
+        self.0.write_at(buf, pos)
+    }
+    fn size(&self) -> io::Result<u64> {
+        self.0.size()
+    }
+    fn set_size(&self, size: u64) -> io::Result<()> {
+        self.0.set_size(size)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.0.sync()
+    }
+    fn lock(&self) -> io::Result<()> {
+        self.0.lock()
+    }
+    fn unlock(&self) {
+        self.0.unlock()
+    }
+    fn is_current(&self) -> bool {
+        self.0.is_current()
+    }
+    fn key(&self) -> io::Result<Option<FileKey>> {
+        self.0.key()
+    }
+}
+
+/// Run `test` in another process, which finds `path` and `what` in the environment.
+fn run_other_process(test: &str, path: &Path, what: &str) -> std::process::ExitStatus {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact"])
+        .env(OTHER_PROCESS, path)
+        .env("BLOSC2_TEST_WHAT", what)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap()
+}
+
+/// Another process writes into space that only an old version uses which is read here, and
+/// is killed before its switch. The header does not show that.
+#[test]
+#[cfg(unix)]
+fn a_process_killed_before_its_switch_is_noticed() {
+    let new = |idx: usize| raw(1000, 50 + idx as u64).1;
+    if let Ok(path) = std::env::var(OTHER_PROCESS) {
+        let store = DiskFile::open(path, true).unwrap();
+        let mut frame = FrameFile::with_storage(KilledBeforeSwitch(store), 0).unwrap();
+        let count = std::env::var("BLOSC2_TEST_WHAT").unwrap().parse().unwrap();
+        let _ = frame.commit(&Edit {
+            inserted: (0..count).map(|idx| (0, Cow::Owned(new(idx)))).collect(),
+            ..Edit::default()
+        });
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame.b2frame");
+    let mut noticed = 0;
+    // Which chunks only the old version has: in the middle, first, last, all.
+    for deleted in [vec![2, 3], vec![0, 1], vec![4, 5], (0..6).collect()] {
+        for count in [1, 2, 8] {
+            for behind in [&b""[..], b"other data"] {
+                let mut file = frame_of((0..6).map(|idx| raw(1000, idx).1));
+                file.extend(behind);
+                std::fs::write(&path, file).unwrap();
+                let mut frame = FrameFile::open(&path, 0, true).unwrap();
+                // Something with a list and room.
+                frame.commit(&replace(5, raw(900, 5).1)).unwrap();
+                frame.commit(&replace(5, raw(1000, 5).1)).unwrap();
+                let held = frame.snapshot();
+                let lazy = LazySchunk::open_with(&path, 0, StdioParams::default()).unwrap();
+                frame.options.rewrite_limit = 0;
+                let is_done = frame.commit(&delete(deleted.clone())).is_ok();
+                let check = |is_known: bool| {
+                    let mut lost = 0;
+                    for idx in 0..6 {
+                        match held.read_chunk(idx) {
+                            Ok(chunk) => assert!(chunk == raw(1000, idx as u64).1),
+                            Err(FrameError::Changed) => lost += 1,
+                            Err(err) => panic!("{err:?}"),
+                        }
+                        if let Ok(data) = lazy.decompress_chunk(idx as i64) {
+                            assert!(data == raw(1000, idx as u64).0);
+                        }
+                    }
+                    assert!(!is_known || lost == 0);
+                    lost
+                };
+                check(true);
+                let test = "a_process_killed_before_its_switch_is_noticed";
+                run_other_process(test, &path, &count.to_string());
+                noticed += usize::from(check(false) > 0);
+                // The other one changed nothing.
+                frame.refresh().unwrap();
+                let kept: Vec<u64> = match is_done {
+                    true => (0..6)
+                        .filter(|idx| !deleted.contains(idx))
+                        .map(|i| i as u64)
+                        .collect(),
+                    false => (0..6).collect(),
+                };
+                for frame in [&frame, &FrameFile::open(&path, 0, false).unwrap()] {
+                    let chunks = (0..frame.nchunks()).map(|idx| frame.read_chunk(idx).unwrap());
+                    assert!(chunks.eq(kept.iter().map(|&idx| raw(1000, idx).1)));
+                }
+                assert!(std::fs::read(&path).unwrap().ends_with(behind) || behind.is_empty());
+                // And the space is not lost.
+                drop((held, lazy));
+                if is_done && !kept.is_empty() {
+                    let len = std::fs::metadata(&path).unwrap().len();
+                    for idx in 0..2 {
+                        frame.commit(&append(0, raw(990, idx).1)).unwrap();
+                    }
+                    frame.compact(u64::MAX).unwrap();
+                    assert!(std::fs::metadata(&path).unwrap().len() <= len + 2500);
+                }
+            }
+        }
+    }
+    println!("{noticed} noticed");
+    assert!(noticed >= 12, "{noticed}");
+}
+
+/// The number in a new lock file can be the same as in the old one.
+#[test]
+#[cfg(unix)]
+fn a_removed_lock_file_hides_no_changes() {
+    if let Ok(path) = std::env::var(OTHER_PROCESS) {
+        let locking = StdioParams { locking: true };
+        let mut frame = FrameFile::open_with(&path, 0, true, locking).unwrap();
+        let count: u64 = std::env::var("BLOSC2_TEST_WHAT").unwrap().parse().unwrap();
+        for round in 0..count {
+            let idx = round as usize % 2 * 3;
+            frame
+                .commit(&replace(idx, raw(1000, 50 + round).1))
+                .unwrap();
+        }
+        return;
+    }
+    for count in 1..8 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.b2frame");
+        std::fs::write(&path, frame_of((0..6).map(|idx| raw(1000, idx).1))).unwrap();
+        let locking = StdioParams { locking: true };
+        let mut frame = FrameFile::open_with(&path, 0, true, locking).unwrap();
+        for round in 0..3 {
+            frame.commit(&replace(5, raw(1000, 40 + round).1)).unwrap();
+        }
+        let held = frame.snapshot();
+        let lazy = LazySchunk::open_with(&path, 0, locking).unwrap();
+        held.read_chunk(0).unwrap();
+        std::fs::remove_file(dir.path().join("frame.b2frame.b2lock")).unwrap();
+        let test = "a_removed_lock_file_hides_no_changes";
+        assert!(run_other_process(test, &path, &count.to_string()).success());
+        let result = held.read_chunk(0);
+        assert!(matches!(result, Err(FrameError::Changed)), "{result:?}");
+        let newest = raw(1000, 50 + (count - 1) / 2 * 2).0;
+        assert!(lazy.decompress_chunk(0).unwrap() == newest);
+        let result = frame.commit(&replace(2, raw(900, 77).1));
+        assert!(matches!(result, Err(FrameError::Changed)), "{result:?}");
+        frame.refresh().unwrap();
+        frame.commit(&replace(2, raw(900, 77).1)).unwrap();
+        assert!(data_of(&frame, 0) == newest);
+    }
+}
+
+/// Memory with the number that a file has on disk.
+#[derive(Debug)]
+struct Numbered {
+    memory: Memory,
+    number: u64,
+    /// The one that the next file gets.
+    next: u64,
+}
+
+impl Storage for Numbered {
+    fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<()> {
+        self.memory.read_at(buf, pos)
+    }
+    fn write_at(&self, buf: &[u8], pos: u64) -> io::Result<()> {
+        self.memory.write_at(buf, pos)
+    }
+    fn size(&self) -> io::Result<u64> {
+        self.memory.size()
+    }
+    fn set_size(&self, size: u64) -> io::Result<()> {
+        self.memory.set_size(size)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.memory.sync()
+    }
+    fn replace(&self, content: &[u8], sync: bool) -> io::Result<Replaced<Self>> {
+        let replaced = self.memory.replace(content, sync)?;
+        Ok(Replaced {
+            store: replaced.store.map(|memory| Self {
+                memory,
+                number: self.next,
+                next: self.next,
+            }),
+            not_synced: replaced.not_synced,
+        })
+    }
+    fn key(&self) -> io::Result<Option<FileKey>> {
+        Ok(Some(FileKey::Inode(u64::MAX, self.number)))
+    }
+}
+
+/// The system gives the number of a removed file to a new one, while something in this
+/// process still knows the old file.
+#[test]
+fn a_new_file_can_have_the_number_of_a_removed_one() {
+    let open = |number, next| {
+        let mut file = frame_of((0..4).map(|idx| raw(1000, idx).1));
+        file.extend(b"other data");
+        let memory = Memory::new(file);
+        let store = Numbered {
+            memory,
+            number,
+            next,
+        };
+        FrameFile::with_storage(store, 0).unwrap()
+    };
+    let removed = open(1, 1);
+    let mut frame = open(2, 1);
+    for idx in 4..8 {
+        frame.commit(&append(idx, raw(1000, idx as u64).1)).unwrap();
+        for idx in 0..=idx {
+            assert!(data_of(&frame, idx) == raw(1000, idx as u64).0);
+        }
+    }
+    drop(removed);
 }

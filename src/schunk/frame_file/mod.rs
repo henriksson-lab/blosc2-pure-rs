@@ -29,6 +29,8 @@
 //! - **Knowing a version again.** Each version has a stamp that no other one ever has, in
 //!   the list of free space, or in the marker behind a frame without chunks. While it is
 //!   there, no chunk has moved or grown. C keeps it only if it leaves the chunks alone.
+//!   If another process may read older versions, the first edit changes the stamp before
+//!   anything else, so that it notices.
 //!   Without a stamp nothing is kept between edits. The document has the reasons.
 //! - **Files that were made to do harm** cannot make an edit overwrite memory or a chunk by
 //!   a wrong list. Chunks that overlap are found if they are near the place that is
@@ -251,6 +253,8 @@ struct State {
     sync_failed: bool,
     /// The file goes on behind the frame for older versions, see [`FrameFile::trim`].
     is_long: bool,
+    /// Another process may still read older versions, see [`FrameFile::claim`].
+    has_foreign_readers: bool,
 }
 
 /// How far the frame can go, counted like the offsets.
@@ -316,6 +320,10 @@ fn marker_at<S: Storage>(
 impl State {
     fn new(version: Arc<Version>, list: Option<StoredList>) -> Self {
         Self {
+            has_foreign_readers: match &list {
+                Some(list) => list.flags.has_readers,
+                None => version.offsets.is_empty(),
+            },
             is_complete: version.offsets.is_empty()
                 || list.as_ref().is_some_and(|list| list.flags.is_complete),
             is_probed: list.as_ref().is_some_and(|list| list.flags.is_probed),
@@ -714,7 +722,7 @@ impl<S: Storage> FrameFile<S> {
             let found = state.version.presence_in(&**store, base);
             let found = found.unwrap_or(Presence::No);
             if found != Presence::No {
-                if found == Presence::Likely && state.version.stamp.is_some() {
+                if found == Presence::Likely && state.version.stamp().is_some() {
                     // Without chunks. Somebody added some and took them out, or our marker is
                     // lost.
                     state.distrust();
@@ -786,8 +794,62 @@ impl<S: Storage> FrameFile<S> {
             Presence::No => return Err(FrameError::Changed),
         }
         shared.has_looked(frame_guard.as_ref());
+        self.claim(state)?;
         state.prepare(&*self.store, self.base)?;
         change(self, state)
+    }
+
+    /// Give the version of another process a new stamp before anything is written to its free
+    /// space, if that process still read older versions when it wrote this one. It takes the
+    /// header for a sign that nobody else used the space of their chunks. So it would not
+    /// notice what is written there until the switch. This way it does.
+    ///
+    /// This is one small write to a part that C does not read. If the process is killed in
+    /// the middle of it, there is just no list of free space.
+    fn claim(&self, state: &mut State) -> Result<(), FrameError> {
+        if !state.has_foreign_readers {
+            return Ok(());
+        }
+        let (store, version) = (&*self.store, &*state.version);
+        let stamp = new_stamp();
+        let (at, old, new, seal) = if version.has_chunks() {
+            let Some(list) = &state.list else {
+                state.has_foreign_readers = false;
+                return Ok(());
+            };
+            let end = list.with_stamp(&stamp);
+            let at = self.base + version.list_end_at();
+            let old = read_part(store, at, LIST_END as u64)?;
+            (at, old, end.clone(), version.new_seal(stamp, end))
+        } else {
+            // There is no list, but the file is longer then.
+            let len = version.frame_len;
+            let size = store.size()?;
+            let marker = match size > self.base + version.file_len() {
+                true => marker_at(store, self.base, len, size)?,
+                false => None,
+            };
+            let Some(marker) = marker else {
+                state.has_foreign_readers = false;
+                return Ok(());
+            };
+            let new = Marker { stamp, ..marker };
+            let seal = version.new_seal(stamp, Vec::new());
+            (self.base + len, marker.to_bytes(), new.to_bytes(), seal)
+        };
+        // Readers in this process go on with it.
+        self.shared
+            .set_marks(vec![version.mark(), seal.mark.clone()]);
+        let written = store.write_at(&new, at);
+        if written.is_err() {
+            let _ = store.write_at(&old, at);
+            self.shared.set_marks(vec![version.mark()]);
+        } else {
+            self.shared.set_marks(vec![seal.mark.clone()]);
+            version.set_seal(seal);
+            state.has_foreign_readers = false;
+        }
+        Ok(written?)
     }
 
     /// Change the frame. After an error the old version is still there, in the file and for
@@ -952,6 +1014,7 @@ impl<S: Storage> FrameFile<S> {
         };
         state.space().keep();
         state.data_end = next.data_end;
+        state.has_foreign_readers = false;
         for offset in removed {
             state.lengths.remove(offset);
         }
@@ -1143,6 +1206,7 @@ impl<S: Storage> FrameFile<S> {
             ListFlags {
                 is_complete,
                 is_probed: state.is_probed,
+                has_readers: !state.resting.is_empty(),
             },
             &stamp,
         );
@@ -1242,7 +1306,7 @@ impl<S: Storage> FrameFile<S> {
             header[CBYTES..CBYTES + 8].copy_from_slice(&0u64.to_be_bytes());
             let stamp = match room {
                 // Only the metadata change.
-                _ if is_empty => old.stamp,
+                _ if is_empty => old.stamp(),
                 Room::UpTo(end) if trailer_len == end => None,
                 _ => Some(new_stamp()),
             };
@@ -1335,7 +1399,7 @@ impl<S: Storage> FrameFile<S> {
                             frame_len: old_len,
                             was,
                             end: size,
-                            stamp: old.stamp.unwrap_or_default(),
+                            stamp: old.stamp().unwrap_or_default(),
                         };
                         store.write_at(&marker.to_bytes(), base + old_len)?;
                         store.set_size(base + size)?;
@@ -1366,7 +1430,7 @@ impl<S: Storage> FrameFile<S> {
         if let Err(err) = written {
             if may_cut && !is_header_only {
                 let is_cut = store.set_size(base + old_len).is_ok();
-                if let (true, false, Some(stamp)) = (is_cut, old.has_chunks(), old.stamp) {
+                if let (true, false, Some(stamp)) = (is_cut, old.has_chunks(), old.stamp()) {
                     // Without it, the next edit just does not trust what is known.
                     let marker = own_marker(old_len, stamp, old_len + MARKER);
                     let _ = store.write_at(&marker.to_bytes(), base + old_len);
@@ -1492,6 +1556,7 @@ impl<S: Storage> FrameFile<S> {
             let flags = ListFlags {
                 is_complete: true,
                 is_probed: true,
+                has_readers: false,
             };
             let cbytes = data.len() as u64;
             let list_end = finish_list(cbytes, header.len(), &index, &[], 0, flags, &stamp);
@@ -1542,11 +1607,11 @@ impl<S: Storage> FrameFile<S> {
         } else {
             // Somebody can have opened the new file already, and even changed it.
             let mut present = lock(&shared.state);
+            // The state can also be left from a removed file that had the same number.
             let is_there = version.presence_in(&*store, self.base);
-            let is_there = is_there.is_ok_and(|presence| presence != Presence::No);
+            let is_there = is_there.is_ok_and(|found| found != Presence::No);
             match &mut *present {
                 Some(state) if state.version.is_same(&version) => state.version.clone(),
-                // This is about a removed file that had the inode before.
                 Some(state) if is_there => {
                     let version = Arc::new(version);
                     shared.go_on_from(&self.shared);
@@ -1628,7 +1693,7 @@ impl<S: Storage> FrameFile<S> {
         limit: u64,
         probes: &mut usize,
     ) -> Result<Step, FrameError> {
-        if state.version.stamp.is_none() && state.version.offsets.len() > *probes {
+        if state.version.stamp().is_none() && state.version.offsets.len() > *probes {
             // Looking at all chunks takes several calls, but what the first ones find is only
             // kept for a version with a stamp.
             state.space().begin();

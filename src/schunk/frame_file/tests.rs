@@ -139,6 +139,7 @@ fn wrong_lists_overwrite_nothing() {
         let flags = ListFlags {
             is_complete: true,
             is_probed: true,
+            has_readers: false,
         };
         let end = finish_list(
             old.cbytes,
