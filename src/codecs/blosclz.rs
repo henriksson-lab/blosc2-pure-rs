@@ -16,6 +16,16 @@
 //! If all 13 bits of the distance are set, 2 more bytes with a longer distance follow.
 //! The first token is always a literal run, with a marker in bit 5.
 //!
+//! Blizz uses a variant with shorter codes for long runs, here with `EXTENDED` set:
+//!
+//! - `0` and `1`: a run of 1 to 63 literals. The value 64 means a longer run, and 1 or 3
+//!   bytes with the rest of the length follow (see [`emit_literals`]).
+//! - `7`: a match of 9 to 264 bytes, with one extension byte.
+//! - `3`: a match from 265 bytes on. Extension words of 16 bits follow; each 65535 says that
+//!   another one follows. Other matches have at least 6 bytes, so that this code is free.
+//!
+//! The marker in the first token is in bit 6, and a stream cannot end with a match.
+//!
 //! The encoder first compresses a small part of the data without writing anything (see
 //! [`probe_ratio`]), and gives up if that part does not get smaller.
 //!
@@ -24,6 +34,8 @@
 
 /// Longest literal run of one token.
 const MAX_COPY: usize = 32;
+/// First control byte that does not mean literals, for the extended format.
+const EXTENDED_COPY: usize = 64;
 /// Shortest distance that needs the long form of a match, minus one.
 const MAX_DISTANCE: u32 = 8191;
 /// Limit for the distance of any match.
@@ -41,8 +53,8 @@ const MIN_MATCH_LEN: usize = 4;
 const PREFIX6_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Parts of the data that the probe looks at.
-const PROBE_HEAD: usize = 2048;
-const PROBE_TAIL: usize = 1024;
+pub(super) const PROBE_HEAD: usize = 2048;
+pub(super) const PROBE_TAIL: usize = 1024;
 /// The table of the probe is kept small, so that clearing it is cheap.
 const PROBE_HASH_LOG: u32 = 11;
 
@@ -495,7 +507,35 @@ fn emit<const N: usize>(out: &mut [u8], op: &mut usize, bytes: [u8; N]) -> Optio
 
 /// Append literals. Returns `None` if there is no room for them.
 #[inline(always)]
-fn emit_literals(out: &mut [u8], op: &mut usize, literals: &[u8]) -> Option<()> {
+fn emit_literals<const EXTENDED: bool>(
+    out: &mut [u8],
+    op: &mut usize,
+    mut literals: &[u8],
+) -> Option<()> {
+    if EXTENDED {
+        while literals.len() >= EXTENDED_COPY {
+            let len = literals.len().min(EXTENDED_COPY + 255 + 65535);
+            let (run, rest) = literals.split_at(len);
+            literals = rest;
+            let extra = len - EXTENDED_COPY;
+            let control = EXTENDED_COPY as u8 - 1;
+            if extra < 255 {
+                emit(out, op, [control, extra as u8])?;
+            } else {
+                let [low, high] = ((extra - 255) as u16).to_le_bytes();
+                emit(out, op, [control, 255, low, high])?;
+            }
+            out.get_mut(*op..*op + len)?.copy_from_slice(run);
+            *op += len;
+        }
+        if !literals.is_empty() {
+            let dest = out.get_mut(*op..*op + literals.len() + 1)?;
+            dest[0] = literals.len() as u8 - 1;
+            dest[1..].copy_from_slice(literals);
+            *op += literals.len() + 1;
+        }
+        return Some(());
+    }
     let (runs, rest) = literals.as_chunks::<MAX_COPY>();
     for run in runs {
         let dest = out.get_mut(*op..*op + MAX_COPY + 1)?;
@@ -515,7 +555,12 @@ fn emit_literals(out: &mut [u8], op: &mut usize, literals: &[u8]) -> Option<()> 
 /// Append a match. `len` is the length minus two, `distance` the distance minus one.
 /// Returns `None` if there is no room for it.
 #[inline(always)]
-fn emit_match(out: &mut [u8], op: &mut usize, len: usize, distance: u32) -> Option<()> {
+fn emit_match<const EXTENDED: bool>(
+    out: &mut [u8],
+    op: &mut usize,
+    len: usize,
+    distance: u32,
+) -> Option<()> {
     let is_far = distance >= MAX_DISTANCE;
     let distance_high = if is_far { 31 } else { (distance >> 8) as u8 };
     let far = distance.wrapping_sub(MAX_DISTANCE);
@@ -527,9 +572,26 @@ fn emit_match(out: &mut [u8], op: &mut usize, len: usize, distance: u32) -> Opti
             emit(out, op, [first, distance as u8])
         };
     }
-    emit(out, op, [(7 << 5) + distance_high])?;
     let mut rest = len - 7;
-    while rest >= 255 {
+    if EXTENDED && rest >= 256 {
+        emit(out, op, [(3 << 5) + distance_high])?;
+        rest -= 256;
+        loop {
+            let step = rest.min(65535);
+            emit(out, op, (step as u16).to_le_bytes())?;
+            rest -= step;
+            if step != 65535 {
+                break;
+            }
+        }
+        return if is_far {
+            emit(out, op, [255, (far >> 8) as u8, far as u8])
+        } else {
+            emit(out, op, [distance as u8])
+        };
+    }
+    emit(out, op, [(7 << 5) + distance_high])?;
+    while !EXTENDED && rest >= 255 {
         emit(out, op, [255])?;
         rest -= 255;
     }
@@ -589,7 +651,7 @@ impl Table for Table16<'_> {
 /// The main pass of the encoder. Returns the length of the output, or `None` if there is
 /// no room for it. `input` has at least 16 bytes, and `table` is empty.
 #[inline(always)]
-fn encode(
+fn encode<const EXTENDED: bool>(
     simd: impl Simd,
     level: &Level,
     input: &[u8],
@@ -709,17 +771,17 @@ fn encode(
                     dest[1..].copy_from_slice(source);
                     op += literals.len() + 1;
                 }
-                _ => emit_literals(out, &mut op, literals)?,
+                _ => emit_literals::<EXTENDED>(out, &mut op, literals)?,
             }
         }
-        emit_match(out, &mut op, len, distance)?;
+        emit_match::<EXTENDED>(out, &mut op, len, distance)?;
 
         ip = anchor + len + 2;
         lit_start = ip;
     }
 
-    emit_literals(out, &mut op, &input[lit_start..])?;
-    out[0] |= MAX_COPY as u8;
+    emit_literals::<EXTENDED>(out, &mut op, &input[lit_start..])?;
+    out[0] |= if EXTENDED { EXTENDED_COPY } else { MAX_COPY } as u8;
     Some(op)
 }
 
@@ -746,7 +808,7 @@ fn probe<const TAGGED: bool>(
 
 /// The encoder for one of the two states of [`HashState`], or for level 9 with any state.
 #[inline(always)]
-fn compress_impl<const TAGGED: bool, const LEVEL_9: bool>(
+fn compress_impl<const TAGGED: bool, const LEVEL_9: bool, const EXTENDED: bool>(
     simd: impl Simd,
     level: &Level,
     input: &[u8],
@@ -756,38 +818,38 @@ fn compress_impl<const TAGGED: bool, const LEVEL_9: bool>(
     if LEVEL_9 {
         // Any data that gets smaller is welcome here, so there is no probe.
         let entries = state.reset_to_u16();
-        return encode(simd, &LEVELS[8], input, out, Table16 { entries });
+        return encode::<EXTENDED>(simd, &LEVELS[8], input, out, Table16 { entries });
     }
     if !probe::<TAGGED>(simd, level, input, state) {
         return None;
     }
     let base = state.reset::<TAGGED>(level.hash_log, input.len());
     let entries = &mut *state.table;
-    encode(simd, level, input, out, Table32::<TAGGED> { entries, base })
+    encode::<EXTENDED>(simd, level, input, out, Table32::<TAGGED> { entries, base })
 }
 
 /// Not inlined, as the compiler makes better code for one variant at a time.
 #[inline(never)]
-fn compress_baseline<const TAGGED: bool, const LEVEL_9: bool>(
+fn compress_baseline<const TAGGED: bool, const LEVEL_9: bool, const EXTENDED: bool>(
     level: &Level,
     input: &[u8],
     out: &mut [u8],
     state: &mut HashState,
 ) -> Option<usize> {
-    compress_impl::<TAGGED, LEVEL_9>(Baseline, level, input, out, state)
+    compress_impl::<TAGGED, LEVEL_9, EXTENDED>(Baseline, level, input, out, state)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
-fn compress_avx2<const TAGGED: bool, const LEVEL_9: bool>(
+fn compress_avx2<const TAGGED: bool, const LEVEL_9: bool, const EXTENDED: bool>(
     simd: Avx2,
     level: &Level,
     input: &[u8],
     out: &mut [u8],
     state: &mut HashState,
 ) -> Option<usize> {
-    compress_impl::<TAGGED, LEVEL_9>(simd, level, input, out, state)
+    compress_impl::<TAGGED, LEVEL_9, EXTENDED>(simd, level, input, out, state)
 }
 
 /// Compress `input` into `output` using the BloscLZ codec, with a new hash table.
@@ -811,6 +873,33 @@ pub fn compress_with_state(
     output: &mut [u8],
     state: &mut HashState,
 ) -> i32 {
+    compress_dispatch::<false>(clevel, input, output, state)
+}
+
+/// [`compress_with_state`] for the extended format, which only Blizz uses.
+pub(super) fn compress_extended(
+    clevel: i32,
+    input: &[u8],
+    output: &mut [u8],
+    state: &mut HashState,
+) -> i32 {
+    compress_dispatch::<true>(clevel, input, output, state)
+}
+
+/// Whether a small sample looks compressible enough for a level from 1 to 9.
+pub(super) fn probe_passes(sample: &[u8], clevel: i32, state: &mut HashState) -> bool {
+    let base = state.reset::<false>(PROBE_HASH_LOG, sample.len());
+    let table = &mut state.table;
+    let ratio = probe_ratio::<false>(Baseline, sample, table, PROBE_HASH_LOG, base);
+    ratio >= LEVELS[clevel as usize - 1].min_ratio
+}
+
+fn compress_dispatch<const EXTENDED: bool>(
+    clevel: i32,
+    input: &[u8],
+    output: &mut [u8],
+    state: &mut HashState,
+) -> i32 {
     // C takes and returns `int` sizes.
     const MAX_LEN: usize = i32::MAX as usize;
     let maxout = output.len().min(MAX_LEN);
@@ -824,17 +913,19 @@ pub fn compress_with_state(
         // SAFETY: the CPU has the features.
         let len = unsafe {
             match (clevel, state.tagged) {
-                (9.., _) => compress_avx2::<false, true>(simd, level, input, out, state),
-                (_, true) => compress_avx2::<true, false>(simd, level, input, out, state),
-                (_, false) => compress_avx2::<false, false>(simd, level, input, out, state),
+                (9.., _) => compress_avx2::<false, true, EXTENDED>(simd, level, input, out, state),
+                (_, true) => compress_avx2::<true, false, EXTENDED>(simd, level, input, out, state),
+                (_, false) => {
+                    compress_avx2::<false, false, EXTENDED>(simd, level, input, out, state)
+                }
             }
         };
         return len.unwrap_or(0) as i32;
     }
     let len = match (clevel, state.tagged) {
-        (9.., _) => compress_baseline::<false, true>(level, input, out, state),
-        (_, true) => compress_baseline::<true, false>(level, input, out, state),
-        (_, false) => compress_baseline::<false, false>(level, input, out, state),
+        (9.., _) => compress_baseline::<false, true, EXTENDED>(level, input, out, state),
+        (_, true) => compress_baseline::<true, false, EXTENDED>(level, input, out, state),
+        (_, false) => compress_baseline::<false, false, EXTENDED>(level, input, out, state),
     };
     len.unwrap_or(0) as i32
 }
@@ -998,10 +1089,50 @@ fn read_long_len(input: &[u8], ip: &mut usize, mut len: usize, max_len: usize) -
     }
 }
 
+/// Read the length of a long match with the control byte `ctrl` in the extended format, or
+/// `None` if the input ends too early or the length is above `max_len`.
+#[inline(always)]
+fn read_extended_len(input: &[u8], ip: &mut usize, ctrl: usize, max_len: usize) -> Option<usize> {
+    if ctrl >> 5 == 7 {
+        let len = 9 + usize::from(*input.get(*ip)?);
+        *ip += 1;
+        return Some(len);
+    }
+    let mut len = 9 + 256;
+    loop {
+        let step = u16::from_le_bytes(*input.get(*ip..)?.first_chunk()?);
+        *ip += 2;
+        // No overflow, as this is checked after each step.
+        len += usize::from(step);
+        if len > max_len {
+            return None;
+        }
+        if step != u16::MAX {
+            return Some(len);
+        }
+    }
+}
+
+/// Copy a run of 64 or more literals of the extended format.
+fn copy_long_literals(input: &[u8], ip: &mut usize, out: &mut [u8], op: &mut usize) -> Option<()> {
+    let mut extra = usize::from(*input.get(*ip)?);
+    *ip += 1;
+    if extra == 255 {
+        extra += usize::from(u16::from_le_bytes(*input.get(*ip..)?.first_chunk()?));
+        *ip += 2;
+    }
+    let len = EXTENDED_COPY + extra;
+    let literals = input.get(*ip..*ip + len)?;
+    out.get_mut(*op..*op + len)?.copy_from_slice(literals);
+    *ip += len;
+    *op += len;
+    Some(())
+}
+
 /// Finish a stream from the token `ctrl` on, whose first byte has been read already.
 /// This does not need any room after the data. Returns the length of the output.
 #[inline(never)]
-fn decode_tail(
+fn decode_tail<const EXTENDED: bool>(
     input: &[u8],
     mut ip: usize,
     out: &mut [u8],
@@ -1009,9 +1140,11 @@ fn decode_tail(
     mut ctrl: usize,
 ) -> Option<usize> {
     loop {
-        if ctrl >= MAX_COPY {
+        if ctrl >= if EXTENDED { EXTENDED_COPY } else { MAX_COPY } {
             let mut len = (ctrl >> 5) + 2;
-            if ctrl >> 5 == 7 {
+            if EXTENDED && ctrl & 0x60 == 0x60 {
+                len = read_extended_len(input, &mut ip, ctrl, out.len() - op)?;
+            } else if ctrl >> 5 == 7 {
                 len = read_long_len(input, &mut ip, len, out.len() - op)?;
             } else if input.len() - ip < 2 {
                 return None;
@@ -1029,12 +1162,19 @@ fn decode_tail(
             }
             // C ends here before the copy too. No encoder ends a stream with a match.
             let Some(&next) = input.get(ip) else {
-                return Some(op);
+                return (!EXTENDED).then_some(op);
             };
             ctrl = next.into();
             ip += 1;
             copy_match(Baseline, out, op, distance, len);
             op += len;
+        } else if EXTENDED && ctrl == EXTENDED_COPY - 1 {
+            copy_long_literals(input, &mut ip, out, &mut op)?;
+            let Some(&next) = input.get(ip) else {
+                return Some(op);
+            };
+            ctrl = next.into();
+            ip += 1;
         } else {
             let len = ctrl + 1;
             let literals = input.get(ip..ip + len)?;
@@ -1050,41 +1190,63 @@ fn decode_tail(
     }
 }
 
-/// Input and output that must be left for a round of the fast loop: a token with 32 literals
-/// and the next one, up to the first byte of the one after that.
-const FAST_INPUT: usize = MAX_COPY + 6;
-const FAST_OUTPUT: usize = MAX_COPY + 32;
-
 /// Decode a stream. Returns the length of the output, or `None` if the stream is bad.
 #[inline(always)]
-fn decode(simd: impl Simd, input: &[u8], out: &mut [u8]) -> Option<usize> {
-    let mut ctrl = usize::from(*input.first()?) & (MAX_COPY - 1);
+fn decode<const EXTENDED: bool>(simd: impl Simd, input: &[u8], out: &mut [u8]) -> Option<usize> {
+    // Input and output that must be left for a round of the fast loop: a token with the
+    // most literals and the next one, up to the first byte of the one after that.
+    let max_copy = if EXTENDED { EXTENDED_COPY } else { MAX_COPY };
+    let (fast_input, fast_output) = (max_copy + 6, max_copy + 32);
+
+    let first = usize::from(*input.first()?);
+    if EXTENDED && first & 0xc0 != EXTENDED_COPY {
+        return None;
+    }
+    let mut ctrl = first & (max_copy - 1);
     let mut ip = 1;
     let mut op = 0;
 
     // What is left never gets below these inside of the loop, so it needs few checks.
-    let ip_limit = input.len().saturating_sub(FAST_INPUT);
-    let op_limit = out.len().saturating_sub(FAST_OUTPUT);
+    let ip_limit = input.len().saturating_sub(fast_input);
+    let op_limit = out.len().saturating_sub(fast_output);
     while ip < ip_limit && op < op_limit {
         let src = input.as_ptr();
         let dest = out.as_mut_ptr();
-        if ctrl < MAX_COPY {
-            // SAFETY: more than `FAST_INPUT` and `FAST_OUTPUT` bytes are left, which is enough
-            // for 32 literals and the byte after them.
+        if ctrl < max_copy {
+            if EXTENDED && ctrl == EXTENDED_COPY - 1 {
+                copy_long_literals(input, &mut ip, out, &mut op)?;
+                let Some(&next) = input.get(ip) else {
+                    return Some(op);
+                };
+                ctrl = next.into();
+                ip += 1;
+                continue;
+            }
+            // SAFETY: more than `fast_input` and `fast_output` bytes are left, which is enough
+            // for `max_copy` literals and the byte after them.
             unsafe {
-                copy_block::<MAX_COPY>(src.add(ip), dest.add(op));
+                if EXTENDED {
+                    copy_block::<EXTENDED_COPY>(src.add(ip), dest.add(op));
+                } else {
+                    copy_block::<MAX_COPY>(src.add(ip), dest.add(op));
+                }
                 op += ctrl + 1;
                 ip += ctrl + 1;
                 ctrl = usize::from(*src.add(ip));
             }
             ip += 1;
-            if ctrl < MAX_COPY {
+            if ctrl < max_copy {
                 continue;
             }
         }
 
         // At least 6 bytes of input and 33 of output are left here.
-        if ctrl < 7 << 5 {
+        let is_short = if EXTENDED {
+            ctrl & 0x60 != 0x60
+        } else {
+            ctrl < 7 << 5
+        };
+        if is_short {
             let len = (ctrl >> 5) + 2;
             // SAFETY: there are 6 more bytes, and this reads at most 4.
             let distance = unsafe {
@@ -1119,7 +1281,9 @@ fn decode(simd: impl Simd, input: &[u8], out: &mut [u8]) -> Option<usize> {
         }
 
         let mut len = usize::from(input[ip]);
-        if len != 255 {
+        if EXTENDED {
+            len = read_extended_len(input, &mut ip, ctrl, out.len() - op)?;
+        } else if len != 255 {
             len += 9;
             ip += 1;
         } else {
@@ -1138,20 +1302,24 @@ fn decode(simd: impl Simd, input: &[u8], out: &mut [u8]) -> Option<usize> {
         }
         // As in `decode_tail`.
         let Some(&next) = input.get(ip) else {
-            return Some(op);
+            return (!EXTENDED).then_some(op);
         };
         ctrl = next.into();
         ip += 1;
         copy_match(simd, out, op, distance, len);
         op += len;
     }
-    decode_tail(input, ip, out, op, ctrl)
+    decode_tail::<EXTENDED>(input, ip, out, op, ctrl)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn decompress_avx2(simd: Avx2, input: &[u8], out: &mut [u8]) -> Option<usize> {
-    decode(simd, input, out)
+fn decompress_avx2<const EXTENDED: bool>(
+    simd: Avx2,
+    input: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    decode::<EXTENDED>(simd, input, out)
 }
 
 /// Decompress a BloscLZ stream into `output`.
@@ -1159,15 +1327,24 @@ fn decompress_avx2(simd: Avx2, input: &[u8], out: &mut [u8]) -> Option<usize> {
 /// Returns the number of decompressed bytes, or `0` if the stream is bad or does not fit.
 /// `output` may have been changed anywhere even then.
 pub fn decompress(input: &[u8], output: &mut [u8]) -> i32 {
+    decompress_dispatch::<false>(input, output)
+}
+
+/// [`decompress`] for the extended format, which only Blizz uses.
+pub(super) fn decompress_extended(input: &[u8], output: &mut [u8]) -> i32 {
+    decompress_dispatch::<true>(input, output)
+}
+
+fn decompress_dispatch<const EXTENDED: bool>(input: &[u8], output: &mut [u8]) -> i32 {
     // C takes and returns `int` sizes.
     let maxout = output.len().min(i32::MAX as usize);
     let out = &mut output[..maxout];
     #[cfg(target_arch = "x86_64")]
     if let Some(simd) = Avx2::detect() {
         // SAFETY: the CPU has the features.
-        return unsafe { decompress_avx2(simd, input, out) }.unwrap_or(0) as i32;
+        return unsafe { decompress_avx2::<EXTENDED>(simd, input, out) }.unwrap_or(0) as i32;
     }
-    decode(Baseline, input, out).unwrap_or(0) as i32
+    decode::<EXTENDED>(Baseline, input, out).unwrap_or(0) as i32
 }
 
 #[cfg(test)]
@@ -1551,5 +1728,48 @@ mod tests {
         let mut input = [b'X'; 33];
         input[0] = 31;
         assert_eq!(decompress(&input, &mut [0; 10]), 0);
+    }
+
+    // Upstream: test_blizz.c, check_tokens
+    #[test]
+    fn extended_format_has_long_literals_and_matches() {
+        const LEN: usize = 262_147;
+        let mut state = HashState::new();
+        let mut input = pattern(1, 70_000);
+        input.resize(LEN, 42);
+        let mut encoded = vec![0; LEN];
+        let mut output = vec![0; LEN];
+        let levels: &[i32] = if cfg!(miri) { &[9] } else { &[1, 3, 5, 7, 9] };
+        for &level in levels {
+            let len = compress_extended(level, &input, &mut encoded, &mut state) as usize;
+            assert!(len > 0 && len < 71_000);
+            assert_eq!(
+                decompress_extended(&encoded[..len], &mut output),
+                LEN as i32
+            );
+            assert!(output == input);
+            assert_eq!(decompress_extended(&encoded[..len], &mut output[1..]), 0);
+            let short = decompress_extended(&encoded[..len - 1], &mut output);
+            assert_ne!(short, LEN as i32);
+            let small = &mut encoded[..len - 1];
+            assert_eq!(compress_extended(level, &input, small, &mut state), 0);
+        }
+        // Both limits of a single run of literals.
+        for (len, extra) in [(31, 1), (32, 1), (63, 1), (64, 2), (318, 2), (319, 4)] {
+            let size = compress_extended(9, &input[..len], &mut encoded, &mut state) as usize;
+            assert_eq!(size, len + extra);
+            let output = &mut output[..len];
+            assert_eq!(decompress_extended(&encoded[..size], output), len as i32);
+            assert_eq!(output, &input[..len]);
+            assert_eq!(decompress_extended(&encoded[..size - 1], output), 0);
+        }
+        // The last length with one byte (264), and the first one with two (265).
+        let boundary = [0x40, 42, 0xe0, 255, 0, 0x60, 0, 0, 0, 0, 43];
+        assert_eq!(decompress_extended(&boundary, &mut output[..531]), 531);
+        assert!(output[..530].iter().all(|&byte| byte == 42) && output[530] == 43);
+        assert_eq!(decompress_extended(&boundary, &mut output[..529]), 0);
+        assert_eq!(decompress_extended(&[0x7f, 255, 0], &mut output), 0);
+        let endless = [0x40, 42, 0x60, 255, 255, 0];
+        assert_eq!(decompress_extended(&endless, &mut output), 0);
     }
 }
