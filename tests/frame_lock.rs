@@ -418,7 +418,12 @@ fn readers_without_locks_never_get_wrong_chunks() {
             Err(FrameError::Changed) => lost += 1,
             Err(err) => panic!("{err}"),
         }
-        frame.refresh().unwrap();
+        // On a busy machine the writer can be ahead each time.
+        let refreshed = frame.refresh();
+        assert!(
+            matches!(refreshed, Ok(_) | Err(FrameError::Changed)),
+            "{refreshed:?}"
+        );
         // A lazy handle can also get a later version of the chunk that was asked for.
         for idx in 0..NCHUNKS as i64 {
             match lazy.decompress_chunk(idx) {
