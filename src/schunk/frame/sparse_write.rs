@@ -21,10 +21,21 @@ pub(in crate::schunk) fn store_sframe(
     old: Option<&StoredFrame>,
     change: &Change<'_>,
 ) -> std::io::Result<StoredFrame> {
+    let dir = &resolve_sframe_dir(&frame.path);
+    let index_path = dir.join("chunks.b2frame");
+    // A new index would not need this, but it is up to its permissions who may change it.
+    // Opening a FIFO would wait.
+    if std::fs::metadata(&index_path).is_ok_and(|index| index.is_file()) {
+        std::fs::OpenOptions::new().write(true).open(&index_path)?;
+    }
     if let Some((old, file)) = old.and_then(|old| Some((old, old.file?))) {
         if let Some(stored) = change_sframe(frame, old, file, change)? {
             return Ok(stored);
         }
+    }
+    if index_path.exists() {
+        // Replacing the directory would work without the permission to write to it.
+        drop(ContiguousFrameStagingFile::create(&index_path)?);
     }
     let parts = FrameParts::new(change.info, change.chunks, Some(change.edit));
     let (stored, file) = replace_sframe(&parts, &frame.path, frame.offset)?;
@@ -350,14 +361,12 @@ fn publish_sframe_change(
         }
     }
     match result {
-        // Somebody else's file has the name of a new chunk, the directory is read-only,
-        // or there are no locks. Replacing the directory may still work.
+        // Somebody else's file has the name of a new chunk, or there are no locks. Replacing
+        // the directory may still work.
         Err(err)
             if matches!(
                 err.kind(),
-                std::io::ErrorKind::AlreadyExists
-                    | std::io::ErrorKind::PermissionDenied
-                    | std::io::ErrorKind::Unsupported
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::Unsupported
             ) =>
         {
             Ok(None)

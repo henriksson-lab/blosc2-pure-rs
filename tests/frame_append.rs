@@ -650,29 +650,74 @@ fn frames_added_while_others_are_written_are_kept() {
     assert!(file[first..] == frame.repeat(60), "a frame was lost");
 }
 
+/// Like in C: the file is changed in place.
 #[cfg(unix)]
 #[test]
-fn other_links_to_an_appended_frame_keep_the_old_one() {
+fn other_links_show_all_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("frame");
     let (mut schunk, mut chunks) = create(&path, false);
-    for step in 0..4 {
-        let link = dir.path().join(format!("link{step}"));
-        std::fs::hard_link(&path, &link).unwrap();
-        let old = std::fs::read(&link).unwrap();
-        for seed in 0..3 {
-            chunks.push(noise(seed, CHUNK));
-            let mut append = || {
-                schunk.append_buffer(chunks.last().unwrap()).unwrap();
-            };
-            match seed {
-                0 => append(),
-                _ => assert_kept(&path, append),
-            }
+    let link = dir.path().join("link");
+    std::fs::hard_link(&path, &link).unwrap();
+    for seed in 0..4 {
+        chunks.push(noise(seed, CHUNK));
+        schunk.append_buffer(chunks.last().unwrap()).unwrap();
+        chunks[1] = noise(seed + 10, CHUNK);
+        schunk.update_chunk(1, &chunks[1]).unwrap();
+        chunks.remove(0);
+        schunk.delete_chunk(0).unwrap();
+        match seed {
+            0 => schunk.add_vlmetalayer("vl", &noise(seed, 500)).unwrap(),
+            _ => schunk.update_vlmetalayer("vl", &noise(seed, 500)).unwrap(),
         }
-        assert!(std::fs::read(&link).unwrap() == old);
         check(&schunk, &path, 0, &chunks);
+        check(&schunk, &link, 0, &chunks);
     }
+
+    // This needs a new file, which only one of the names could have.
+    let path = dir.path().join("empty");
+    let new = Schunk::new(cparams(), DParams::default());
+    new.write_contiguous_frame_path(&path).unwrap();
+    let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+    let link = dir.path().join("link to empty");
+    std::fs::hard_link(&path, &link).unwrap();
+    let old = std::fs::read(&path).unwrap();
+    assert!(schunk.add_metalayer("new", b"layer").is_err());
+    assert!(!schunk.has_metalayer("new"));
+    assert!(std::fs::read(&path).unwrap() == old);
+    std::fs::remove_file(&link).unwrap();
+    schunk.add_metalayer("new", b"layer").unwrap();
+    check(&schunk, &path, 0, &[]);
+}
+
+/// Also if it would be possible to put a new file in its place.
+#[cfg(unix)]
+#[test]
+fn files_without_permission_to_write_are_not_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    create(&path, false);
+    let set_mode = |mode| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o444);
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        // Permissions do not matter for root.
+        return;
+    }
+    let old = std::fs::read(&path).unwrap();
+    let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+    let chunks = chunks_of(&schunk);
+    const REFUSED: &str = "No permission to change the frame";
+    assert_eq!(schunk.append_buffer(&noise(1, CHUNK)), Err(REFUSED));
+    assert_eq!(schunk.update_chunk(0, &noise(1, CHUNK)), Err(REFUSED));
+    assert_eq!(schunk.add_vlmetalayer("vl", b"1"), Err(REFUSED));
+    assert!(std::fs::read(&path).unwrap() == old);
+    assert!(chunks_of(&schunk) == chunks);
+    set_mode(0o644);
+    schunk.append_buffer(&noise(1, CHUNK)).unwrap();
+    assert_eq!(schunk.nchunks() as usize, chunks.len() + 1);
 }
 
 #[test]
@@ -1109,7 +1154,7 @@ fn files_of_sparse_frames_keep_their_permissions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("frame");
     let (mut schunk, _) = create(&path, true);
-    for wanted in [0o600, 0o640, 0o444] {
+    for wanted in [0o600, 0o640, 0o644] {
         for (file, _) in files(&path) {
             set_mode(&file, wanted);
         }
@@ -1123,29 +1168,6 @@ fn files_of_sparse_frames_keep_their_permissions() {
             assert_eq!(mode & 0o777, wanted, "{file:?}");
         }
     }
-
-    // The old files of a read-only directory are removed too.
-    set_mode(&path, 0o555);
-    schunk.update_chunk(0, &noise(7, CHUNK)).unwrap();
-    for seed in 3..6 {
-        schunk.append_buffer(&noise(seed, CHUNK)).unwrap();
-    }
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o555);
-    let reopened = Schunk::open(path.to_str().unwrap()).unwrap();
-    assert!(chunks_of(&reopened) == chunks_of(&schunk));
-
-    // Other files cannot be moved out of it. Then nothing changes.
-    set_mode(&path, 0o755);
-    std::fs::write(path.join("other"), b"other").unwrap();
-    set_mode(&path, 0o555);
-    let before = files(&path);
-    let result = schunk.update_chunk(0, &noise(8, CHUNK));
-    // A privileged user can still move them.
-    assert!(result.is_ok() || files(&path) == before);
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    set_mode(&path, 0o755);
 }
 
 /// C refuses special chunks of zeros that are not a multiple of the typesize.

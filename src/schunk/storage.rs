@@ -282,6 +282,8 @@ pub(super) fn store_frame(
         StoreError::Changed => FRAME_CHANGED,
         StoreError::NoRoom => NO_ROOM,
         StoreError::TooLarge => TOO_LARGE,
+        StoreError::HasLinks => HAS_LINKS,
+        StoreError::ReadOnly => READ_ONLY,
         StoreError::PartlyWritten => PARTLY_WRITTEN,
         StoreError::Unreadable(err) => err,
         StoreError::Io(_) => "Failed to write attached frame",
@@ -295,8 +297,7 @@ fn change_contiguous_frame(
     change: &Change<'_>,
 ) -> Result<ContiguousFrame, StoreError> {
     let snapshot = &old.snapshot;
-    // The other links are to keep what they have.
-    if snapshot.typesize() != change.info.cparams.typesize || snapshot.has_other_links() {
+    if snapshot.typesize() != change.info.cparams.typesize {
         return rewrite_contiguous_frame(frame, old, change);
     }
     let edit = if change.chunks.is_of(&old.source) {
@@ -326,18 +327,14 @@ fn change_contiguous_frame(
         let _ = std::fs::metadata(&frame.path).map(|m| FileIdentity::of_written(&m));
         changed
     };
-    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
     match changed {
         Ok(snapshot) => Ok(old.with_snapshot(snapshot)),
-        Err(FrameError::Io(err)) if matches!(err.kind(), PermissionDenied | ReadOnlyFilesystem) => {
-            rewrite_contiguous_frame(frame, old, change)
-        }
         Err(FrameError::NotInPlace(_)) => rewrite_contiguous_frame(frame, old, change),
         Err(err) => Err(err.into()),
     }
 }
 
-/// Put a new file in the place of the old one, if it is small.
+/// Put a new file in the place of the old one, if it is small and could be written to.
 fn rewrite_contiguous_frame(
     frame: &AttachedFrame,
     old: &ContiguousFrame,
@@ -346,10 +343,15 @@ fn rewrite_contiguous_frame(
     if old.snapshot.file_metadata()?.len() > REWRITE_LIMIT {
         return Err(StoreError::TooLarge);
     }
+    if old.snapshot.has_other_links() {
+        return Err(StoreError::HasLinks);
+    }
     let parts = frame::FrameParts::new(change.info, change.chunks, Some(change.edit));
     {
         let mut options = std::fs::OpenOptions::new();
-        let (mut source, _change) = open_frame_file_for_change(&frame.path, options.read(true))?;
+        // Not written to, but the directory alone must not decide who may change it.
+        let options = options.read(true).write(true);
+        let (mut source, _change) = open_frame_file_for_change(&frame.path, options)?;
         let _file_lock = old.snapshot.lock_file()?;
         if !old.snapshot.is_present() {
             return Err(StoreError::Changed);
@@ -376,7 +378,7 @@ fn replace_contiguous_frame(
         return write_contiguous_frame_file(parts, path, None);
     }
     let (mut source, _change) =
-        open_frame_file_for_change(path, std::fs::OpenOptions::new().read(true))?;
+        open_frame_file_for_change(path, std::fs::OpenOptions::new().read(true).write(true))?;
     let old_frame_len = declared_frame_len(&mut source, offset)?;
     write_contiguous_frame_file(parts, path, Some((source, offset, old_frame_len)))
 }
@@ -749,10 +751,10 @@ impl Schunk {
     /// 48 MB of chunks at once is done in parts, if they keep their size. After a power
     /// failure the file may not be readable.
     ///
-    /// Up to 64 MB the file is written as a whole and then replaced if metalayers get
-    /// another length or their number changes, if it is read-only or has other hard links,
-    /// or if other data follow the frame and leave no room. In a larger file such changes
-    /// give an error. VL-metalayers never need a new file.
+    /// Up to 64 MB the file is written as a whole and then replaced if fixed metalayers are
+    /// added, which is only possible without chunks, or if other data follow the frame and
+    /// leave no room. In a larger file such changes give an error, and also if the file has
+    /// other hard links, as these show all changes.
     ///
     /// A sparse frame directory is missing for a moment while it is replaced. Opening it
     /// waits for that, also if another process does it, and starts again if the
@@ -763,9 +765,7 @@ impl Schunk {
     /// If a crash left the old version of a missing directory next to it, as
     /// `.name.old.0`, each attempt to open it takes about 0.2 seconds to fail.
     ///
-    /// Replacing the file works even if it is read-only, as long as its directory
-    /// can be written to. Other hard links to it keep the old frame. A read-only sparse frame directory can only be
-    /// replaced by its owner.
+    /// Changing a file or a directory without the permission to write to it is an error.
     ///
     /// After an operation that failed, C can leave a frame whose header describes
     /// fewer chunks than the file holds. Like C, this then shows what the header says,

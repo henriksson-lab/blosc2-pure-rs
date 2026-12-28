@@ -1296,6 +1296,8 @@ pub(super) fn schunk_chunk_mutation_error_code(err: &str, operation_error: i32) 
         | "Failed to write attached frame"
         | FRAME_LOCKED
         | NO_ROOM
+        | READ_ONLY
+        | HAS_LINKS
         | "Sparse frame chunk ID overflow" => operation_error,
         "Chunk truncated" | "Chunk size does not match header" => BLOSC2_ERROR_INVALID_HEADER,
         _ => schunk_error_code(err),

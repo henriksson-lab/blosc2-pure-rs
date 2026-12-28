@@ -53,6 +53,10 @@ pub trait Storage: Send + Sync + Sized {
     fn reopen(&self) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
     }
+    /// Whether the file has other names, too, which show its changes.
+    fn has_other_links(&self) -> io::Result<bool> {
+        Ok(false)
+    }
     /// Put a new file with `content` in the place of this one, all or nothing. An error
     /// means that the old one is still there.
     fn replace(&self, content: &[u8], sync: bool) -> io::Result<Replaced<Self>> {
@@ -158,14 +162,6 @@ impl DiskFile {
     /// The file that is in this place now, for writing.
     pub(super) fn for_writing(&self) -> io::Result<Self> {
         Self::open_locked(&self.path, true, self.frame_lock.clone())
-    }
-
-    /// Whether the file has other names, too, which show its changes.
-    pub(super) fn has_other_links(&self) -> io::Result<bool> {
-        #[cfg(unix)]
-        return Ok(std::os::unix::fs::MetadataExt::nlink(&self.file.metadata()?) > 1);
-        #[cfg(not(unix))]
-        Ok(false)
     }
 
     pub(super) fn metadata(&self) -> io::Result<std::fs::Metadata> {
@@ -326,8 +322,15 @@ impl Storage for DiskFile {
         Self::open_locked(&self.path, self.writable, self.frame_lock.clone())
     }
 
+    fn has_other_links(&self) -> io::Result<bool> {
+        #[cfg(unix)]
+        return Ok(std::os::unix::fs::MetadataExt::nlink(&self.file.metadata()?) > 1);
+        #[cfg(not(unix))]
+        Ok(false)
+    }
+
     /// Permissions stay, and the owner and group if this user may set them. Extended
-    /// attributes and access control lists get lost, and other hard links keep the old file.
+    /// attributes and access control lists get lost.
     fn replace(&self, content: &[u8], sync: bool) -> io::Result<Replaced<Self>> {
         let target = resolve_symlink(&self.path);
         let (staging, mut file) = ContiguousFrameStagingFile::create(&target)?;

@@ -227,6 +227,9 @@ pub(super) const FRAME_CHANGED: &str =
     "Somebody else changed the frame; `refresh` goes on with its present version";
 pub(super) const TOO_LARGE: &str =
     "This change needs a new file for the whole frame, which is too large for that";
+pub(super) const HAS_LINKS: &str =
+    "This change needs a new file for the frame, but the file has other hard links";
+pub(super) const READ_ONLY: &str = "No permission to change the frame";
 pub(super) const NO_ROOM: &str =
     "Other data follow the frame in the file, and leave no room for this change";
 

@@ -154,6 +154,7 @@ impl Snapshot<DiskFile> {
     }
 
     pub(in crate::schunk) fn has_other_links(&self) -> bool {
+        use super::Storage;
         self.store.has_other_links().unwrap_or(false)
     }
 

@@ -21,7 +21,8 @@
 //!   the file is written again and renamed, but only if the new one takes at most
 //!   [`REWRITE_LIMIT`] bytes, see [`Options::rewrite_limit`]. Otherwise there is an error.
 //!   Data behind the frame move then. The new file has the permissions of the old one, and
-//!   its owner if possible, but no extended attributes, access control lists or hard links.
+//!   its owner if possible, but no extended attributes or access control lists. A file with
+//!   other hard links is never replaced, as they show all changes.
 //! - **Power failure.** Without [`Options::sync`] this is only safe against killed processes.
 //!   The disk could get the header before the index. With it, a failure to write to the disk
 //!   refuses all later edits until the last handle of the file is closed.
@@ -1434,6 +1435,9 @@ impl<S: Storage> FrameFile<S> {
     /// Put a new file in the place of this one, if it is small. The transaction in
     /// `state.space` is over already.
     fn rewrite(&mut self, state: &mut State, plan: &Plan) -> Result<(), FrameError> {
+        if self.store.has_other_links()? {
+            return Err(FrameError::NotInPlace("the file has other hard links"));
+        }
         let old = state.version.clone();
         let limit = self.options.rewrite_limit;
         let header_len = old.header.len() as u64;

@@ -396,9 +396,9 @@ impl Schunk {
     pub fn delete_chunk_c(&mut self, nchunk: i64) -> i64 {
         match self.delete_chunk(nchunk) {
             Ok(nchunks) => nchunks,
-            Err("Failed to write attached frame" | FRAME_LOCKED | NO_ROOM) => {
-                i64::from(BLOSC2_ERROR_CHUNK_UPDATE)
-            }
+            Err(
+                "Failed to write attached frame" | FRAME_LOCKED | NO_ROOM | READ_ONLY | HAS_LINKS,
+            ) => i64::from(BLOSC2_ERROR_CHUNK_UPDATE),
             Err("Chunk index out of range") => i64::from(BLOSC2_ERROR_INVALID_PARAM),
             Err(_) => -1,
         }

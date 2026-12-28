@@ -629,7 +629,7 @@ fn schunk_ids(path: &Path) -> impl Iterator<Item = u64> {
 
 #[cfg(unix)]
 #[test]
-fn unwritable_directories_are_replaced_or_left_alone() {
+fn unwritable_frames_are_left_alone() {
     let _others = OTHER_WRITES.read().unwrap_or_else(|err| err.into_inner());
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
@@ -646,19 +646,24 @@ fn unwritable_directories_are_replaced_or_left_alone() {
         // Permissions do not matter for root.
         return;
     }
-    chunks[2] = data(100, CHUNK);
-    schunk.update_chunk(2, &chunks[2]).unwrap();
-    assert!(chunks_of(&open(&path)) == chunks);
-
-    set_mode(&path, 0o500);
-    set_mode(parent, 0o500);
+    let index = path.join("chunks.b2frame");
     let before = files(&path);
-    assert!(schunk.update_chunk(3, &data(101, CHUNK)).is_err());
-    assert!(schunk.delete_chunk(3).is_err());
-    assert_eq!(files(&path), before);
-    assert!(chunks_of(&schunk) == chunks);
+    let mut is_refused = || {
+        const REFUSED: &str = "No permission to change the frame";
+        assert_eq!(schunk.update_chunk(3, &data(101, CHUNK)), Err(REFUSED));
+        assert_eq!(schunk.delete_chunk(3), Err(REFUSED));
+        assert_eq!(schunk.reorder_chunks(&[1, 0, 2, 3, 4, 5]), Err(REFUSED));
+        assert_eq!(files(&path), before);
+        assert!(chunks_of(&schunk) == chunks);
+    };
+    is_refused();
+    set_mode(parent, 0o500);
+    is_refused();
     set_mode(parent, 0o700);
     set_mode(&path, 0o700);
+    set_mode(&index, 0o400);
+    is_refused();
+    set_mode(&index, 0o600);
     chunks[3] = data(102, CHUNK);
     schunk.update_chunk(3, &chunks[3]).unwrap();
     assert!(chunks_of(&open(&path)) == chunks);

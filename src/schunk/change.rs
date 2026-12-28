@@ -344,6 +344,10 @@ pub(super) enum StoreError {
     NoRoom,
     /// The file has to be written again, and is too large for that.
     TooLarge,
+    /// It has to be written again, but other names of the file would keep the old one.
+    HasLinks,
+    /// The user may not write to it.
+    ReadOnly,
     /// Only some chunks were replaced.
     PartlyWritten,
     /// A chunk that stays cannot be read.
@@ -357,6 +361,9 @@ impl From<std::io::Error> for StoreError {
     fn from(err: std::io::Error) -> Self {
         match err.kind() {
             std::io::ErrorKind::TimedOut => Self::Locked,
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+                Self::ReadOnly
+            }
             std::io::ErrorKind::Other if err.to_string() == FRAME_CHANGED => Self::Changed,
             _ => Self::Io(err),
         }
