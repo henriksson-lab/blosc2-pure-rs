@@ -900,7 +900,7 @@ impl LazySchunk {
         } else {
             lazy_compressed_block_csizes(
                 &lazy[lazy_header_len..lazy_header_len + bstarts_len],
-                header.cbytes as usize,
+                source_header_len + bstarts_len..=header.cbytes as usize,
             )?
         };
         let mut csize_pos = lazy_len - bstarts_len;
@@ -977,7 +977,11 @@ fn lazy_memcpy_block_csizes(header: &ChunkHeader, nblocks: usize) -> Result<Vec<
     Ok(csizes)
 }
 
-fn lazy_compressed_block_csizes(bstarts: &[u8], chunk_cbytes: usize) -> Result<Vec<i32>, String> {
+/// Compressed sizes of blocks that start within `streams` of their chunk.
+fn lazy_compressed_block_csizes(
+    bstarts: &[u8],
+    streams: std::ops::RangeInclusive<usize>,
+) -> Result<Vec<i32>, String> {
     if bstarts.is_empty() || !bstarts.len().is_multiple_of(4) {
         return Err("Invalid frame: invalid block starts".into());
     }
@@ -989,7 +993,7 @@ fn lazy_compressed_block_csizes(bstarts: &[u8], chunk_cbytes: usize) -> Result<V
         }
         let start =
             usize::try_from(start).map_err(|_| "Invalid frame: invalid block start".to_string())?;
-        if start > chunk_cbytes {
+        if !streams.contains(&start) {
             return Err("Invalid frame: block start out of range".into());
         }
         starts.push((start, idx));
@@ -1002,7 +1006,7 @@ fn lazy_compressed_block_csizes(bstarts: &[u8], chunk_cbytes: usize) -> Result<V
         let end = sorted
             .get(pos + 1)
             .map(|&(next, _)| next)
-            .unwrap_or(chunk_cbytes);
+            .unwrap_or(*streams.end());
         if end < start {
             return Err("Invalid frame: invalid block start order".into());
         }
