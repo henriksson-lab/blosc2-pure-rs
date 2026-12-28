@@ -324,7 +324,7 @@ pub fn blosc2_get_version_string() -> &'static str {
 /// Return the compression library code, library name, and library version for a compressor.
 pub fn blosc2_get_complib_info(compname: &str) -> Option<(u8, &'static str, &'static str)> {
     let (code, name, version) = match compname {
-        "blosclz" => (BLOSC_BLOSCLZ_FORMAT, "BloscLZ", "2.5.3"),
+        "blosclz" => (BLOSC_BLOSCLZ_FORMAT, "BloscLZ", "2.7.2"),
         "lz4" | "lz4hc" => (BLOSC_LZ4_FORMAT, "LZ4", "1.10.0"),
         "zlib" => (BLOSC_ZLIB_FORMAT, "Zlib", "2.0.7"),
         "zstd" => (BLOSC_ZSTD_FORMAT, "Zstd", "1.5.7"),
@@ -3346,39 +3346,18 @@ fn udcompcode_for_header(compcode: u8) -> u8 {
 }
 
 /// Detect if all bytes in a block are the same value (run detection).
-/// Uses 8-byte comparison for fast early exit.
 #[inline]
 fn get_run(data: &[u8]) -> Option<u8> {
-    if data.is_empty() {
+    let (&val, _) = data.split_first()?;
+    // Most data differs in its first or last bytes.
+    if data[data.len() - 1] != val || data.first_chunk().is_some_and(|start| *start != [val; 8]) {
         return None;
     }
-    let val = data[0];
-
-    // Quick check: first and last bytes must match
-    if data.len() > 1 && data[data.len() - 1] != val {
-        return None;
-    }
-
-    // 8-byte comparison for bulk of the data
-    let val8 = u64::from_ne_bytes([val; 8]);
-    let mut i = 0;
-    while i + 8 <= data.len() {
-        let chunk = u64::from_ne_bytes(data[i..i + 8].try_into().unwrap());
-        if chunk != val8 {
-            return None;
-        }
-        i += 8;
-    }
-
-    // Check remaining bytes
-    while i < data.len() {
-        if data[i] != val {
-            return None;
-        }
-        i += 1;
-    }
-
-    Some(val)
+    // The compiler makes vector code of a whole chunk without an exit.
+    let mut chunks = data.chunks_exact(64);
+    let same = chunks.all(|chunk| chunk.iter().fold(0, |diff, &byte| diff | (byte ^ val)) == 0)
+        && chunks.remainder().iter().all(|&byte| byte == val);
+    same.then_some(val)
 }
 
 /// Apply the forward filter pipeline (with optional prefilter) and codec to a single block,
@@ -10047,7 +10026,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             blosc2_get_complib_info("blosclz"),
-            Some((BLOSC_BLOSCLZ_FORMAT, "BloscLZ", "2.5.3"))
+            Some((BLOSC_BLOSCLZ_FORMAT, "BloscLZ", "2.7.2"))
         );
         assert_eq!(
             blosc2_get_complib_info("zlib"),

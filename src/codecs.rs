@@ -498,7 +498,7 @@ fn known_global_codec_by_name(name: &str) -> Option<KnownGlobalCodec> {
 
 fn builtin_complib_info(complib: u8) -> Option<(&'static str, &'static str)> {
     match complib {
-        BLOSC_BLOSCLZ_LIB => Some((BLOSC_BLOSCLZ_LIBNAME, "2.5.3")),
+        BLOSC_BLOSCLZ_LIB => Some((BLOSC_BLOSCLZ_LIBNAME, "2.7.2")),
         BLOSC_LZ4_LIB => Some((BLOSC_LZ4_LIBNAME, "1.10.0")),
         BLOSC_ZLIB_LIB => Some((BLOSC_ZLIB_LIBNAME, "2.0.7")),
         BLOSC_ZSTD_LIB => Some((BLOSC_ZSTD_LIBNAME, "1.5.7")),
