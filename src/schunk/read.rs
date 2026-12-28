@@ -2,24 +2,6 @@
 
 use super::*;
 
-/// Borrowed view of a compressed chunk stored inside a [`Schunk`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CompressedChunkView<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> CompressedChunkView<'a> {
-    /// Return the raw compressed chunk bytes.
-    pub fn as_slice(&self) -> &'a [u8] {
-        self.bytes
-    }
-
-    /// Return `(nbytes, cbytes, blocksize)` from the chunk header.
-    pub fn sizes(&self) -> Result<(usize, usize, usize), &'static str> {
-        compress::chunk_sizes(self.bytes)
-    }
-}
-
 /// Chunks of a schunk at one point in time.
 pub(crate) struct ChunkSnapshot<'a> {
     pub(super) schunk: &'a Schunk,
@@ -536,53 +518,26 @@ impl Schunk {
         compress::decompress_vl_block_with_dparams(chunk?, nblock, &chunks.dparams(idx))
     }
 
-    /// Borrow the raw compressed bytes for a chunk by index.
-    pub fn compressed_chunk_bytes(&self, nchunk: i64) -> Result<&[u8], &'static str> {
-        if nchunk < 0 {
-            return Err("Chunk index out of range");
-        }
-        let idx = nchunk as usize;
-        if let Some(shared) = self.shared_table(Some(idx))? {
-            if idx >= shared.table.len() {
-                return Err("Chunk index out of range");
-            }
-            if !shared.is_own(idx) {
-                return Err("Chunk backing changed; borrow a fresh Schunk view");
-            }
-        }
-        self.chunks
-            .get(idx)
-            .map(Vec::as_slice)
-            .ok_or("Chunk index out of range")
+    /// Compressed bytes of a chunk. Changes that are made later do not affect them.
+    pub fn chunk(&self, nchunk: i64) -> Result<ChunkBytes, &'static str> {
+        let idx = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
+        let chunks = self.chunk_snapshot(Some(idx))?;
+        chunks
+            .chunk(idx)
+            .map(|chunk| ChunkBytes::from(chunk.to_vec()))
     }
 
-    /// Return an owned copy of the raw compressed bytes for a chunk by index.
-    pub fn compressed_chunk_bytes_owned(&self, nchunk: i64) -> Result<Vec<u8>, &'static str> {
-        if nchunk < 0 {
-            return Err("Chunk index out of range");
-        }
-        match self.shared_table(Some(nchunk as usize))? {
-            Some(shared) => shared
-                .table
-                .get(nchunk as usize)
-                .map(|chunk| chunk.to_vec())
-                .ok_or("Chunk index out of range"),
-            None => self.compressed_chunk_bytes(nchunk).map(<[u8]>::to_vec),
-        }
+    /// Header of a compressed chunk.
+    pub fn chunk_header(&self, nchunk: i64) -> Result<ChunkHeader, &'static str> {
+        let idx = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
+        ChunkHeader::read(self.chunk_snapshot(Some(idx))?.chunk(idx)?)
     }
 
-    pub(crate) fn compressed_chunks(&self) -> Vec<Vec<u8>> {
+    /// Compressed bytes of all chunks as they are now, one after another.
+    pub fn chunks(&self) -> impl ExactSizeIterator<Item = ChunkBytes> {
         self.active_chunks_snapshot()
-    }
-
-    /// Borrow a view over the raw compressed bytes for a chunk by index.
-    pub fn compressed_chunk_view(
-        &self,
-        nchunk: i64,
-    ) -> Result<CompressedChunkView<'_>, &'static str> {
-        Ok(CompressedChunkView {
-            bytes: self.compressed_chunk_bytes(nchunk)?,
-        })
+            .into_iter()
+            .map(ChunkBytes::from)
     }
 
     /// Decompress a chunk by index into a caller-provided destination buffer.
@@ -1461,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compressed_chunk_accessors_borrow_raw_chunk_bytes() {
+    fn chunks_can_be_read_and_kept() {
         let data: Vec<u8> = (0..4096u32).flat_map(|i| i.to_le_bytes()).collect();
         let cparams = CParams {
             compcode: BLOSC_LZ4,
@@ -1472,15 +1427,25 @@ mod tests {
         };
         let mut schunk = Schunk::new(cparams, DParams::default());
         schunk.append_buffer(&data).unwrap();
+        schunk.append_buffer(&data[..400]).unwrap();
 
-        let raw = schunk.compressed_chunk_bytes(0).unwrap();
-        assert_eq!(raw, schunk.chunks[0].as_slice());
-
-        let view = schunk.compressed_chunk_view(0).unwrap();
-        assert_eq!(view.as_slice(), raw);
-        let (nbytes, cbytes, blocksize) = view.sizes().unwrap();
-        assert_eq!(nbytes, data.len());
-        assert_eq!(cbytes, raw.len());
+        let chunk = schunk.chunk(0).unwrap();
+        let (nbytes, cbytes, blocksize) = chunk.sizes().unwrap();
+        assert_eq!((nbytes, cbytes), (data.len(), chunk.len()));
         assert!(blocksize > 0);
+        assert_eq!(schunk.chunk_header(1).unwrap().nbytes, 400);
+        let all = schunk.chunks();
+        assert_eq!(all.len(), 2);
+        for idx in [-1, 2, i64::MAX] {
+            assert_eq!(schunk.chunk(idx), Err("Chunk index out of range"));
+            assert!(schunk.chunk_header(idx).is_err());
+        }
+
+        schunk.delete_chunk(0).unwrap();
+        assert_eq!(
+            all.map(|c| c.len()).sum::<usize>(),
+            cbytes + schunk.chunk(0).unwrap().len()
+        );
+        assert_eq!(compress::decompress_chunk(&chunk).unwrap(), data);
     }
 }

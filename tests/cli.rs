@@ -1051,8 +1051,8 @@ fn decompression_failure_keeps_completed_chunks_in_output_stream() {
     assert_eq!(schunk.chunksize, first_chunk.len());
     let header_size =
         i32::from_be_bytes(schunk.to_contiguous_frame()[11..15].try_into().unwrap()) as usize;
-    let second_chunk_start = header_size + schunk.chunks[0].len();
-    let second_chunk_end = second_chunk_start + schunk.chunks[1].len();
+    let second_chunk_start = header_size + schunk.chunk(0).unwrap().len();
+    let second_chunk_end = second_chunk_start + schunk.chunk(1).unwrap().len();
     let mut frame = schunk.to_contiguous_frame();
     frame[second_chunk_end - 1] ^= 0xff;
     fs::write(&compressed, frame).unwrap();

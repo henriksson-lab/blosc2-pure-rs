@@ -385,7 +385,7 @@ other = "frame_to_schunk"
 other_path = "c-blosc2/blosc/frame.c"
 
 [[entries]]
-rust = "compressed_chunk_bytes"
+rust = "chunk"
 rust_path = "src/schunk/read.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_get_chunk"

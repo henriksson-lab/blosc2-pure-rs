@@ -969,7 +969,7 @@ mod tests {
         let data = b"small non-special payload".to_vec();
 
         schunk.append_buffer(&data).unwrap();
-        let chunk_header = ChunkHeader::read(schunk.compressed_chunk_bytes(0).unwrap()).unwrap();
+        let chunk_header = schunk.chunk_header(0).unwrap();
         assert_eq!(chunk_header.special_type(), BLOSC2_NO_SPECIAL);
         assert!(!chunk_header.use_dict());
 
@@ -998,9 +998,7 @@ mod tests {
             .flat_map(|i| (i % 4096).to_le_bytes())
             .collect();
         schunk.append_buffer(&data).unwrap();
-        assert!(ChunkHeader::read(schunk.compressed_chunk_bytes(0).unwrap())
-            .unwrap()
-            .use_dict());
+        assert!(schunk.chunk_header(0).unwrap().use_dict());
 
         let mut frame = schunk.to_contiguous_frame();
         frame[85] &= !0x01;

@@ -242,7 +242,7 @@ fn appends_save_direct_edits() {
         for step in 0..6 {
             if step == 2 {
                 // Same size, one byte of a stored chunk.
-                let last = schunk.chunks[0].len() - 1;
+                let last = schunk.chunk(0).unwrap().len() - 1;
                 schunk.chunks[0][last] ^= 1;
                 chunks[0] = compress::decompress_chunk(&schunk.chunks[0]).unwrap();
             }

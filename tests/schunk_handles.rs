@@ -120,9 +120,9 @@ fn check_chunks(schunk: &Schunk, model: &[Vec<u8>]) {
 fn check_totals(schunk: &Schunk, model: &[Vec<u8>], in_memory: bool) {
     let nbytes: usize = model.iter().map(Vec::len).sum();
     assert_eq!(schunk.nbytes, nbytes as i64);
-    assert_eq!(schunk.chunks.len(), model.len());
+    assert_eq!(schunk.nchunks() as usize, model.len());
     if in_memory {
-        let cbytes: usize = schunk.chunks.iter().map(Vec::len).sum();
+        let cbytes: usize = schunk.chunks().map(|c| c.len()).sum();
         assert_eq!(schunk.cbytes, cbytes as i64);
     }
     if let (true, Some((last, rest))) = (schunk.chunksize != 0, model.split_last()) {
@@ -544,7 +544,7 @@ fn metalayers_on_an_owned_frame_drop_the_bytes_of_deleted_chunks() {
         attached.delete_chunk(1).unwrap();
         let frame = std::fs::read(&path).unwrap();
         let open = || Schunk::from_owned_contiguous_frame(frame.clone()).unwrap();
-        let stored = |schunk: &Schunk| schunk.chunks.iter().map(|c| c.len() as i64).sum::<i64>();
+        let stored = |schunk: &Schunk| schunk.chunks().map(|c| c.len() as i64).sum::<i64>();
 
         let mut schunk = open();
         assert!(schunk.cbytes > stored(&schunk), "vl {vl}");

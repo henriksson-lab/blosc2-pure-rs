@@ -623,44 +623,17 @@ pub fn blosc2_schunk_delete_chunk(schunk: &mut Schunk, nchunk: i64) -> i64 {
     schunk.delete_chunk_c(nchunk)
 }
 
-/// C-name adapter for [`Schunk::compressed_chunk_bytes`].
-pub fn blosc2_schunk_get_chunk(schunk: &Schunk, nchunk: i64) -> (i32, Option<Cow<'_, [u8]>>, bool) {
-    let must_allocate = schunk.has_shared_chunks()
+/// C-name adapter for [`Schunk::chunk`]. The last value tells whether C would have
+/// made a copy for the caller to free.
+pub fn blosc2_schunk_get_chunk(schunk: &Schunk, nchunk: i64) -> (i32, Option<ChunkBytes>, bool) {
+    let needs_free = schunk.has_shared_chunks()
         || schunk.attached_frame.is_some()
-        || schunk
-            .borrowed_frame
-            .as_ref()
-            .is_some_and(|_| schunk.storage != FrameStorage::Contiguous);
-    if must_allocate {
-        return match schunk.compressed_chunk_bytes_owned(nchunk) {
-            Ok(chunk) => (
-                i32::try_from(chunk.len()).unwrap_or(BLOSC2_ERROR_2GB_LIMIT),
-                Some(Cow::Owned(chunk)),
-                true,
-            ),
-            Err("Chunk index out of range") => (BLOSC2_ERROR_INVALID_PARAM, None, false),
-            Err(err) => (schunk_error_code(err), None, false),
-        };
-    }
-
-    match schunk.compressed_chunk_bytes(nchunk) {
-        Ok(chunk) => (
-            i32::try_from(chunk.len()).unwrap_or(BLOSC2_ERROR_2GB_LIMIT),
-            Some(Cow::Borrowed(chunk)),
-            false,
-        ),
-        Err("Chunk index out of range") => (BLOSC2_ERROR_INVALID_PARAM, None, false),
-        Err(err) => (schunk_error_code(err), None, false),
-    }
-}
-
-/// Borrow-preserving C-style chunk accessor for in-memory [`Schunk`] values.
-pub fn blosc2_schunk_get_chunk_ref(schunk: &Schunk, nchunk: i64) -> (i32, Option<&[u8]>, bool) {
-    match schunk.compressed_chunk_bytes(nchunk) {
+        || (schunk.borrowed_frame.is_some() && schunk.storage != FrameStorage::Contiguous);
+    match schunk.chunk(nchunk) {
         Ok(chunk) => (
             i32::try_from(chunk.len()).unwrap_or(BLOSC2_ERROR_2GB_LIMIT),
             Some(chunk),
-            false,
+            needs_free,
         ),
         Err("Chunk index out of range") => (BLOSC2_ERROR_INVALID_PARAM, None, false),
         Err(err) => (schunk_error_code(err), None, false),
@@ -1555,7 +1528,7 @@ mod tests {
         assert_eq!(owned_frame_len, frame.len() as i64);
         assert!(!owned_needs_free);
         assert!(matches!(owned_frame.unwrap(), Cow::Borrowed(_)));
-        let owned_chunk = owned.compressed_chunk_bytes(1).unwrap();
+        let owned_chunk = owned.chunk(1).unwrap();
         let owned_chunk_ptr = owned_chunk.as_ptr() as usize;
         assert!(!(frame_start..frame_end).contains(&owned_chunk_ptr));
         assert_eq!(
@@ -1571,7 +1544,7 @@ mod tests {
         );
 
         let copied = blosc2_schunk_from_buffer(&frame, frame.len() as i64, true).unwrap();
-        let copied_ptr = copied.compressed_chunk_bytes(1).unwrap().as_ptr() as usize;
+        let copied_ptr = copied.chunk(1).unwrap().as_ptr() as usize;
         assert!(!(frame_start..frame_end).contains(&copied_ptr));
         let copied_estimate = copied.cbytes + copied.nchunks() * std::mem::size_of::<i64>() as i64;
         assert_eq!(copied.frame_len().unwrap(), copied_estimate);
@@ -1589,7 +1562,7 @@ mod tests {
     fn test_compressed_chunk_mutator_c_adapters_preserve_validation_codes() {
         let mut source = Schunk::new(CParams::default(), DParams::default());
         source.append_buffer(b"validation-source").unwrap();
-        let mut bad = source.compressed_chunk_bytes(0).unwrap().to_vec();
+        let mut bad = source.chunk(0).unwrap().to_vec();
         bad.truncate(bad.len() - 1);
 
         let mut appended = Schunk::new(CParams::default(), DParams::default());
@@ -1605,12 +1578,7 @@ mod tests {
             i64::from(BLOSC2_ERROR_INVALID_HEADER)
         );
         assert_eq!(
-            blosc2_schunk_insert_chunk(
-                &mut inserted,
-                99,
-                source.compressed_chunk_bytes(0).unwrap(),
-                true
-            ),
+            blosc2_schunk_insert_chunk(&mut inserted, 99, &source.chunk(0).unwrap(), true),
             i64::from(BLOSC2_ERROR_INVALID_PARAM)
         );
         assert_eq!(
@@ -1631,12 +1599,7 @@ mod tests {
             i64::from(BLOSC2_ERROR_INVALID_HEADER)
         );
         assert_eq!(
-            blosc2_schunk_update_chunk(
-                &mut updated,
-                99,
-                source.compressed_chunk_bytes(0).unwrap(),
-                true
-            ),
+            blosc2_schunk_update_chunk(&mut updated, 99, &source.chunk(0).unwrap(), true),
             i64::from(BLOSC2_ERROR_INVALID_PARAM)
         );
     }
@@ -1645,7 +1608,7 @@ mod tests {
     fn test_compressed_chunk_copy_false_slice_adapters_copy_and_owned_paths_transfer() {
         let mut first_source = Schunk::new(CParams::default(), DParams::default());
         first_source.append_buffer(b"owned-append-source").unwrap();
-        let mut first_chunk = first_source.compressed_chunk_bytes(0).unwrap().to_vec();
+        let mut first_chunk = first_source.chunk(0).unwrap().to_vec();
         let first_stored = first_chunk.clone();
 
         let mut appended = Schunk::new(CParams::default(), DParams::default());
@@ -1654,7 +1617,7 @@ mod tests {
             1
         );
         first_chunk[0] ^= 0xff;
-        assert_eq!(appended.compressed_chunk_bytes(0).unwrap(), first_stored);
+        assert_eq!(appended.chunk(0).unwrap(), first_stored);
         assert_eq!(appended.decompress_all().unwrap(), b"owned-append-source");
         assert_eq!(
             blosc2_schunk_append_chunk_owned(&mut appended, first_stored),
@@ -1667,14 +1630,14 @@ mod tests {
 
         let mut second_source = Schunk::new(CParams::default(), DParams::default());
         second_source.append_buffer(b"owned-insert-source").unwrap();
-        let mut second_chunk = second_source.compressed_chunk_bytes(0).unwrap().to_vec();
+        let mut second_chunk = second_source.chunk(0).unwrap().to_vec();
         let second_stored = second_chunk.clone();
         assert_eq!(
             blosc2_schunk_insert_chunk(&mut appended, 0, &second_chunk, false),
             3
         );
         second_chunk[0] ^= 0xff;
-        assert_eq!(appended.compressed_chunk_bytes(0).unwrap(), second_stored);
+        assert_eq!(appended.chunk(0).unwrap(), second_stored);
         assert_eq!(
             blosc2_schunk_insert_chunk_owned(&mut appended, 0, second_stored),
             4
@@ -1686,14 +1649,14 @@ mod tests {
 
         let mut third_source = Schunk::new(CParams::default(), DParams::default());
         third_source.append_buffer(b"owned-update-source").unwrap();
-        let mut third_chunk = third_source.compressed_chunk_bytes(0).unwrap().to_vec();
+        let mut third_chunk = third_source.chunk(0).unwrap().to_vec();
         let third_stored = third_chunk.clone();
         assert_eq!(
             blosc2_schunk_update_chunk(&mut appended, 0, &third_chunk, false),
             4
         );
         third_chunk[0] ^= 0xff;
-        assert_eq!(appended.compressed_chunk_bytes(0).unwrap(), third_stored);
+        assert_eq!(appended.chunk(0).unwrap(), third_stored);
         assert_eq!(
             blosc2_schunk_update_chunk_owned(&mut appended, 0, third_stored),
             4
@@ -1713,16 +1676,14 @@ mod tests {
         source.to_file(path.to_str().unwrap()).unwrap();
 
         let opened = Schunk::open(path.to_str().unwrap()).unwrap();
-        let (_, opened_chunk, opened_needs_free) = blosc2_schunk_get_chunk(&opened, 0);
+        let (_, _, opened_needs_free) = blosc2_schunk_get_chunk(&opened, 0);
         assert!(opened_needs_free);
-        assert!(matches!(opened_chunk.unwrap(), Cow::Owned(_)));
 
         let frame = source.to_contiguous_frame();
         let owned_frame =
             blosc2_schunk_from_buffer_owned(frame.clone(), frame.len() as i64, false).unwrap();
-        let (_, owned_chunk, owned_needs_free) = blosc2_schunk_get_chunk(&owned_frame, 0);
+        let (_, _, owned_needs_free) = blosc2_schunk_get_chunk(&owned_frame, 0);
         assert!(!owned_needs_free);
-        assert!(matches!(owned_chunk.unwrap(), Cow::Borrowed(_)));
 
         let mut special = Schunk::new(
             CParams {
@@ -1732,15 +1693,13 @@ mod tests {
             DParams::default(),
         );
         special.fill_special(4, BLOSC2_SPECIAL_ZERO, 4).unwrap();
-        let (_, special_chunk, special_needs_free) = blosc2_schunk_get_chunk(&special, 0);
+        let (_, _, special_needs_free) = blosc2_schunk_get_chunk(&special, 0);
         assert!(!special_needs_free);
-        assert!(matches!(special_chunk.unwrap(), Cow::Borrowed(_)));
 
         let mut plain = Schunk::new(CParams::default(), DParams::default());
         plain.append_buffer(b"plain").unwrap();
-        let (_, plain_chunk, plain_needs_free) = blosc2_schunk_get_chunk(&plain, 0);
+        let (_, _, plain_needs_free) = blosc2_schunk_get_chunk(&plain, 0);
         assert!(!plain_needs_free);
-        assert!(matches!(plain_chunk.unwrap(), Cow::Borrowed(_)));
     }
 
     #[test]

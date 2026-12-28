@@ -219,7 +219,7 @@ fn recode_chunk(array: &mut B2ndArray, idx: i64) -> Vec<u8> {
     let mut params = array.schunk.cparams.clone();
     params.compcode = BLOSC_ZSTD;
     let chunk = compress(&data, &params).unwrap();
-    assert_ne!(chunk, array.schunk.compressed_chunk_bytes(idx).unwrap());
+    assert_ne!(chunk, array.schunk.chunk(idx).unwrap());
     array.schunk.replace_compressed_chunk(idx, &chunk).unwrap();
     chunk
 }
@@ -239,10 +239,7 @@ fn concatenation_keeps_compressed_chunks() {
     for joined in [copy, first] {
         assert_eq!(joined.shape(), [20, 40]);
         for (idx, chunk) in chunks.iter().enumerate() {
-            assert_eq!(
-                joined.schunk.compressed_chunk_bytes(idx as i64).unwrap(),
-                chunk
-            );
+            assert_eq!(joined.schunk.chunk(idx as i64).unwrap(), chunk);
         }
     }
 }

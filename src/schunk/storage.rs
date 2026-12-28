@@ -1108,7 +1108,7 @@ mod tests {
 
     fn chunk_mutation_state(schunk: &Schunk) -> ChunkMutationState {
         ChunkMutationState {
-            chunks: schunk.compressed_chunks(),
+            chunks: schunk.chunks().map(ChunkBytes::into_vec).collect(),
             chunksize: schunk.chunksize,
             nbytes: schunk.nbytes,
             cbytes: schunk.cbytes,
@@ -1369,7 +1369,7 @@ mod tests {
         let lazy = Schunk::open_lazy_frame(&path).unwrap();
         assert_eq!(
             lazy.compressed_chunk_bytes(0).unwrap(),
-            eager.compressed_chunk_bytes(0).unwrap()
+            eager.chunk(0).unwrap()
         );
         let file_url = format!("file:///{}", path.display());
         let eager_from_url = Schunk::open(&file_url).unwrap();

@@ -3492,10 +3492,10 @@ impl B2ndArray {
         schunk.chunksize = self.checked_chunk_nbytes()?;
         schunk.add_metalayer(B2ND_METALAYER_NAME, &meta.serialize()?)?;
         add_fixed_metalayers(&mut schunk, &user_fixed_metalayers(&self.schunk))?;
-        for chunk in self.schunk.compressed_chunks() {
+        for chunk in self.schunk.chunks() {
             schunk.append_chunk(&chunk)?;
         }
-        for chunk in other.schunk.compressed_chunks() {
+        for chunk in other.schunk.chunks() {
             schunk.append_chunk(&chunk)?;
         }
         copy_vlmetalayers(&self.schunk, &mut schunk)?;
@@ -5978,7 +5978,6 @@ mod tests {
         BLOSC_DOBITSHUFFLE, BLOSC_DOSHUFFLE, BLOSC_EXTENDED_HEADER_LENGTH, BLOSC_LZ4,
         BLOSC_NEVER_SPLIT, BLOSC_NOFILTER, BLOSC_SHUFFLE, BLOSC_ZSTD,
     };
-    use crate::header::ChunkHeader;
     use crate::{codecs, filters};
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
@@ -6151,11 +6150,7 @@ mod tests {
 
     fn b2nd_total_compressed_bytes(array: &B2ndArray) -> usize {
         (0..array.schunk.nchunks())
-            .map(|nchunk| {
-                ChunkHeader::read(array.schunk.compressed_chunk_bytes(nchunk).unwrap())
-                    .unwrap()
-                    .cbytes as usize
-            })
+            .map(|nchunk| array.schunk.chunk_header(nchunk).unwrap().cbytes as usize)
             .sum()
     }
 
@@ -6347,9 +6342,7 @@ mod tests {
             FILTER_ID
         );
         assert_eq!(
-            ChunkHeader::read(array.schunk.compressed_chunk_bytes(0).unwrap())
-                .unwrap()
-                .filters[BLOSC2_MAX_FILTERS - 1],
+            array.schunk.chunk_header(0).unwrap().filters[BLOSC2_MAX_FILTERS - 1],
             FILTER_ID
         );
         assert_eq!(CONTEXT_FORWARD_B2ND_BLOCK0.load(Ordering::SeqCst), 8);
@@ -7519,10 +7512,7 @@ mod tests {
             .replace_compressed_chunk(0, &replacement)
             .unwrap();
         let raw_copy = array.copy_array().unwrap();
-        assert_eq!(
-            raw_copy.schunk.compressed_chunk_bytes(0).unwrap(),
-            replacement.as_slice()
-        );
+        assert_eq!(raw_copy.schunk.chunk(0).unwrap(), replacement.as_slice());
         assert_eq!(raw_copy.to_dense_buffer().unwrap(), raw_data);
         let same_layout_threaded = array
             .copy_with_meta(
@@ -7535,10 +7525,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            same_layout_threaded
-                .schunk
-                .compressed_chunk_bytes(0)
-                .unwrap(),
+            same_layout_threaded.schunk.chunk(0).unwrap(),
             replacement.as_slice()
         );
         assert_eq!(same_layout_threaded.schunk.cparams.nthreads, 4);
@@ -7553,7 +7540,7 @@ mod tests {
             .unwrap();
         assert_eq!(dtype_only_changed.meta.dtype, "|S1");
         assert_eq!(
-            dtype_only_changed.schunk.compressed_chunk_bytes(0).unwrap(),
+            dtype_only_changed.schunk.chunk(0).unwrap(),
             replacement.as_slice()
         );
         assert_eq!(dtype_only_changed.to_dense_buffer().unwrap(), raw_data);
@@ -7774,7 +7761,7 @@ mod tests {
         let mut second =
             B2ndArray::from_dense_buffer(meta, &[5, 6, 7, 8], cparams.clone(), DParams::default())
                 .unwrap();
-        let first_tail = first.schunk.compressed_chunk_bytes(1).unwrap().to_vec();
+        let first_tail = first.schunk.chunk(1).unwrap().to_vec();
         let replacement = replace_raw_chunk(&mut second, 0, &[5, 6]);
 
         let combined = first.concatenate(&second, 0).unwrap();
@@ -7782,17 +7769,11 @@ mod tests {
             combined.to_dense_buffer().unwrap(),
             vec![1, 2, 3, 4, 5, 6, 7, 8]
         );
+        assert_eq!(combined.schunk.chunk(1).unwrap(), first_tail);
+        assert_eq!(combined.schunk.chunk(2).unwrap(), replacement);
         assert_eq!(
-            combined.schunk.compressed_chunk_bytes(1).unwrap(),
-            first_tail
-        );
-        assert_eq!(
-            combined.schunk.compressed_chunk_bytes(2).unwrap(),
-            replacement
-        );
-        assert_eq!(
-            combined.schunk.compressed_chunk_bytes(3).unwrap(),
-            second.schunk.compressed_chunk_bytes(1).unwrap()
+            combined.schunk.chunk(3).unwrap(),
+            second.schunk.chunk(1).unwrap()
         );
 
         let meta_2d = B2ndMeta::new(vec![2, 2], vec![2, 2], vec![2, 2], "|u1", 0).unwrap();
@@ -7810,7 +7791,7 @@ mod tests {
         let out = left.concatenate(&right, 0).unwrap();
         assert_eq!(out.shape(), &[4, 2]);
         assert_eq!(out.to_dense_buffer().unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(out.schunk.compressed_chunk_bytes(1).unwrap(), raw_right);
+        assert_eq!(out.schunk.chunk(1).unwrap(), raw_right);
     }
 
     #[test]
@@ -7829,27 +7810,23 @@ mod tests {
         assert_eq!(zeros.schunk.nchunks(), 4);
         assert_eq!(zeros.schunk.chunksize, 8);
         assert_eq!(zeros.to_dense_buffer().unwrap(), vec![0; 15]);
-        let zero_header =
-            ChunkHeader::read(zeros.schunk.compressed_chunk_bytes(0).unwrap()).unwrap();
+        let zero_header = zeros.schunk.chunk_header(0).unwrap();
         assert_eq!(zero_header.special_type(), BLOSC2_SPECIAL_ZERO);
 
         let uninit = B2ndArray::empty(meta.clone(), cparams.clone(), DParams::default()).unwrap();
-        let empty_header =
-            ChunkHeader::read(uninit.schunk.compressed_chunk_bytes(0).unwrap()).unwrap();
+        let empty_header = uninit.schunk.chunk_header(0).unwrap();
         assert_eq!(empty_header.special_type(), BLOSC2_SPECIAL_ZERO);
         assert_eq!(uninit.to_dense_buffer().unwrap(), vec![0; 15]);
 
         let uninit = B2ndArray::uninit(meta.clone(), cparams.clone(), DParams::default()).unwrap();
-        let uninit_header =
-            ChunkHeader::read(uninit.schunk.compressed_chunk_bytes(0).unwrap()).unwrap();
+        let uninit_header = uninit.schunk.chunk_header(0).unwrap();
         assert_eq!(uninit_header.special_type(), BLOSC2_SPECIAL_UNINIT);
         assert_eq!(uninit.to_dense_buffer().unwrap().len(), 15);
 
         let full =
             B2ndArray::full(meta.clone(), &[7], cparams.clone(), DParams::default()).unwrap();
         assert_eq!(full.to_dense_buffer().unwrap(), vec![7; 15]);
-        let full_header =
-            ChunkHeader::read(full.schunk.compressed_chunk_bytes(0).unwrap()).unwrap();
+        let full_header = full.schunk.chunk_header(0).unwrap();
         assert_eq!(full_header.special_type(), BLOSC2_SPECIAL_VALUE);
         assert!(B2ndArray::full(meta, &[7, 8], cparams, DParams::default()).is_err());
     }
@@ -7884,7 +7861,7 @@ mod tests {
             ..Default::default()
         };
         let nans = B2ndArray::nans(meta.clone(), cparams.clone(), DParams::default()).unwrap();
-        let header = ChunkHeader::read(nans.schunk.compressed_chunk_bytes(0).unwrap()).unwrap();
+        let header = nans.schunk.chunk_header(0).unwrap();
         assert_eq!(header.special_type(), BLOSC2_SPECIAL_NAN);
         for item in nans.to_dense_buffer().unwrap().chunks_exact(4) {
             assert!(f32::from_le_bytes(item.try_into().unwrap()).is_nan());
@@ -8548,7 +8525,7 @@ mod tests {
         };
         let mut array = audit_array(&[2, 200], &[1, 200], &[1, 50], &cparams);
         array.resize(vec![2, 150]).unwrap();
-        let chunk = array.schunk.chunks[1].len();
+        let chunk = array.schunk.chunk(1).unwrap().len();
         array.schunk.chunks[1].truncate(chunk - 1);
         let (chunks, meta) = (array.schunk.chunks.clone(), array.meta.clone());
         // The first chunk has been changed by then.
@@ -9510,9 +9487,7 @@ mod tests {
         let nans_u1 = nans_u1.unwrap();
         assert_eq!(nans_u1.meta, meta);
         assert_eq!(
-            ChunkHeader::read(nans_u1.schunk.compressed_chunk_bytes(0).unwrap())
-                .unwrap()
-                .special_type(),
+            nans_u1.schunk.chunk_header(0).unwrap().special_type(),
             BLOSC2_SPECIAL_NAN
         );
         let oversized_meta =
@@ -9625,9 +9600,7 @@ mod tests {
         let ctx_nans = ctx_nans.unwrap();
         assert_eq!(ctx_nans.schunk.metalayer("owner"), Some(&b"ctx"[..]));
         assert_eq!(
-            ChunkHeader::read(ctx_nans.schunk.compressed_chunk_bytes(0).unwrap())
-                .unwrap()
-                .special_type(),
+            ctx_nans.schunk.chunk_header(0).unwrap().special_type(),
             BLOSC2_SPECIAL_NAN
         );
         let (ctx_full_rc, ctx_full) = b2nd_full_ctx_c(&ctx, &[7, 99], 2);
@@ -10927,15 +10900,12 @@ mod tests {
         let mut array =
             B2ndArray::from_dense_buffer(meta, &[1, 2, 3, 4, 5], cparams, DParams::default())
                 .unwrap();
-        let saved_head = array.schunk.compressed_chunk_bytes(0).unwrap().to_vec();
+        let saved_head = array.schunk.chunk(0).unwrap().to_vec();
         let saved = replace_raw_chunk(&mut array, 1, &[4, 5, 9]);
 
         array.resize(vec![6]).unwrap();
-        assert_eq!(array.schunk.compressed_chunk_bytes(0).unwrap(), saved_head);
-        assert_ne!(
-            array.schunk.compressed_chunk_bytes(1).unwrap(),
-            saved.as_slice()
-        );
+        assert_eq!(array.schunk.chunk(0).unwrap(), saved_head);
+        assert_ne!(array.schunk.chunk(1).unwrap(), saved.as_slice());
         assert_eq!(array.to_dense_buffer().unwrap(), vec![1, 2, 3, 4, 5, 0]);
     }
 
@@ -11057,10 +11027,7 @@ mod tests {
         let saved = replace_raw_chunk(&mut array, 1, &[4, 5, 6]);
 
         array.set_slice(&[0], &[1], &[9]).unwrap();
-        assert_eq!(
-            array.schunk.compressed_chunk_bytes(1).unwrap(),
-            saved.as_slice()
-        );
+        assert_eq!(array.schunk.chunk(1).unwrap(), saved.as_slice());
         assert_eq!(array.to_dense_buffer().unwrap(), vec![9, 2, 3, 4, 5, 6]);
     }
 
@@ -11251,10 +11218,7 @@ mod tests {
         array
             .set_orthogonal_selection(&[vec![0], vec![0]], &[99])
             .unwrap();
-        assert_eq!(
-            array.schunk.compressed_chunk_bytes(3).unwrap(),
-            saved.as_slice()
-        );
+        assert_eq!(array.schunk.chunk(3).unwrap(), saved.as_slice());
 
         let mut expected = values;
         expected[0] = 99;
@@ -11313,17 +11277,14 @@ mod tests {
 
         assert_eq!(array.shape(), &[6]);
         assert_eq!(array.to_dense_buffer().unwrap(), vec![1, 2, 0, 0, 3, 4]);
-        let inserted = ChunkHeader::read(array.schunk.compressed_chunk_bytes(1).unwrap()).unwrap();
+        let inserted = array.schunk.chunk_header(1).unwrap();
         assert_eq!(inserted.version, BLOSC2_VERSION_FORMAT_STABLE);
         assert_eq!(inserted.versionlz, BLOSC_BLOSCLZ_VERSION_FORMAT);
         assert_eq!(inserted.flags, BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE);
         assert_eq!(inserted.special_type(), BLOSC2_SPECIAL_ZERO);
         assert_eq!(inserted.cbytes as usize, BLOSC_EXTENDED_HEADER_LENGTH);
         assert_eq!(inserted.nbytes, 2);
-        assert_eq!(
-            array.schunk.compressed_chunk_bytes(2).unwrap(),
-            saved_tail.as_slice()
-        );
+        assert_eq!(array.schunk.chunk(2).unwrap(), saved_tail.as_slice());
     }
 
     #[test]
@@ -11346,10 +11307,7 @@ mod tests {
 
         assert_eq!(array.shape(), &[4]);
         assert_eq!(array.to_dense_buffer().unwrap(), vec![1, 2, 5, 6]);
-        assert_eq!(
-            array.schunk.compressed_chunk_bytes(1).unwrap(),
-            saved_tail.as_slice()
-        );
+        assert_eq!(array.schunk.chunk(1).unwrap(), saved_tail.as_slice());
     }
 
     /// Chunks of 2x2 items in a grid of the given shape.
@@ -11420,7 +11378,7 @@ mod tests {
                 array.resize_with_start(shape.clone(), start).unwrap();
 
                 let schunk = &array.schunk;
-                let cbytes: usize = schunk.chunks.iter().map(Vec::len).sum();
+                let cbytes: usize = schunk.chunks().map(|c| c.len()).sum();
                 let count = (shape[0] + 1) / 2 * ((shape[1] + 1) / 2);
                 assert_eq!(schunk.nchunks(), count);
                 assert_eq!((schunk.nbytes, schunk.cbytes), (4 * count, cbytes as i64));
@@ -11479,10 +11437,7 @@ mod tests {
 
         assert_eq!(array.shape(), &[6]);
         assert_eq!(array.to_dense_buffer().unwrap(), vec![1, 2, 7, 8, 3, 4]);
-        assert_eq!(
-            array.schunk.compressed_chunk_bytes(2).unwrap(),
-            saved_tail.as_slice()
-        );
+        assert_eq!(array.schunk.chunk(2).unwrap(), saved_tail.as_slice());
     }
 
     #[test]
@@ -11505,10 +11460,7 @@ mod tests {
 
         assert_eq!(array.shape(), &[4]);
         assert_eq!(array.to_dense_buffer().unwrap(), vec![1, 2, 5, 6]);
-        assert_eq!(
-            array.schunk.compressed_chunk_bytes(1).unwrap(),
-            saved_tail.as_slice()
-        );
+        assert_eq!(array.schunk.chunk(1).unwrap(), saved_tail.as_slice());
     }
 
     #[test]
@@ -11553,7 +11505,7 @@ mod tests {
         let mut array =
             B2ndArray::from_dense_buffer(meta, &[1, 2, 3, 4], cparams, DParams::default()).unwrap();
         let before_data = array.to_dense_buffer().unwrap();
-        let before_chunks = array.schunk.compressed_chunks();
+        let before_chunks = array.schunk.chunks().collect::<Vec<_>>();
         array.schunk.cparams.prefilter = Some(fail_on_selected_chunk_prefilter);
         FAIL_PREFILTER_NCHUNK.store(1, Ordering::SeqCst);
 
@@ -11565,7 +11517,7 @@ mod tests {
         FAIL_PREFILTER_NCHUNK.store(-1, Ordering::SeqCst);
         array.schunk.cparams.prefilter = None;
         assert_eq!(array.to_dense_buffer().unwrap(), before_data);
-        assert_eq!(array.schunk.compressed_chunks(), before_chunks);
+        assert_eq!(array.schunk.chunks().collect::<Vec<_>>(), before_chunks);
     }
 
     #[test]
@@ -11583,7 +11535,7 @@ mod tests {
         let mut array =
             B2ndArray::from_dense_buffer(meta, &[1, 2, 3, 4], cparams, DParams::default()).unwrap();
         let before_data = array.to_dense_buffer().unwrap();
-        let before_chunks = array.schunk.compressed_chunks();
+        let before_chunks = array.schunk.chunks().collect::<Vec<_>>();
         array.schunk.cparams.prefilter = Some(fail_on_selected_chunk_prefilter);
         FAIL_PREFILTER_NCHUNK.store(1, Ordering::SeqCst);
 
@@ -11597,7 +11549,7 @@ mod tests {
         FAIL_PREFILTER_NCHUNK.store(-1, Ordering::SeqCst);
         array.schunk.cparams.prefilter = None;
         assert_eq!(array.to_dense_buffer().unwrap(), before_data);
-        assert_eq!(array.schunk.compressed_chunks(), before_chunks);
+        assert_eq!(array.schunk.chunks().collect::<Vec<_>>(), before_chunks);
     }
 
     #[test]
@@ -11615,7 +11567,7 @@ mod tests {
             B2ndArray::from_dense_buffer(meta, &[1, 2, 3, 4], cparams, DParams::default()).unwrap();
         let before_shape = array.shape().to_vec();
         let before_data = array.to_dense_buffer().unwrap();
-        let before_chunks = array.schunk.compressed_chunks();
+        let before_chunks = array.schunk.chunks().collect::<Vec<_>>();
         let before_nchunks = array.schunk.nchunks();
         array.schunk.cparams.prefilter = Some(always_fail_prefilter);
 
@@ -11628,7 +11580,7 @@ mod tests {
         assert_eq!(array.shape(), before_shape.as_slice());
         assert_eq!(array.to_dense_buffer().unwrap(), before_data);
         assert_eq!(array.schunk.nchunks(), before_nchunks);
-        assert_eq!(array.schunk.compressed_chunks(), before_chunks);
+        assert_eq!(array.schunk.chunks().collect::<Vec<_>>(), before_chunks);
     }
 
     #[test]
@@ -11966,7 +11918,7 @@ mod tests {
             DParams::default(),
         )
         .unwrap();
-        let first_raw = array.schunk.compressed_chunk_bytes(0).unwrap().to_vec();
+        let first_raw = array.schunk.chunk(0).unwrap().to_vec();
         let appended = [7, 8, 9, 10, 11, 12];
 
         array.append(0, &[2, 3], &appended).unwrap();
@@ -11976,11 +11928,8 @@ mod tests {
         expected.append_buffer(&appended).unwrap();
         assert_eq!(array.shape(), &[4, 3]);
         assert_eq!(array.schunk.nchunks(), 2);
-        assert_eq!(array.schunk.compressed_chunk_bytes(0).unwrap(), first_raw);
-        assert_eq!(
-            array.schunk.compressed_chunk_bytes(1).unwrap(),
-            expected.compressed_chunk_bytes(1).unwrap()
-        );
+        assert_eq!(array.schunk.chunk(0).unwrap(), first_raw);
+        assert_eq!(array.schunk.chunk(1).unwrap(), expected.chunk(1).unwrap());
         assert_eq!(
             array.to_dense_buffer().unwrap(),
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
@@ -12272,10 +12221,7 @@ mod tests {
 
         assert_eq!(array.shape(), &[7]);
         assert_eq!(array.to_dense_buffer().unwrap(), vec![1, 2, 3, 4, 5, 0, 0]);
-        assert_eq!(
-            array.schunk.compressed_chunk_bytes(1).unwrap(),
-            saved_tail.as_slice()
-        );
+        assert_eq!(array.schunk.chunk(1).unwrap(), saved_tail.as_slice());
         assert_eq!(array.schunk.nchunks(), 3);
     }
 
@@ -12318,7 +12264,7 @@ mod tests {
         assert_eq!(array.shape(), &[6, 6]);
         assert_eq!(array.to_dense_buffer().unwrap(), expected);
         assert_eq!(
-            array.schunk.compressed_chunk_bytes(8).unwrap(),
+            array.schunk.chunk(8).unwrap(),
             saved_bottom_right.as_slice()
         );
     }

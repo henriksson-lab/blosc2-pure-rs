@@ -546,7 +546,7 @@ fn rust_bytedelta_b2nd_compress_chunks(fixture: &BytedeltaFixture, filter: u8) -
     });
 
     (0..array.schunk.nchunks())
-        .map(|nchunk| array.schunk.compressed_chunk_bytes_owned(nchunk).unwrap())
+        .map(|nchunk| array.schunk.chunk(nchunk).unwrap().into_vec())
         .collect()
 }
 

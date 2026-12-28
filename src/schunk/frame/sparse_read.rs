@@ -881,11 +881,7 @@ mod tests {
         };
 
         rewrite_sparse_offsets(&[1, 1]);
-        std::fs::write(
-            path.join("00000002.chunk"),
-            schunk.compressed_chunk_bytes(0).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(path.join("00000002.chunk"), schunk.chunk(0).unwrap()).unwrap();
         let mut opened = Schunk::open_sparse_frame(&path).unwrap();
         assert_eq!(
             blosc2_frame_get_offsets(&opened),
@@ -949,7 +945,7 @@ mod tests {
         }
         let zero_chunk = vec![0u8; chunks[0].len()];
         schunk.append_buffer(&zero_chunk).unwrap();
-        let special_header = ChunkHeader::read(schunk.compressed_chunk_bytes(3).unwrap()).unwrap();
+        let special_header = schunk.chunk_header(3).unwrap();
         assert_eq!(special_header.special_type(), BLOSC2_SPECIAL_ZERO);
 
         let dir = tempfile::tempdir().unwrap();
@@ -963,11 +959,7 @@ mod tests {
 
         let restored = Schunk::open_sparse_frame(&path).unwrap();
         let restored_cbytes: i64 = (0..3)
-            .map(|idx| {
-                ChunkHeader::read(restored.compressed_chunk_bytes(idx).unwrap())
-                    .unwrap()
-                    .cbytes as i64
-            })
+            .map(|idx| restored.chunk_header(idx).unwrap().cbytes as i64)
             .sum();
         assert_eq!(restored.cbytes, restored_cbytes);
         assert_eq!(restored.metalayer("kind"), Some(&b"sframe"[..]));
@@ -979,8 +971,7 @@ mod tests {
             );
         }
         assert_eq!(restored.decompress_chunk(3).unwrap(), zero_chunk);
-        let restored_special =
-            ChunkHeader::read(restored.compressed_chunk_bytes(3).unwrap()).unwrap();
+        let restored_special = restored.chunk_header(3).unwrap();
         assert_eq!(restored_special.special_type(), BLOSC2_SPECIAL_ZERO);
 
         let opened = Schunk::open(path.to_str().unwrap()).unwrap();

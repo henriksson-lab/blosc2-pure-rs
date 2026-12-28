@@ -346,10 +346,10 @@ assert_eq!(written, 100_000);
 assert_eq!(restored_into, restored);
 
 // Look at a compressed chunk without copying it
-let view = schunk2.compressed_chunk_view(0).unwrap();
-let (nbytes, cbytes, _blocksize) = view.sizes().unwrap();
+let chunk = schunk2.chunk(0).unwrap();
+let (nbytes, cbytes, _blocksize) = chunk.sizes().unwrap();
 assert_eq!(nbytes, 100_000);
-assert_eq!(cbytes, view.as_slice().len());
+assert_eq!(cbytes, chunk.len());
 
 // Or keep chunks on disk and read only what is needed
 let lazy = Schunk::open_lazy_frame(path).unwrap();

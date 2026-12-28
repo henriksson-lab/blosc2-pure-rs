@@ -2444,16 +2444,12 @@ fn test_b2nd_rust_special_constructors_c_reads() {
 
     let empty = B2ndArray::empty(meta.clone(), cparams.clone(), Default::default()).unwrap();
     assert_eq!(
-        ChunkHeader::read(empty.schunk.compressed_chunk_bytes(0).unwrap())
-            .unwrap()
-            .special_type(),
+        empty.schunk.chunk_header(0).unwrap().special_type(),
         BLOSC2_SPECIAL_ZERO
     );
     let full = B2ndArray::full(meta, &[9], cparams, Default::default()).unwrap();
     assert_eq!(
-        ChunkHeader::read(full.schunk.compressed_chunk_bytes(0).unwrap())
-            .unwrap()
-            .special_type(),
+        full.schunk.chunk_header(0).unwrap().special_type(),
         BLOSC2_SPECIAL_VALUE
     );
 
@@ -3201,11 +3197,7 @@ fn test_c_vlblocks_frame_rust_reads() {
             rust_schunk.decompress_chunk(0).unwrap(),
             blocks.iter().flatten().copied().collect::<Vec<_>>()
         );
-        assert!(
-            ChunkHeader::read(rust_schunk.compressed_chunk_bytes(0).unwrap())
-                .unwrap()
-                .vl_blocks()
-        );
+        assert!(rust_schunk.chunk_header(0).unwrap().vl_blocks());
     }
 }
 
@@ -3542,7 +3534,7 @@ fn test_c_reads_frame_with_items_above_255_bytes() {
         for chunk in &chunks {
             schunk.append_buffer(chunk).unwrap();
         }
-        assert_eq!(schunk.chunks[1].len(), 300_032);
+        assert_eq!(schunk.chunk(1).unwrap().len(), 300_032);
         let mut frame = schunk.to_contiguous_frame();
         unsafe {
             let c_schunk =
@@ -3705,7 +3697,7 @@ fn test_less_than_an_item_gives_the_bytes_of_c() {
                 assert_eq!(chunk, c_compress_with_room_for_raw(&data, &cparams));
                 let mut schunk = Schunk::new(cparams, DParams::default());
                 schunk.append_buffer(&data).unwrap();
-                assert_eq!(schunk.chunks[0].as_slice(), chunk);
+                assert_eq!(schunk.chunk(0).unwrap(), chunk);
                 assert_eq!(c_decompress(&chunk, len), data);
             }
         }
@@ -3816,7 +3808,8 @@ fn test_tiny_blocks_that_a_plugin_refuses_give_the_bytes_of_c() {
                 )
                 .unwrap();
                 assert_eq!(array.to_dense_buffer().unwrap(), data);
-                let chunk = array.schunk.chunks[0].as_slice();
+                let chunk = array.schunk.chunk(0).unwrap();
+                let chunk = &chunk[..];
                 let chunk_data = decompress(chunk).unwrap();
                 assert!(ChunkHeader::read(chunk).unwrap().memcpyed());
                 assert_eq!(c_decompress(chunk, chunk_data.len()), chunk_data);

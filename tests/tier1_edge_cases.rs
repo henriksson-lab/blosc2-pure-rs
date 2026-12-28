@@ -131,7 +131,7 @@ fn schunk_cparams() -> CParams {
 fn compressed_chunk_bytes(data: &[u8]) -> Vec<u8> {
     let mut source = Schunk::new(schunk_cparams(), DParams::default());
     source.append_buffer(data).unwrap();
-    source.compressed_chunk_bytes(0).unwrap().to_vec()
+    source.chunk(0).unwrap().to_vec()
 }
 
 fn frame_chunksize(frame: &[u8]) -> i32 {

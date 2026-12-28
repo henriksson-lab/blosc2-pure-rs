@@ -1176,9 +1176,9 @@ mod tests {
         source.append_buffer(&[1u8; 32]).unwrap();
         source.append_buffer(&[2u8; 32]).unwrap();
         source.append_buffer(&[3u8; 32]).unwrap();
-        let first = source.compressed_chunk_bytes(0).unwrap().to_vec();
-        let second = source.compressed_chunk_bytes(1).unwrap().to_vec();
-        let third = source.compressed_chunk_bytes(2).unwrap().to_vec();
+        let first = source.chunk(0).unwrap().to_vec();
+        let second = source.chunk(1).unwrap().to_vec();
+        let third = source.chunk(2).unwrap().to_vec();
 
         let mut schunk = Schunk::new(cparams.clone(), DParams::default());
         assert_eq!(blosc2_schunk_append_chunk(&mut schunk, &first, true), 1);
@@ -1206,8 +1206,8 @@ mod tests {
             ),
             2
         );
-        assert_eq!(schunk.compressed_chunk_bytes(0).unwrap(), first.as_slice());
-        assert_eq!(schunk.compressed_chunk_bytes(1).unwrap(), second.as_slice());
+        assert_eq!(schunk.chunk(0).unwrap(), first.as_slice());
+        assert_eq!(schunk.chunk(1).unwrap(), second.as_slice());
         assert_eq!(
             schunk.decompress_all().unwrap(),
             [[1u8; 32], [2u8; 32]].concat()
@@ -1230,20 +1230,20 @@ mod tests {
         let mut vl = Schunk::new(cparams, DParams::default());
         vl.append_vlblocks(&[b"one".as_slice()]).unwrap();
         assert_eq!(
-            schunk.append_chunk(vl.compressed_chunk_bytes(0).unwrap()),
+            schunk.append_chunk(&vl.chunk(0).unwrap()),
             Err("Cannot mix regular and VL-block chunks")
         );
         assert_eq!(
-            blosc2_schunk_append_chunk(&mut schunk, vl.compressed_chunk_bytes(0).unwrap(), true),
+            blosc2_schunk_append_chunk(&mut schunk, &vl.chunk(0).unwrap(), true),
             i64::from(BLOSC2_ERROR_CHUNK_APPEND)
         );
         assert_eq!(
-            blosc2_schunk_insert_chunk(&mut schunk, 0, vl.compressed_chunk_bytes(0).unwrap(), true),
+            blosc2_schunk_insert_chunk(&mut schunk, 0, &vl.chunk(0).unwrap(), true),
             i64::from(BLOSC2_ERROR_CHUNK_INSERT)
         );
         assert_eq!(blosc2_schunk_append_chunk(&mut schunk, &first, true), 2);
         assert_eq!(
-            blosc2_schunk_update_chunk(&mut schunk, 0, vl.compressed_chunk_bytes(0).unwrap(), true),
+            blosc2_schunk_update_chunk(&mut schunk, 0, &vl.chunk(0).unwrap(), true),
             i64::from(BLOSC2_ERROR_CHUNK_UPDATE)
         );
     }
@@ -1390,26 +1390,9 @@ mod tests {
         );
         assert_eq!(wrapped.decompress_all().unwrap(), b"aaaabbbbcccc");
         let (chunk_rc, chunk, needs_free) = blosc2_schunk_get_chunk(&wrapped, 1);
-        assert_eq!(
-            chunk_rc,
-            wrapped.compressed_chunk_bytes(1).unwrap().len() as i32
-        );
+        assert_eq!(chunk_rc, wrapped.chunk(1).unwrap().len() as i32);
         assert!(!needs_free);
-        assert_eq!(
-            chunk.unwrap().as_ref(),
-            wrapped.compressed_chunk_bytes(1).unwrap()
-        );
-        let (chunk_ref_rc, chunk_ref, chunk_ref_needs_free) =
-            blosc2_schunk_get_chunk_ref(&wrapped, 1);
-        assert_eq!(
-            chunk_ref_rc,
-            wrapped.compressed_chunk_bytes(1).unwrap().len() as i32
-        );
-        assert!(!chunk_ref_needs_free);
-        assert_eq!(
-            chunk_ref.unwrap(),
-            wrapped.compressed_chunk_bytes(1).unwrap()
-        );
+        assert_eq!(chunk.unwrap(), wrapped.chunk(1).unwrap());
         assert_eq!(
             blosc2_schunk_get_chunk(&wrapped, wrapped.nchunks()).0,
             BLOSC2_ERROR_INVALID_PARAM
@@ -1521,10 +1504,7 @@ mod tests {
             .unwrap();
         assert_eq!(raw_copied.get_cparams().compcode, BLOSC_LZ4);
         assert_eq!(raw_copied.get_dparams().nthreads, 1);
-        assert_eq!(
-            raw_copied.compressed_chunk_bytes(0).unwrap(),
-            zstd_first.as_slice()
-        );
+        assert_eq!(raw_copied.chunk(0).unwrap(), zstd_first.as_slice());
         assert_eq!(
             raw_copied.decompress_all().unwrap(),
             schunk.decompress_all().unwrap()
@@ -1548,7 +1528,7 @@ mod tests {
         );
         assert_eq!(copied.metalayer("fixed"), Some(&b"meta"[..]));
         assert_eq!(copied.vlmetalayer("variable"), Some(&b"payload"[..]));
-        let copied_header = ChunkHeader::read(copied.compressed_chunk_bytes(0).unwrap()).unwrap();
+        let copied_header = copied.chunk_header(0).unwrap();
         assert_eq!(copied_header.compcode(), BLOSC_BLOSCLZ);
         assert_eq!(copied_header.blocksize, 32);
 
@@ -1572,7 +1552,7 @@ mod tests {
         schunk
             .append_buffer(&(0..96u8).collect::<Vec<_>>())
             .unwrap();
-        let original_chunk = schunk.compressed_chunk_bytes(0).unwrap().to_vec();
+        let original_chunk = schunk.chunk(0).unwrap().to_vec();
 
         let dst_cparams = CParams {
             blocksize: 0,
@@ -1583,7 +1563,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(copied.get_cparams().blocksize, 32);
-        assert_eq!(copied.compressed_chunk_bytes(0).unwrap(), original_chunk);
+        assert_eq!(copied.chunk(0).unwrap(), original_chunk);
         assert_eq!(
             copied.decompress_all().unwrap(),
             schunk.decompress_all().unwrap()
@@ -1606,7 +1586,7 @@ mod tests {
         schunk
             .append_buffer(&(0..96u8).collect::<Vec<_>>())
             .unwrap();
-        let original_chunk = schunk.compressed_chunk_bytes(0).unwrap().to_vec();
+        let original_chunk = schunk.chunk(0).unwrap().to_vec();
 
         let dst_cparams = CParams {
             prefilter: Some(record_prefilter_nchunk),
@@ -1617,7 +1597,7 @@ mod tests {
             .copy_schunk_with_params(dst_cparams, DParams::default())
             .unwrap();
 
-        assert_eq!(copied.compressed_chunk_bytes(0).unwrap(), original_chunk);
+        assert_eq!(copied.chunk(0).unwrap(), original_chunk);
         assert_eq!(LAST_PREFILTER_NCHUNK.load(AtomicOrdering::SeqCst), -99);
         assert_eq!(
             copied.decompress_all().unwrap(),
@@ -1664,9 +1644,7 @@ mod tests {
             copied.decompress_all().unwrap(),
             schunk.decompress_all().unwrap()
         );
-        assert!(ChunkHeader::read(copied.compressed_chunk_bytes(0).unwrap())
-            .unwrap()
-            .vl_blocks());
+        assert!(copied.chunk_header(0).unwrap().vl_blocks());
     }
 
     #[test]
@@ -1925,9 +1903,9 @@ mod tests {
             DParams::default(),
         );
         uninit.fill_special(6, BLOSC2_SPECIAL_UNINIT, 4).unwrap();
-        let chunk = uninit.compressed_chunk_bytes(0).unwrap();
+        let chunk = uninit.chunk(0).unwrap();
         let mut dest = vec![0xAA; 4];
-        assert_eq!(compress::decompress_into(chunk, &mut dest).unwrap(), 4);
+        assert_eq!(compress::decompress_into(&chunk, &mut dest).unwrap(), 4);
         assert_eq!(dest, vec![0xAA; 4]);
         assert_eq!(uninit.decompress_all().unwrap(), vec![0u8; 6]);
 
@@ -2093,11 +2071,11 @@ mod tests {
 
         let mut schunk = Schunk::new(CParams::default(), DParams::default());
         assert_eq!(schunk.append_chunk(&chunk_with_tail), Ok(1));
-        assert_eq!(schunk.compressed_chunk_bytes(0).unwrap(), chunk.as_slice());
+        assert_eq!(schunk.chunk(0).unwrap(), chunk.as_slice());
         assert_eq!(schunk.decompress_chunk(0).unwrap(), b"stored-prefix");
 
         assert_eq!(schunk.insert_chunk(0, &chunk_with_tail), Ok(2));
-        assert_eq!(schunk.compressed_chunk_bytes(0).unwrap(), chunk.as_slice());
+        assert_eq!(schunk.chunk(0).unwrap(), chunk.as_slice());
         assert_eq!(schunk.decompress_chunk(0).unwrap(), b"stored-prefix");
 
         let replacement = compress::compress_chunk(b"replacement", &CParams::default()).unwrap();
@@ -2107,10 +2085,7 @@ mod tests {
             schunk.replace_compressed_chunk(1, &replacement_with_tail),
             Ok(2)
         );
-        assert_eq!(
-            schunk.compressed_chunk_bytes(1).unwrap(),
-            replacement.as_slice()
-        );
+        assert_eq!(schunk.chunk(1).unwrap(), replacement.as_slice());
         assert_eq!(schunk.decompress_chunk(1).unwrap(), b"replacement");
     }
 

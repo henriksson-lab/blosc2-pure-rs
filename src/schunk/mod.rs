@@ -65,7 +65,6 @@ pub use self::lazy::{LazyChunkRef, LazySchunk, SchunkLazyChunkAccessor};
 use self::locks::*;
 pub use self::metalayers::Metalayer;
 use self::metalayers::*;
-pub use self::read::CompressedChunkView;
 use self::read::*;
 use self::shared::*;
 use self::sparse_ids::*;

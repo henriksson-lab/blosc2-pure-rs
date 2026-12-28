@@ -382,7 +382,7 @@ fn slices_of_chunks_with_another_block_size() {
     for blocksize in [0, 11, 100] {
         frame[53..57].copy_from_slice(&i32::to_be_bytes(blocksize));
         let array = B2ndArray::from_contiguous_frame(&frame).unwrap();
-        let header = ChunkHeader::read(&array.schunk.chunks[0]).unwrap();
+        let header = array.schunk.chunk_header(0).unwrap();
         assert_ne!(header.blocksize, 10);
         assert_eq!(array.to_dense_buffer().unwrap(), vec![0; 400]);
         assert_eq!(array.get_slice(&[1, 45], &[3, 55]).unwrap(), vec![0; 20]);

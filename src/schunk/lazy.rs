@@ -201,8 +201,8 @@ pub trait SchunkLazyChunkAccessor {
 
 impl SchunkLazyChunkAccessor for Schunk {
     fn lazychunk_for_c(&self, nchunk: i64) -> Result<(Vec<u8>, bool), String> {
-        self.compressed_chunk_bytes_owned(nchunk)
-            .map(|chunk| (chunk, false))
+        self.chunk(nchunk)
+            .map(|chunk| (chunk.into_vec(), false))
             .map_err(str::to_string)
     }
 }
@@ -1095,7 +1095,7 @@ mod tests {
         let data: Vec<u8> = (0..4096).map(|idx| (idx % 4) as u8).collect();
         let mut schunk = Schunk::new(cparams, DParams::default());
         schunk.append_buffer(&data).unwrap();
-        let eager_chunk = schunk.compressed_chunk_bytes(0).unwrap().to_vec();
+        let eager_chunk = schunk.chunk(0).unwrap().to_vec();
         let (eager_cbytes, eager_lazychunk) = blosc2_schunk_get_lazychunk(&schunk, 0);
         assert_eq!(eager_cbytes as usize, eager_chunk.len());
         assert_eq!(eager_lazychunk.unwrap(), eager_chunk);
@@ -1437,7 +1437,7 @@ mod tests {
             let lazy = Schunk::open_lazy_frame(&path).unwrap();
             // C rebuilds them with its default codec and level.
             let expected = compress::blosc2_chunk_zeros(400_000, 8).unwrap();
-            assert_eq!(eager.compressed_chunk_bytes(0).unwrap(), expected);
+            assert_eq!(eager.chunk(0).unwrap(), expected);
             assert_eq!(lazy.compressed_chunk_bytes(0).unwrap(), expected);
             assert_eq!(lazy.lazy_chunk(0).unwrap(), expected);
         }

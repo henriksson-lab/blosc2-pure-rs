@@ -101,7 +101,7 @@ const CHUNKSIZE: usize = 800;
 fn compressed(cparams: &CParams, data: &[u8]) -> Vec<u8> {
     let mut schunk = Schunk::new(cparams.clone(), DParams::default());
     schunk.append_buffer(data).unwrap();
-    schunk.compressed_chunk_bytes(0).unwrap().to_vec()
+    schunk.chunk(0).unwrap().to_vec()
 }
 
 fn check(
@@ -419,7 +419,7 @@ fn check_in_memory(
     }
     let all = chunks.concat();
     if totals {
-        let cbytes: usize = schunk.chunks.iter().map(Vec::len).sum();
+        let cbytes: usize = schunk.chunks().map(|c| c.len()).sum();
         if (schunk.nbytes, schunk.cbytes) != (all.len() as i64, cbytes as i64) {
             return Err(format!("totals {} {}", schunk.nbytes, schunk.cbytes));
         }
@@ -565,7 +565,7 @@ fn run_in_memory(vl: bool, edits: bool, seed: u64) {
                     let frame = schunk.to_contiguous_frame();
                     schunk = Schunk::from_contiguous_frame(&frame).unwrap();
                     // The frame has its own idea of `cbytes`, up to the next change.
-                    schunk.cbytes = schunk.chunks.iter().map(|chunk| chunk.len() as i64).sum();
+                    schunk.cbytes = schunk.chunks().map(|chunk| chunk.len() as i64).sum();
                     totals = true;
                 }
                 Ok(0)
@@ -644,7 +644,7 @@ fn damaged_except(vl: bool, keep: &[usize]) -> (Schunk, Vec<*const u8>) {
             chunk.truncate(3);
         }
     }
-    let places = schunk.chunks.iter().map(|chunk| chunk.as_ptr()).collect();
+    let places = schunk.chunks().map(|chunk| chunk.as_ptr()).collect();
     (schunk, places)
 }
 

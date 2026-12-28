@@ -1150,14 +1150,8 @@ mod tests {
         schunk.append_chunk(&first).unwrap();
         schunk.append_chunk(&second).unwrap();
         let restored = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
-        assert_eq!(
-            restored.compressed_chunk_bytes(0).unwrap(),
-            first.as_slice()
-        );
-        assert_eq!(
-            restored.compressed_chunk_bytes(1).unwrap(),
-            second.as_slice()
-        );
+        assert_eq!(restored.chunk(0).unwrap(), first.as_slice());
+        assert_eq!(restored.chunk(1).unwrap(), second.as_slice());
         assert_eq!(restored.decompress_chunk(0).unwrap(), first_data);
         assert_eq!(restored.decompress_chunk(1).unwrap(), second_data);
     }

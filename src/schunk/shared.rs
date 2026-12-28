@@ -713,17 +713,12 @@ mod tests {
         sibling.update_chunk(0, &[4, 4]).unwrap();
 
         assert_eq!(
-            schunk.compressed_chunk_bytes(0),
-            Err("Chunk backing changed; borrow a fresh Schunk view")
-        );
-        assert_eq!(
-            compress::decompress_chunk(&schunk.compressed_chunk_bytes_owned(0).unwrap()).unwrap(),
+            compress::decompress_chunk(&schunk.chunk(0).unwrap()).unwrap(),
             vec![4, 4]
         );
         let (chunk_len, chunk, needs_free) = blosc2_schunk_get_chunk(&schunk, 0);
         assert!(chunk_len > 0);
         assert!(needs_free);
-        assert!(matches!(chunk.as_ref().unwrap(), Cow::Owned(_)));
         assert_eq!(
             compress::decompress_chunk(&chunk.unwrap()).unwrap(),
             vec![4, 4]

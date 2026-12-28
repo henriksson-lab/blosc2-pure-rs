@@ -7,7 +7,7 @@
 use super::*;
 
 /// The compressed bytes of a chunk. Copies share them.
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, Default)]
 pub struct ChunkBytes(Arc<Vec<u8>>);
 
 impl ChunkBytes {
@@ -53,21 +53,23 @@ impl std::fmt::Debug for ChunkBytes {
     }
 }
 
-impl PartialEq<[u8]> for ChunkBytes {
-    fn eq(&self, other: &[u8]) -> bool {
-        **self == *other
+impl<T: AsRef<[u8]> + ?Sized> PartialEq<T> for ChunkBytes {
+    fn eq(&self, other: &T) -> bool {
+        **self == *other.as_ref()
     }
 }
 
-impl PartialEq<&[u8]> for ChunkBytes {
-    fn eq(&self, other: &&[u8]) -> bool {
-        **self == **other
+impl Eq for ChunkBytes {}
+
+impl PartialEq<ChunkBytes> for Vec<u8> {
+    fn eq(&self, other: &ChunkBytes) -> bool {
+        other == self
     }
 }
 
-impl PartialEq<Vec<u8>> for ChunkBytes {
-    fn eq(&self, other: &Vec<u8>) -> bool {
-        **self == **other
+impl PartialEq<ChunkBytes> for &[u8] {
+    fn eq(&self, other: &ChunkBytes) -> bool {
+        other == self
     }
 }
 

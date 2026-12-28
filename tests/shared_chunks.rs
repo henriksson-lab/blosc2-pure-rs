@@ -556,7 +556,7 @@ fn view_of_a_file_cannot_change_its_chunk_layout() {
         view.schunk.chunks.pop();
         assert_eq!(view.schunk.nchunks() as usize, NCHUNKS);
         set_item(&mut view, 0, 1).unwrap();
-        assert_eq!(view.schunk.chunks.len(), NCHUNKS);
+        assert_eq!(view.schunk.nchunks() as usize, NCHUNKS);
         file.assert_matches(&array);
 
         // Once the array did so, its old views leave the file alone.

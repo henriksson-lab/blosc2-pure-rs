@@ -1267,14 +1267,14 @@ fn test_schunk_fill_special_leftover_chunks_match_c() {
                 ..Default::default()
             });
             for nchunk in 0..expected_nchunks {
-                let chunk = schunk.compressed_chunk_bytes(nchunk as i64).unwrap();
+                let chunk = schunk.chunk(nchunk as i64).unwrap();
                 let expected_nbytes = if nchunk == expected_nchunks - 1 && leftover_items != 0 {
                     leftover_items * std::mem::size_of::<f32>()
                 } else {
                     chunk_nbytes
                 };
                 assert_special_header(
-                    chunk,
+                    &chunk,
                     special,
                     expected_nbytes,
                     BLOSC_EXTENDED_HEADER_LENGTH,
@@ -1302,7 +1302,7 @@ fn test_schunk_fill_special_leftover_chunks_match_c() {
                     BLOSC2_SPECIAL_ZERO | BLOSC2_SPECIAL_UNINIT => {
                         let (cbytes, chunk, _needs_free) =
                             blosc2_schunk_get_chunk(&schunk, nchunk as i64);
-                        (cbytes, chunk.unwrap().into_owned())
+                        (cbytes, chunk.unwrap().into_vec())
                     }
                     _ => unreachable!(),
                 };
@@ -1375,7 +1375,7 @@ fn test_schunk_repeatval_chunks_getitem_match_c_zero_runlen() {
     });
     let _b = init();
     for nchunk in 0..=FULL_CHUNKS {
-        let stored = schunk.compressed_chunk_bytes(nchunk as i64).unwrap();
+        let stored = schunk.chunk(nchunk as i64).unwrap();
         let expected_items = if nchunk == FULL_CHUNKS {
             LEFTOVER_ITEMS
         } else {
@@ -1383,7 +1383,7 @@ fn test_schunk_repeatval_chunks_getitem_match_c_zero_runlen() {
         };
         let expected_nbytes = expected_items * std::mem::size_of::<i32>();
         assert_special_header(
-            stored,
+            &stored,
             BLOSC2_SPECIAL_VALUE,
             expected_nbytes,
             expected_repeat_cbytes,
@@ -1410,7 +1410,7 @@ fn test_schunk_repeatval_chunks_getitem_match_c_zero_runlen() {
 
         let mut rust_restored = vec![0u8; expected_nbytes];
         let rust_dsize = blosc2_pure_rs::compress::blosc2_decompress(
-            stored,
+            &stored,
             stored.len() as i32,
             &mut rust_restored,
             expected_nbytes as i32,
@@ -1424,7 +1424,7 @@ fn test_schunk_repeatval_chunks_getitem_match_c_zero_runlen() {
             assert_eq!(
                 blosc2_getitem_ctx_c(
                     &dctx,
-                    stored,
+                    &stored,
                     stored.len() as i32,
                     item_start as i32,
                     1,

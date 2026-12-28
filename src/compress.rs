@@ -12934,15 +12934,15 @@ pub(crate) mod tests {
                 if prefilter.is_some() {
                     expected.iter_mut().for_each(|byte| *byte ^= 0x5A);
                 }
-                assert_eq!(schunk.chunks[0].len(), max_len);
+                assert_eq!(schunk.chunk(0).unwrap().len(), max_len);
                 assert_eq!(schunk.decompress_chunk(0).unwrap(), expected);
 
                 // Writing noise over a chunk that compresses.
                 if prefilter.is_none() {
                     schunk.update_chunk(1, &vec![7; noise.len()]).unwrap();
-                    assert!(schunk.chunks[1].len() < max_len);
+                    assert!(schunk.chunk(1).unwrap().len() < max_len);
                     schunk.set_slice(noise.len() + 8, &noise[8..]).unwrap();
-                    assert_eq!(schunk.chunks[1].len(), max_len);
+                    assert_eq!(schunk.chunk(1).unwrap().len(), max_len);
                     expected[..8].fill(7);
                     assert_eq!(schunk.decompress_chunk(1).unwrap(), expected);
                 }
@@ -13340,8 +13340,7 @@ pub(crate) mod tests {
             schunk.append_buffer(&data).unwrap();
             schunk.insert_buffer(0, &data).unwrap();
             for nchunk in 0..2 {
-                let chunk = &schunk.chunks[nchunk as usize];
-                assert!(!ChunkHeader::read(chunk).unwrap().memcpyed());
+                assert!(!schunk.chunk_header(nchunk).unwrap().memcpyed());
                 assert!(
                     schunk.decompress_chunk(nchunk).unwrap() == data,
                     "{filters:?}"

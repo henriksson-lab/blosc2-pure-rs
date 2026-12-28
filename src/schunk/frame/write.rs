@@ -519,8 +519,7 @@ mod tests {
 
         let restored = Schunk::from_contiguous_frame(&frame).unwrap();
         assert_eq!(restored.chunksize, 0);
-        let restored_zero_header =
-            ChunkHeader::read(restored.compressed_chunk_bytes(1).unwrap()).unwrap();
+        let restored_zero_header = restored.chunk_header(1).unwrap();
         assert_eq!(restored_zero_header.special_type(), BLOSC2_NO_SPECIAL);
         assert!(restored_zero_header.memcpyed());
         assert_eq!(restored.decompress_chunk(0).unwrap(), b"alpha\0");
@@ -819,13 +818,10 @@ mod tests {
         };
         let mut replacement_source = Schunk::new(cparams.clone(), DParams::default());
         replacement_source.append_buffer(b"zz").unwrap();
-        let replacement = replacement_source
-            .compressed_chunk_bytes(0)
-            .unwrap()
-            .to_vec();
+        let replacement = replacement_source.chunk(0).unwrap().to_vec();
         let mut oversized_source = Schunk::new(cparams.clone(), DParams::default());
         oversized_source.append_buffer(b"zzzzz").unwrap();
-        let oversized = oversized_source.compressed_chunk_bytes(0).unwrap().to_vec();
+        let oversized = oversized_source.chunk(0).unwrap().to_vec();
 
         let mut middle_update = Schunk::new(cparams.clone(), DParams::default());
         middle_update.append_buffer(b"aaaa").unwrap();
@@ -877,7 +873,7 @@ mod tests {
         };
         let mut short_source = Schunk::new(cparams.clone(), DParams::default());
         short_source.append_buffer(b"zz").unwrap();
-        let short_chunk = short_source.compressed_chunk_bytes(0).unwrap().to_vec();
+        let short_chunk = short_source.chunk(0).unwrap().to_vec();
 
         let mut middle_insert = Schunk::new(cparams.clone(), DParams::default());
         middle_insert.append_buffer(b"aaaa").unwrap();

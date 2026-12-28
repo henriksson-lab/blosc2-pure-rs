@@ -722,7 +722,7 @@ fn test_zfp_b2nd_padded_edge_blocks_from_c_decode() {
             DParams::default(),
         )
         .unwrap();
-        assert_eq!(array.schunk.chunks.len(), 4);
+        assert_eq!(array.schunk.nchunks() as usize, 4);
         // Only decoding is compared: in precision mode the encoders can differ in the
         // last bit of a value for this data.
         array.schunk.chunks = c_chunks;
