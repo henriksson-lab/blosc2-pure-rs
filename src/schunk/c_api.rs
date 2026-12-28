@@ -146,37 +146,35 @@ pub fn blosc2_schunk_from_buffer_owned_c(
     }
 }
 
-/// C-name adapter for lazy on-disk frame opening.
-pub fn blosc2_schunk_open(path: &str) -> Result<LazySchunk, Error> {
-    LazySchunk::open_with(path, 0, StdioParams::default())
+/// Open a frame on disk, see [`Schunk::open`]. As in C, chunks are read when they are used,
+/// and changes are written to the frame.
+pub fn blosc2_schunk_open(path: &str) -> Result<Schunk, Error> {
+    Schunk::open_with(path, 0, StdioParams::default())
 }
 
-/// C-style status adapter for lazy on-disk frame opening.
-pub fn blosc2_schunk_open_c(path: &str) -> (i32, Option<LazySchunk>) {
-    match LazySchunk::open_with(path, 0, StdioParams::default()) {
+/// [`blosc2_schunk_open`] with a status code.
+pub fn blosc2_schunk_open_c(path: &str) -> (i32, Option<Schunk>) {
+    match Schunk::open_with(path, 0, StdioParams::default()) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
         Err(err) => (schunk_error_code(err), None),
     }
 }
 
-/// C-name adapter for lazy on-disk frame opening at an offset.
-pub fn blosc2_schunk_open_offset(path: impl AsRef<Path>, offset: i64) -> Result<LazySchunk, Error> {
+/// [`blosc2_schunk_open`] for a frame at an offset.
+pub fn blosc2_schunk_open_offset(path: impl AsRef<Path>, offset: i64) -> Result<Schunk, Error> {
     if offset < 0 {
         return Err(Error::Invalid("Invalid frame offset"));
     }
-    LazySchunk::open_with(path, offset as u64, StdioParams::default())
+    Schunk::open_with(path, offset as u64, StdioParams::default())
 }
 
-/// C-style status adapter for lazy on-disk frame opening at an offset.
-pub fn blosc2_schunk_open_offset_c(
-    path: impl AsRef<Path>,
-    offset: i64,
-) -> (i32, Option<LazySchunk>) {
+/// [`blosc2_schunk_open_offset`] with a status code.
+pub fn blosc2_schunk_open_offset_c(path: impl AsRef<Path>, offset: i64) -> (i32, Option<Schunk>) {
     let offset = match u64::try_from(offset) {
         Ok(offset) => offset,
         Err(_) => return (BLOSC2_ERROR_FILE_OPEN, None),
     };
-    match LazySchunk::open_with(path, offset, StdioParams::default()) {
+    match Schunk::open_with(path, offset, StdioParams::default()) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
         Err(err) => (schunk_error_code(err), None),
     }
@@ -226,8 +224,8 @@ pub fn blosc2_schunk_open_lazy_offset_c(
 pub fn blosc2_schunk_open_udio(
     path: impl AsRef<Path>,
     params: &StdioParams,
-) -> Result<LazySchunk, Error> {
-    LazySchunk::open_with(path, 0, *params)
+) -> Result<Schunk, Error> {
+    Schunk::open_with(path, 0, *params)
 }
 
 /// Like [`blosc2_schunk_open_udio`], for a frame at an offset.
@@ -235,9 +233,9 @@ pub fn blosc2_schunk_open_offset_udio(
     path: impl AsRef<Path>,
     offset: i64,
     params: &StdioParams,
-) -> Result<LazySchunk, Error> {
+) -> Result<Schunk, Error> {
     let offset = u64::try_from(offset).map_err(|_| Error::Invalid("Invalid frame offset"))?;
-    LazySchunk::open_with(path, offset, *params)
+    Schunk::open_with(path, offset, *params)
 }
 
 /// Take the exclusive lock of the frame and hold it for several operations, which then are
@@ -1436,6 +1434,13 @@ mod tests {
             blosc2_schunk_open_c(path.to_str().unwrap()).0,
             BLOSC2_ERROR_SUCCESS
         );
+
+        let changed = dir.path().join("changed.b2frame");
+        restored.to_file(changed.to_str().unwrap()).unwrap();
+        let mut opened = blosc2_schunk_open(changed.to_str().unwrap()).unwrap();
+        let nchunks = blosc2_schunk_append_buffer(&mut opened, b"new");
+        let again = blosc2_schunk_open(changed.to_str().unwrap()).unwrap();
+        assert_eq!((again.nchunks(), nchunks), (3, 3));
 
         let offset = blosc2_schunk_append_file(&restored, &path);
         assert_eq!(offset, frame_len);

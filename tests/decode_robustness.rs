@@ -493,10 +493,7 @@ fn fifos_in_place_of_frame_files_are_refused() {
         |path| is_refused(Schunk::open_lazy_frame_at(path, 8)),
         |path| Schunk::open_sparse_frame(path).is_err(),
         |path| is_refused(Schunk::open_lazy_sparse_frame(path)),
-        |path| {
-            let (_, lazy) = blosc2_schunk_open_c(path.to_str().unwrap());
-            is_refused(lazy.ok_or(Error::NotAllowed("not opened")))
-        },
+        |path| blosc2_schunk_open_c(path.to_str().unwrap()).1.is_none(),
         |path| B2ndArray::open(path).is_err(),
         |path| b2nd_open_offset_c(path, 0).0 < 0,
     ];
