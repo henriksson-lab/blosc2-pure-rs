@@ -77,7 +77,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use storage::{Content, FileLock, Shared};
+use std::time::SystemTime;
+use storage::{Content, FileLock, Shared, CLOCK_STEP};
 use version::*;
 use zstd_pure_rs::common::xxhash::XXH64;
 
@@ -266,7 +267,7 @@ struct State {
     /// Another process may still read older versions, see [`FrameFile::claim`].
     has_foreign_readers: bool,
     /// [`Storage::settled`] before `version` was read.
-    settled: Option<std::time::SystemTime>,
+    settled: Option<SystemTime>,
 }
 
 /// How far the frame can go, counted like the offsets.
@@ -723,6 +724,9 @@ impl<S: Storage> FrameFile<S> {
         let store = Arc::new(store);
         let shared = Shared::of(&*store, base)?;
         let version = Self::present_version(&store, base, &shared, guard.as_ref())?;
+        if guard.is_some() && version.stamp().is_none() {
+            Self::wait_until_settled(&store, &shared, &version);
+        }
         Ok(Self {
             snapshot: Snapshot {
                 store,
@@ -743,8 +747,13 @@ impl<S: Storage> FrameFile<S> {
     ) -> Result<Arc<Version>, FrameError> {
         let mut state = lock(&shared.state);
         if let Some(state) = state.as_mut() {
-            let found = state.version.presence_in(&**store, base);
-            let found = found.unwrap_or(Presence::No);
+            let found = match state.version.presence_in(&**store, base) {
+                // It got shorter just now.
+                Err(FrameError::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    Presence::No
+                }
+                found => found?,
+            };
             // Somebody else that uses locks may have changed it and changed it back.
             let may_differ = !shared.is_current(guard) && !state.is_unchanged(&**store, found);
             if found != Presence::No && !may_differ {
@@ -771,6 +780,26 @@ impl<S: Storage> FrameFile<S> {
         }
         shared.has_looked(guard);
         Ok(version)
+    }
+
+    /// Someone who takes the lock and changes nothing must not cost older versions their
+    /// chunks. For a frame without a stamp only the time of the file tells, but not directly
+    /// after it was written. The caller has the lock.
+    fn wait_until_settled(store: &S, shared: &Shared, version: &Arc<Version>) {
+        let is_settled = |settled: Option<SystemTime>| {
+            let mut state = lock(&shared.state);
+            match &mut *state {
+                Some(state) if Arc::ptr_eq(&state.version, version) => {
+                    state.settled = state.settled.or(settled);
+                    state.settled.is_some()
+                }
+                _ => true,
+            }
+        };
+        if !is_settled(None) && !is_settled(store.settled()) {
+            std::thread::sleep(CLOCK_STEP);
+            is_settled(store.settled());
+        }
     }
 
     /// Hold on to the present version.

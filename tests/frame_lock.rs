@@ -10,7 +10,7 @@ use blosc2_pure_rs::schunk::frame_file::{Edit, FrameError, FrameFile};
 use blosc2_pure_rs::schunk::{FrameLock, LazySchunk, Schunk, StdioParams};
 use blosc2_pure_rs::{
     blosc2_remove_urlpath, blosc2_schunk_lock, blosc2_schunk_open, blosc2_schunk_refresh,
-    blosc2_schunk_unlock, constants::BLOSC2_ERROR_LOCK,
+    blosc2_schunk_unlock, constants::BLOSC2_ERROR_LOCK, Error,
 };
 use frame_lock_util::*;
 use std::borrow::Cow;
@@ -116,7 +116,7 @@ fn writers_take_turns() {
 
 /// The stamp tells that nobody has changed the frame, although the number in the lock file is
 /// another one. C leaves no stamp, and could have overwritten chunks without a trace in the
-/// index. Then only the time of the file tells, if it is not too new.
+/// index. Then only the time of the file tells. Opening waits a moment if it is too new.
 #[test]
 fn a_lock_without_a_change_does_not_matter() {
     let (_dir, path) = new_frame(false);
@@ -127,9 +127,9 @@ fn a_lock_without_a_change_does_not_matter() {
     let other = FrameLock::new(&path, false).unwrap();
     {
         // Without a stamp yet.
-        let mut frame = FrameFile::open_with(&path, 0, true, LOCKING).unwrap();
+        let frame = FrameFile::open_with(&path, 0, true, LOCKING).unwrap();
         drop(other.exclusive().unwrap());
-        assert!(matches!(frame.commit(&edit), Err(FrameError::Changed)));
+        frame.read_chunk(1).unwrap();
     }
     let file = std::fs::File::options().write(true).open(&path).unwrap();
     let before = std::time::SystemTime::now() - Duration::from_secs(60);
@@ -463,13 +463,20 @@ fn readers_without_locks_follow_a_growing_frame() {
             let is_done = child.try_wait().unwrap().is_some();
             lazy.refresh().unwrap();
             assert!(lazy.nchunks() >= seen);
-            for idx in seen..lazy.nchunks() {
-                let step = idx as u32 - NCHUNKS as u32;
-                assert_eq!(tag_of(&lazy.decompress_chunk(idx).unwrap()).0, 1000 + step);
+            for idx in std::iter::once(2).chain(seen..lazy.nchunks()) {
+                let data = match lazy.decompress_chunk(idx) {
+                    // There are more chunks since then. A sparse frame has a file for each one.
+                    Err(Error::Changed(_)) if !is_sparse && !is_done => break,
+                    data => data.unwrap(),
+                };
+                if idx == 2 {
+                    assert_eq!(tag_of(&data), (1, 2));
+                } else {
+                    let step = idx as u32 - NCHUNKS as u32;
+                    assert_eq!(tag_of(&data).0, 1000 + step);
+                    seen = idx + 1;
+                }
             }
-            // Old handles still have what they had.
-            assert_eq!(tag_of(&lazy.decompress_chunk(2).unwrap()), (1, 2));
-            seen = lazy.nchunks();
             if is_done {
                 break;
             }
@@ -500,4 +507,101 @@ fn refresh_tells_whether_something_changed() {
             assert_eq!(blosc2_schunk_refresh(&mut reader), 0);
         }
     }
+}
+
+/// Somebody who only has the lock for a moment does not take the chunks of others away. The
+/// frame was written just now, and has no stamp.
+#[test]
+fn clones_stay_if_others_only_take_the_lock() {
+    for is_sparse in [false, true] {
+        let (_dir, path) = new_frame(is_sparse);
+        let schunk = Schunk::open_with(&path, 0, LOCKING).unwrap();
+        let old = schunk.clone();
+        let other = Schunk::open_with(&path, 0, LOCKING).unwrap();
+        drop(other.lock().unwrap());
+        assert_eq!(tag_of(&old.decompress_chunk(0).unwrap()), (1, 0));
+        rewrite(&path, &mut None, 2);
+        drop(other.lock().unwrap());
+        // Both know the present version.
+        assert_eq!(tag_of(&schunk.decompress_chunk(0).unwrap()), (2, 0));
+    }
+}
+
+/// During updates, other handles of the same thread cannot get the lock.
+#[test]
+fn errors_during_updates_name_the_lock() {
+    for is_sparse in [false, true] {
+        let (_dir, path) = new_frame(is_sparse);
+        let mut schunk = Schunk::open_with(&path, 0, LOCKING).unwrap();
+        let mut other = Schunk::open_with(&path, 0, LOCKING).unwrap();
+        schunk.begin_updates().unwrap();
+        let errors = [
+            other.decompress_chunk(0).unwrap_err(),
+            other.update_buffer(0, &data(2, 0)).unwrap_err(),
+            Schunk::open_with(&path, 0, LOCKING).err().unwrap(),
+        ];
+        for err in errors {
+            assert!(matches!(err, Error::Lock(_)), "{err:?}");
+            assert!(err.to_string().contains(".b2lock"), "{err}");
+        }
+        if !is_sparse {
+            let err = other.clone().decompress_chunk(0).unwrap_err();
+            assert!(matches!(err, Error::Lock(_)), "{err:?}");
+        }
+        schunk.end_updates().unwrap();
+        other.decompress_chunk(0).unwrap();
+    }
+}
+
+/// The chunks that are read may be gone, but opening tries again.
+#[test]
+fn frames_can_be_opened_next_to_a_writer_without_locks() {
+    let (_dir, path) = new_frame(false);
+    let mut writer = spawn("unlocked writer", &path, 3000, false);
+    let mut count = 0;
+    while writer.try_wait().unwrap().is_none() {
+        Schunk::open_with(&path, 0, OFF).unwrap();
+        count += 1;
+    }
+    assert!(writer.wait().unwrap().success() && count > 0);
+    println!("opened {count} times");
+}
+
+/// A chunk with the same size at the same place can be another one.
+#[test]
+fn lazy_handles_do_not_read_other_chunks_in_the_same_place() {
+    let (_dir, path) = new_frame(false);
+    let read = || {
+        let bytes = std::fs::read(&path).unwrap();
+        let place = Schunk::open(&path).unwrap().chunk_range(0).unwrap();
+        (bytes, place)
+    };
+    let chunk = |tag: u32| tag.to_ne_bytes().repeat(ITEMS);
+    let versions: Vec<_> = (10..20)
+        .map(|tag| {
+            let mut schunk = Schunk::open_with(&path, 0, OFF).unwrap();
+            schunk.update_buffer(0, &chunk(tag)).unwrap();
+            drop(schunk);
+            (tag, read())
+        })
+        .collect();
+    let mut count = 0;
+    for (tag, (bytes, place)) in &versions {
+        for (other, (new_bytes, new_place)) in &versions {
+            if tag == other || place != new_place {
+                continue;
+            }
+            std::fs::write(&path, bytes).unwrap();
+            let mut lazy = LazySchunk::open_with(&path, 0, OFF).unwrap();
+            assert!(lazy.decompress_chunk(0).unwrap() == chunk(*tag));
+            // As another process does it, without a new file.
+            std::fs::write(&path, new_bytes).unwrap();
+            let err = lazy.decompress_chunk(0).unwrap_err();
+            assert!(matches!(err, Error::Changed(_)), "{err:?}");
+            assert!(lazy.refresh().unwrap());
+            assert!(lazy.decompress_chunk(0).unwrap() == chunk(*other));
+            count += 1;
+        }
+    }
+    assert!(count > 0);
 }

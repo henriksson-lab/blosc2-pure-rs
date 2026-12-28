@@ -923,12 +923,28 @@ impl Schunk {
         let _guard = guard.map_err(Error::lock)?;
         let mut schunk = match frame.storage {
             FrameStorage::Contiguous => {
-                let file = ContiguousFrame::open(&frame).map_err(|err| match err {
-                    FrameError::Io(err) => Error::io("Failed to read file")(err),
-                    FrameError::Corrupt(what) => Error::Frame(what),
-                    err => Error::io("Failed to read file")(std::io::Error::other(err)),
-                })?;
-                Self::from_contiguous_file(&file)?
+                let open = || {
+                    let file = ContiguousFrame::open(&frame).map_err(|err| match err {
+                        FrameError::Io(err) => Error::io("Failed to read file")(err),
+                        FrameError::Corrupt(what) => Error::Frame(what),
+                        FrameError::Changed => FRAME_CHANGED,
+                        err => Error::io("Failed to read file")(std::io::Error::other(err)),
+                    })?;
+                    Self::from_contiguous_file(&file)
+                };
+                let mut tries = 1..=3;
+                // Without locks, somebody else can change it meanwhile, or cut free space off.
+                let is_changed = |err: &Error| match err {
+                    Error::Changed(_) => true,
+                    Error::Io { source, .. } => source.kind() == std::io::ErrorKind::UnexpectedEof,
+                    _ => false,
+                };
+                loop {
+                    match open() {
+                        Err(err) if is_changed(&err) && tries.next().is_some() => {}
+                        result => break result?,
+                    }
+                }
             }
             FrameStorage::Sparse => Self::from_sparse_dir(&frame)?,
         };

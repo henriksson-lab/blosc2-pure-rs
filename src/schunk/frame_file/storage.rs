@@ -15,6 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// How long to wait for another process that is changing the same file.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Files that are written with this distance have different times, see [`Storage::settled`].
+pub(super) const CLOCK_STEP: Duration = Duration::from_millis(20);
 
 /// Tells files apart.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -313,7 +315,14 @@ impl Storage for DiskFile {
     fn settled(&self) -> Option<SystemTime> {
         let modified = self.file.metadata().ok()?.modified().ok()?;
         let age = SystemTime::now().duration_since(modified).ok()?;
-        (age > Duration::from_secs(2)).then_some(modified)
+        // The clock of the kernel moves every 10 ms at least, that of Windows every 16 ms. Some
+        // file systems, such as FAT, only keep whole seconds, or every other one.
+        let since_epoch = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        let step = match since_epoch.subsec_nanos() {
+            0 => Duration::from_secs(2),
+            _ => CLOCK_STEP,
+        };
+        (age > step).then_some(modified)
     }
 
     fn is_current(&self) -> bool {

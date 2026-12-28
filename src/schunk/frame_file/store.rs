@@ -9,7 +9,7 @@ use crate::header::ChunkHeader;
 use crate::schunk::change::{Change, ChunkBytes, StoreError};
 use crate::schunk::contents::ChunkSource;
 use crate::schunk::frame;
-use crate::schunk::frame_lock::FrameLock;
+use crate::schunk::frame_lock::{FrameLock, LOCK_FAILED};
 use crate::schunk::locks::FRAME_CHANGED;
 use crate::schunk::read_ahead::Reads;
 use std::borrow::Cow;
@@ -190,6 +190,7 @@ impl Snapshot<DiskFile> {
 
 fn read_error(err: FrameError) -> Error {
     match err {
+        FrameError::Io(err) if err.to_string().starts_with(LOCK_FAILED) => Error::lock(err),
         FrameError::Io(err) => Error::io("Failed to read a chunk of the frame")(err),
         FrameError::Changed => FRAME_CHANGED,
         FrameError::Invalid(what) => Error::Invalid(what),

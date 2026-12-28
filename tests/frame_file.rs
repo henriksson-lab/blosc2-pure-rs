@@ -810,3 +810,17 @@ fn headers_can_cross_pages() {
         }
     }
 }
+
+/// Nobody has changed the frame then.
+#[test]
+fn errors_of_reading_are_told() {
+    let model = Model::new(Kind::Regular, 2048, 5, 1);
+    let store = Memory::new(model.frame());
+    let mut frame = FrameFile::with_storage(store.clone(), 0).unwrap();
+    let old = frame.snapshot();
+    store.faults.lock().unwrap().read_fails = Some(std::io::ErrorKind::TimedOut);
+    let err = frame.refresh().unwrap_err();
+    assert!(matches!(err, FrameError::Io(_)), "{err}");
+    assert!(!frame.refresh().unwrap());
+    old.read_chunk(0).unwrap();
+}

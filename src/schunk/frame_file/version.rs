@@ -197,6 +197,17 @@ impl Mark {
             && end.is_none_or(|(pos, end)| is_part(*pos, end))
     }
 
+    /// Whether this crate has written the version that `file` has, if this is its mark.
+    pub(in crate::schunk) fn has_stamp(&self, file: &File, base: u64) -> bool {
+        let Some((pos, _)) = self.end else {
+            return false;
+        };
+        let mut magic = [0; LIST_MAGIC.len()];
+        let start = (base + pos).checked_sub((LIST_END - MARK_END) as u64);
+        start.is_some_and(|start| read_file_at(file, &mut magic, start).is_ok())
+            && magic == *LIST_MAGIC
+    }
+
     pub(in crate::schunk) fn is_in_file(&self, file: &File, base: u64) -> bool {
         self.is_in(|buf, pos| read_file_at(file, buf, pos), base)
     }

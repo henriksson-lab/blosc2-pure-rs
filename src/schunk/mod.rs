@@ -113,6 +113,10 @@ const CHUNK_EXPANSION_COST: usize = 64;
 /// thread that writes to the array being changed: neither would ever finish. If
 /// writes run in a rayon pool, a callback must not use rayon itself, since the
 /// worker may pick up another write meanwhile, which then fails.
+///
+/// If another program changes the same file all the time, opening and reading it can fail often
+/// with [`Error::Changed`](crate::Error::Changed). Turn on locking in both programs then, see
+/// [`FrameLock`], for example with `BLOSC_LOCKING=1`.
 pub struct Schunk {
     /// Compression parameters used when adding or replacing chunks.
     pub cparams: CParams,

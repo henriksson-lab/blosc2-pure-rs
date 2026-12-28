@@ -75,6 +75,8 @@ pub struct Faults {
     pub replace_not_synced: Option<io::Error>,
     /// How many calls to sync succeed until one fails.
     pub sync_fails_in: Option<usize>,
+    /// Only the next call.
+    pub read_fails: Option<io::ErrorKind>,
     pub bytes_read: u64,
     pub bytes_written: u64,
 }
@@ -136,7 +138,11 @@ impl Memory {
 impl Storage for Memory {
     fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<()> {
         let file = self.file.lock().unwrap();
-        self.faults.lock().unwrap().bytes_read += buf.len() as u64;
+        let mut faults = self.faults.lock().unwrap();
+        faults.bytes_read += buf.len() as u64;
+        if let Some(kind) = faults.read_fails.take() {
+            return Err(kind.into());
+        }
         let pos = usize::try_from(pos).map_err(|_| io::ErrorKind::UnexpectedEof)?;
         let end = pos
             .checked_add(buf.len())

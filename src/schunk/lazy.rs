@@ -224,9 +224,10 @@ pub(super) const UNKNOWN_CHUNK_SIZE: Error =
 /// stored chunk once the file or directory was replaced. Then open the frame again. On
 /// systems other than Unix this is so after all changes.
 ///
-/// If another process of this crate changed a contiguous frame, a chunk that is still in
-/// its place can be read, and others give an error. [`Self::refresh`] goes on with the
-/// present state. With locking on, see [`FrameLock`], reads show the present state anyway,
+/// If another process of this crate changed a contiguous frame, reading any chunk gives an
+/// error. [`Self::refresh`] goes on with the present state. Next to a program that writes all
+/// the time, this and opening the frame can fail often; turn on locking in both of them then,
+/// for example with `BLOSC_LOCKING=1`. With locking on, see [`FrameLock`], reads show the present state anyway,
 /// also after changes by C.
 ///
 /// Without locking, another program can change a contiguous frame without a trace in its

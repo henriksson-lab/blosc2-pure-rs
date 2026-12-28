@@ -234,9 +234,9 @@ impl LazySchunk {
     }
 
     /// Read chunk `idx` from `file` with `read`, without a lock. If another process has changed
-    /// the frame, the chunk must still be at the same place in it, and is read again. Writers
-    /// of this crate change the header before they use the space of any chunk again. So what
-    /// was read is a whole chunk if [`Self::is_intact`] afterwards. C writes in another order.
+    /// the frame, this is an error if it uses this crate: there can be another chunk with the
+    /// same size in the same place. After changes by C it is only one if the place is not the
+    /// same any more, as C can also change chunks without a trace, see [`LazySchunk`].
     pub(super) fn read_checked<T>(
         &self,
         idx: usize,
@@ -266,7 +266,9 @@ impl LazySchunk {
             if !now.is_intact(file) {
                 continue;
             }
-            if place(&now) != place(self) {
+            let mark = now.watch.as_ref().and_then(|watch| watch.mark.as_ref());
+            let is_ours = mark.is_some_and(|mark| mark.has_stamp(file, now.frame_offset));
+            if is_ours || place(&now) != place(self) {
                 return Err(FRAME_REWRITTEN);
             }
             let result = read(&now, file);
