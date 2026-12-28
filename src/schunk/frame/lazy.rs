@@ -3,27 +3,14 @@
 use super::*;
 use frame_file::FrameFile;
 
-/// Seek to `offset` and fill `buf` from the file. `context` is used as a
-/// prefix in error messages.
-pub(super) fn read_exact_at(
-    file: &mut std::fs::File,
+/// Fill `buf` from `offset` in the file. `context` is used as a prefix in error messages.
+pub(in crate::schunk) fn read_exact_at(
+    file: &std::fs::File,
     offset: u64,
     buf: &mut [u8],
     context: &str,
 ) -> Result<(), String> {
-    #[cfg(unix)]
-    return std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
-        .map_err(|e| format!("{context}: read failed: {e}"));
-
-    #[cfg(not(unix))]
-    {
-        use std::io::{Read, Seek, SeekFrom};
-
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| format!("{context}: seek failed: {e}"))?;
-        file.read_exact(buf)
-            .map_err(|e| format!("{context}: read failed: {e}"))
-    }
+    frame_file::read_file_at(file, buf, offset).map_err(|e| format!("{context}: read failed: {e}"))
 }
 
 #[cfg(test)]
@@ -37,7 +24,7 @@ thread_local! {
 /// starting at `pos`, depending on whether the chunk uses the extended
 /// header format.
 pub(super) fn read_chunk_header_at(
-    file: &mut std::fs::File,
+    file: &std::fs::File,
     pos: u64,
     data_end: u64,
 ) -> Result<ChunkHeader, String> {
@@ -70,7 +57,7 @@ pub(super) fn read_chunk_header_at(
 /// Check the header of the chunk at `pos` like when a frame is opened, for a frame of
 /// regular chunks of `nbytes` bytes. Returns the compressed size.
 pub(in crate::schunk) fn check_regular_chunk_at(
-    file: &mut std::fs::File,
+    file: &std::fs::File,
     pos: u64,
     data_end: u64,
     nbytes: usize,
@@ -176,10 +163,10 @@ pub(super) fn chunks_on_use(
     // then the last chunk is not the size that is left for it.
     if !last_is_special {
         let mut chunk = chunks.get(count - 1).ok_or("Chunk index out of range")?;
-        let Some(mut file) = open(last) else {
+        let Some(file) = open(last) else {
             return Ok(None);
         };
-        if chunks.check(count - 1, &mut chunk, &mut file).is_err() {
+        if chunks.check(count - 1, &mut chunk, &file).is_err() {
             return Ok(None);
         }
     }

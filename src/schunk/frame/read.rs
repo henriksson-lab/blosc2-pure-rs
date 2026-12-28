@@ -82,6 +82,15 @@ pub(in crate::schunk) fn usable_header(header: ChunkHeader) -> Result<ChunkHeade
     }
 }
 
+/// Check a chunk that was read from a file.
+pub(in crate::schunk) fn checked_chunk(chunk: Vec<u8>) -> Result<ChunkBytes, &'static str> {
+    if is_empty_repeat_chunk(&read_frame_chunk_header(&chunk)?) {
+        return empty_chunk().map(ChunkBytes::from);
+    }
+    compress::validate_chunk(&chunk)?;
+    Ok(chunk.into())
+}
+
 /// Check that this build can decode a chunk with a valid header. The lazy reader
 /// leaves this to the decompression, so that the other chunks can be read.
 fn validate_chunk_codec_support(ch: &ChunkHeader) -> Result<(), String> {

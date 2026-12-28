@@ -2,12 +2,14 @@
 
 use super::version::Presence;
 use super::{lock, DiskFile, Edit, FileLock, FrameError, FrameFile, Snapshot};
+use crate::compress::{MaskOf, StoredChunk};
 use crate::header::ChunkHeader;
 use crate::schunk::change::{Change, ChunkBytes, StoreError};
 use crate::schunk::contents::ChunkSource;
 use crate::schunk::frame;
 use crate::schunk::frame_lock::FrameLock;
 use crate::schunk::locks::FRAME_CHANGED;
+use crate::schunk::read_ahead::Reads;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
@@ -178,13 +180,22 @@ impl ChunkSource for Snapshot<DiskFile> {
     }
 
     fn read(&self, idx: usize) -> Result<ChunkBytes, &'static str> {
-        let chunk = self.read_chunk(idx).map_err(read_error)?;
-        let header = frame::read_frame_chunk_header(&chunk)?;
-        if frame::is_empty_repeat_chunk(&header) {
-            return frame::empty_chunk().map(ChunkBytes::from);
+        frame::checked_chunk(self.read_chunk(idx).map_err(read_error)?)
+    }
+
+    fn read_blocks(
+        &self,
+        idx: usize,
+        mask_of: Option<&MaskOf<'_>>,
+        reads: &dyn Reads,
+    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+        match self
+            .read_chunk_blocks(idx, mask_of, reads)
+            .map_err(read_error)?
+        {
+            StoredChunk::Whole(chunk) => frame::checked_chunk(chunk).map(StoredChunk::Whole),
+            StoredChunk::Part(part) => Ok(StoredChunk::Part(part)),
         }
-        crate::compress::validate_chunk(&chunk)?;
-        Ok(chunk.into())
     }
 
     fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str> {

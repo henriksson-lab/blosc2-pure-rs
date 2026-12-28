@@ -529,7 +529,7 @@ pub(super) fn read_unchanged_frame<T>(
 ) -> Result<T, String> {
     let start = |file: &mut std::fs::File| {
         let mut start = [0; frame::FRAME_HEADER_MIN_LEN];
-        let read = read_lazy_exact_at(file, offset, &mut start, "");
+        let read = frame::read_exact_at(file, offset, &mut start, "");
         read.is_ok().then_some(start)
     };
     for attempt in 0..20 {
@@ -557,7 +557,7 @@ pub(super) fn declared_frame_len(file: &mut std::fs::File, offset: u64) -> std::
     let prefix_len = usize::try_from(remaining.min(frame::FRAME_HEADER_MIN_LEN as u64))
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Frame too large"))?;
     let mut prefix = vec![0u8; prefix_len];
-    read_lazy_exact_at(file, offset, &mut prefix, "Failed to read frame")
+    frame::read_exact_at(file, offset, &mut prefix, "Failed to read frame")
         .map_err(std::io::Error::other)?;
     let frame_len = frame::declared_frame_size_prefix(&prefix).ok_or_else(|| {
         std::io::Error::new(

@@ -40,13 +40,14 @@ mod metalayers;
 mod new_schunk;
 mod on_disk;
 mod read;
+pub(crate) mod read_ahead;
 mod shared;
 mod storage;
 #[cfg(test)]
 mod test_util;
 
 use crate::codecs;
-use crate::compress::{self, CParams, ChunkBlocks, DParams};
+use crate::compress::{self, CParams, ChunkBlocks, DParams, MaskOf, StoredChunk};
 use crate::constants::*;
 use crate::header::ChunkHeader;
 use crate::utils::{normalize_urlpath, normalized_path};
@@ -79,6 +80,11 @@ pub(crate) use self::new_schunk::*;
 pub use self::on_disk::*;
 use self::read::*;
 pub(crate) use self::read::{ChunkReader, ChunkSnapshot, ChunkWriter};
+pub use self::read_ahead::{
+    blosc2_set_prefetch, BLOSC2_PREFETCH_MAX_AHEAD_DEFAULT, BLOSC2_PREFETCH_MAX_NTHREADS,
+    BLOSC2_PREFETCH_MIN_PIECE_SIZE, BLOSC2_PREFETCH_PIECE_SIZE_DEFAULT,
+};
+use self::read_ahead::{read_in_order, OneByOne, Reads, Weight};
 pub(crate) use self::shared::Present;
 use self::shared::*;
 pub(crate) use self::storage::FrameStorage;

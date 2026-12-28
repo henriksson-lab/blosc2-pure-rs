@@ -117,19 +117,41 @@ impl ChunkSnapshot<'_> {
         }
         let mut out = output_with_capacity(len)?;
         let mut reader = self.reader();
-        let mut chunk_start = slice.first_start;
-        for idx in slice.chunks.clone() {
+        // The part of a chunk that belongs to the slice.
+        let part_of = |idx: usize| -> Result<_, &'static str> {
             let nbytes = self.chunk_nbytes(idx)?;
-            let chunk_end = chunk_start + nbytes;
-            let local_start = start.saturating_sub(chunk_start);
-            let local_end = end.min(chunk_end) - chunk_start;
-            let chunk = reader.read_part(idx, local_start..local_end)?;
-            if chunk.len() != nbytes {
-                return Err("Chunk uncompressed size mismatch");
-            }
-            out.extend_from_slice(chunk.get(local_start..local_end)?);
-            chunk_start = chunk_end;
-        }
+            let chunk_start = match self.regular_nbytes() {
+                Some(size) => idx * size,
+                None => idx.checked_sub(1).map_or(Ok(0), |last| {
+                    let ends = self.contents.ends()?;
+                    Ok::<_, &'static str>(ends[last] as usize)
+                })?,
+            };
+            let local_end = end.min(chunk_start + nbytes) - chunk_start;
+            Ok((start.saturating_sub(chunk_start)..local_end, nbytes))
+        };
+        let first = slice.chunks.start;
+        let fetcher = reader.fetcher();
+        fetcher.in_order(
+            slice.chunks.len(),
+            |nth, reads| {
+                let (range, nbytes) = part_of(first + nth)?;
+                let mask_of = |chunk: &[u8]| blocks_outside(chunk, range.clone());
+                let is_part = range.len() < nbytes;
+                let mask_of: Option<&MaskOf<'_>> = is_part.then_some(&mask_of);
+                let chunk = fetcher.fetch(first + nth, mask_of, reads)?;
+                Ok((chunk, (range.clone(), nbytes)))
+            },
+            |nth, (chunk, (range, nbytes))| {
+                let mask_of = |chunk: &[u8]| blocks_outside(chunk, range.clone());
+                let data = reader.decode(first + nth, &chunk, Some(&mask_of))?;
+                if data.len() != nbytes {
+                    return Err("Chunk uncompressed size mismatch");
+                }
+                out.extend_from_slice(data.get(range.clone())?);
+                Ok(())
+            },
+        )?;
         if out.len() != len {
             return Err("Slice range out of bounds");
         }
@@ -189,7 +211,7 @@ pub(crate) struct ChunkReader<'a> {
     dparams: DParams,
 }
 
-impl ChunkReader<'_> {
+impl<'a> ChunkReader<'a> {
     /// Get a chunk, and the parameters ready for it.
     fn take(&mut self, idx: usize) -> Result<ChunkBytes, &'static str> {
         let chunk = self.chunks.chunk(idx)?;
@@ -197,23 +219,10 @@ impl ChunkReader<'_> {
         Ok(chunk)
     }
 
-    fn prepare(&mut self, idx: usize, chunk: &ChunkBytes) {
+    fn prepare(&mut self, idx: usize, chunk: &[u8]) {
         self.dparams.nchunk = idx as i64;
         self.dparams.typesize = self.chunks.schunk.cparams.typesize;
         compress::use_typesize_of_chunk(&mut self.dparams, chunk);
-    }
-
-    /// Whether a chunk of `nbytes` is known to have only zeros without unpacking it.
-    pub(crate) fn is_zero(&self, idx: usize, nbytes: usize) -> Result<bool, &'static str> {
-        let header = self.chunks.contents.chunk_header(idx)?;
-        Ok(self.dparams.postfilter.is_none()
-            && header.nbytes as usize == nbytes
-            && header.is_extended()
-            && !header.vl_blocks()
-            && matches!(
-                header.special_type(),
-                BLOSC2_SPECIAL_ZERO | BLOSC2_SPECIAL_UNINIT
-            ))
     }
 
     pub(crate) fn read(&mut self, idx: usize) -> Result<Vec<u8>, &'static str> {
@@ -236,61 +245,153 @@ impl ChunkReader<'_> {
         compress::decompress_chunk_into_with_dparams(&chunk, dest, &self.dparams)
     }
 
-    /// Read a chunk of which only the bytes in `range` are needed.
-    fn read_part(
-        &mut self,
-        idx: usize,
-        range: std::ops::Range<usize>,
-    ) -> Result<ChunkBlocks, &'static str> {
-        if self.dparams.block_maskout.is_some() {
-            // Set by the user, for whom masked blocks are zeros.
-            return self.read(idx).map(ChunkBlocks::from);
+    /// What reads chunks for this from files.
+    pub(crate) fn fetcher(&self) -> Fetcher<'a> {
+        let DParams {
+            postfilter,
+            block_maskout,
+            ..
+        } = &self.dparams;
+        Fetcher {
+            contents: &self.chunks.contents,
+            // A postfilter sees where the blocks of the whole chunk are. For a user who sets
+            // a mask, masked blocks are zeros.
+            needs_all: postfilter.is_some() || block_maskout.is_some(),
         }
-        let chunk = self.take(idx)?;
-        let maskout = blocks_outside(&chunk, range);
-        self.unmasked_blocks(&chunk, maskout)
     }
 
-    /// Decompress a chunk from [`Self::take`] except for these blocks.
-    fn unmasked_blocks(
+    /// Decompress a chunk from [`Self::fetcher`], except for the blocks that `mask_of` sets.
+    /// It must be the same mask, or none before.
+    pub(crate) fn decode(
         &mut self,
-        chunk: &ChunkBytes,
-        maskout: Option<Vec<bool>>,
+        idx: usize,
+        chunk: &StoredChunk<ChunkBytes>,
+        mask_of: Option<&MaskOf<'_>>,
     ) -> Result<ChunkBlocks, &'static str> {
-        self.dparams.block_maskout = maskout;
+        let chunk = match chunk {
+            StoredChunk::Part(part) => {
+                self.prepare(idx, part.head());
+                return part.decompress(&self.dparams);
+            }
+            StoredChunk::Whole(chunk) => chunk,
+        };
+        if self.dparams.block_maskout.is_some() {
+            return self.decompress(idx, chunk).map(ChunkBlocks::from);
+        }
+        self.prepare(idx, chunk);
+        self.dparams.block_maskout = mask_of.and_then(|mask_of| mask_of(chunk));
         let result = compress::decompress_unmasked_blocks(chunk, &self.dparams);
         self.dparams.block_maskout = None;
         result
     }
 
-    /// The items of one chunk, decompressing no other blocks than those that hold them.
-    fn read_items(
+    /// [`Self::decode`] with a mask of full blocks. All blocks are decompressed if the chunk
+    /// is divided in another way, since frames can hold such chunks.
+    pub(crate) fn decode_blocks(
         &mut self,
-        items: &SparseItems,
-        chunk: &SparseChunk,
-    ) -> Result<Vec<u8>, &'static str> {
-        let data = if self.dparams.block_maskout.is_some() {
-            // As in `read_part`.
-            self.read(chunk.idx)?.into()
-        } else {
-            let bytes = self.take(chunk.idx)?;
-            let maskout = items.maskout(chunk, &bytes);
-            self.unmasked_blocks(&bytes, maskout)?
-        };
-        items.copy(chunk, &data)
+        idx: usize,
+        chunk: &StoredChunk<ChunkBytes>,
+        maskout: Option<&Vec<bool>>,
+    ) -> Result<ChunkBlocks, &'static str> {
+        self.decode(idx, chunk, Some(&|chunk| usable_maskout(chunk, maskout)))
     }
 
-    /// Read a chunk, except for the blocks set in `maskout`. All blocks are read if
-    /// the chunk is divided in another way, since frames can hold such chunks.
+    /// The same, or `None` if the chunk says that it is `nbytes` zeros.
+    pub(crate) fn decode_unless_zero(
+        &mut self,
+        idx: usize,
+        chunk: &StoredChunk<ChunkBytes>,
+        maskout: Option<&Vec<bool>>,
+        nbytes: usize,
+    ) -> Result<Option<ChunkBlocks>, &'static str> {
+        if let StoredChunk::Whole(chunk) = chunk {
+            if self.dparams.postfilter.is_none() && is_zero(chunk, nbytes) {
+                return Ok(None);
+            }
+        }
+        self.decode_blocks(idx, chunk, maskout).map(Some)
+    }
+
+    /// [`Fetcher::fetch_blocks`] and [`Self::decode_blocks`] in one.
     pub(crate) fn read_blocks(
         &mut self,
         idx: usize,
         maskout: Option<Vec<bool>>,
     ) -> Result<ChunkBlocks, &'static str> {
-        let chunk = self.take(idx)?;
-        let maskout = usable_maskout(&chunk, maskout)?;
-        self.unmasked_blocks(&chunk, maskout)
+        let maskout = maskout.as_ref();
+        let chunk = self.fetcher().fetch_blocks(idx, maskout, &OneByOne)?;
+        self.decode_blocks(idx, &chunk, maskout)
     }
+
+    /// The items of a chunk that was fetched with their mask.
+    fn decode_items(
+        &mut self,
+        items: &SparseItems,
+        place: &SparseChunk,
+        chunk: &StoredChunk<ChunkBytes>,
+    ) -> Result<Vec<u8>, &'static str> {
+        let mask_of = |bytes: &[u8]| items.maskout(place, bytes);
+        items.copy(place, &self.decode(place.idx, chunk, Some(&mask_of))?)
+    }
+}
+
+/// Reads compressed chunks for a [`ChunkReader`], also in other threads.
+#[derive(Clone, Copy)]
+pub(crate) struct Fetcher<'a> {
+    contents: &'a Contents,
+    /// Whether no blocks can be left out.
+    needs_all: bool,
+}
+
+impl Fetcher<'_> {
+    /// Get a chunk. Blocks that `mask_of` sets may be missing.
+    pub(super) fn fetch(
+        &self,
+        idx: usize,
+        mask_of: Option<&MaskOf<'_>>,
+        reads: &dyn Reads,
+    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+        let mask_of = mask_of.filter(|_| !self.needs_all);
+        self.contents.chunk_blocks(idx, mask_of, reads)
+    }
+
+    /// The same with a mask for full blocks.
+    pub(crate) fn fetch_blocks(
+        &self,
+        idx: usize,
+        maskout: Option<&Vec<bool>>,
+        reads: &dyn Reads,
+    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+        let mask_of = |chunk: &[u8]| usable_maskout(chunk, maskout);
+        self.fetch(idx, maskout.is_some().then_some(&mask_of), reads)
+    }
+
+    /// Call `fetch` for the items `0..len`, maybe in other threads, and `use_item` with the
+    /// results, one after the other in this one. See [`read_ahead`].
+    pub(crate) fn in_order<T: Weight + Send>(
+        &self,
+        len: usize,
+        fetch: impl Fn(usize, &dyn Reads) -> Result<T, &'static str> + Sync,
+        mut use_item: impl FnMut(usize, T) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        if self.contents.is_stored() {
+            return read_in_order(len, fetch, use_item);
+        }
+        (0..len).try_for_each(|idx| use_item(idx, fetch(idx, &OneByOne)?))
+    }
+}
+
+/// Whether a chunk of `nbytes` is known to have only zeros without unpacking it.
+fn is_zero(chunk: &[u8], nbytes: usize) -> bool {
+    ChunkHeader::read(chunk).is_ok_and(|header| {
+        header.nbytes as usize == nbytes
+            && header.is_extended()
+            && !header.vl_blocks()
+            && matches!(
+                header.special_type(),
+                BLOSC2_SPECIAL_ZERO | BLOSC2_SPECIAL_UNINIT
+            )
+    })
 }
 
 pub(super) const INVALID_COORDINATE: &str = "Invalid item coordinate";
@@ -447,14 +548,13 @@ impl SparseItems {
 }
 
 /// `maskout` if `chunk` is divided into that many full blocks.
-fn usable_maskout(
-    chunk: &[u8],
-    maskout: Option<Vec<bool>>,
-) -> Result<Option<Vec<bool>>, &'static str> {
-    let (nbytes, _, blocksize) = compress::chunk_sizes(chunk)?;
+fn usable_maskout(chunk: &[u8], maskout: Option<&Vec<bool>>) -> Option<Vec<bool>> {
+    let maskout = maskout?;
+    let (nbytes, _, blocksize) = compress::chunk_sizes(chunk).ok()?;
     // With VL blocks, the block size in the header is their number instead.
     let is_vl = ChunkHeader::read(chunk).is_ok_and(|header| header.vl_blocks());
-    Ok(maskout.filter(|maskout| !is_vl && maskout.len().checked_mul(blocksize) == Some(nbytes)))
+    let fits = !is_vl && maskout.len().checked_mul(blocksize) == Some(nbytes);
+    fits.then(|| maskout.clone())
 }
 
 /// Mask for the blocks of a chunk that hold no byte of the non-empty `range`. `None` if
@@ -605,9 +705,15 @@ impl Schunk {
             return Ok(out);
         }
         let mut reader = chunks.reader();
-        for idx in 0..chunks.len() {
-            out.extend(reader.read(idx)?);
-        }
+        let fetcher = reader.fetcher();
+        fetcher.in_order(
+            chunks.len(),
+            |idx, reads| fetcher.fetch(idx, None, reads),
+            |idx, chunk| {
+                out.extend(reader.decode(idx, &chunk, None)?.into_vec());
+                Ok(())
+            },
+        )?;
         Ok(out)
     }
 
@@ -669,10 +775,19 @@ impl Schunk {
         let mut reader = reader.clone();
         let pool = compress::thread_pool_for_jobs(self.dparams.nthreads, located.len());
         let Some((pool, _)) = pool else {
-            for chunk in located {
-                items.place(chunk, &reader.read_items(items, chunk)?, out);
-            }
-            return Ok(());
+            let fetcher = reader.fetcher();
+            return fetcher.in_order(
+                located.len(),
+                |nth, reads| {
+                    let mask_of = |bytes: &[u8]| items.maskout(&located[nth], bytes);
+                    fetcher.fetch(located[nth].idx, Some(&mask_of), reads)
+                },
+                |nth, chunk| {
+                    let place = &located[nth];
+                    items.place(place, &reader.decode_items(items, place, &chunk)?, out);
+                    Ok(())
+                },
+            );
         };
         reader.dparams.nthreads = 1;
         // The copies are as large as the output, so hold only some of them.
@@ -683,7 +798,12 @@ impl Schunk {
                     .par_iter()
                     .map_init(
                         || reader.clone(),
-                        |reader, chunk| reader.read_items(items, chunk),
+                        |reader, place| {
+                            let mask_of = |bytes: &[u8]| items.maskout(place, bytes);
+                            let fetcher = reader.fetcher();
+                            let chunk = fetcher.fetch(place.idx, Some(&mask_of), &OneByOne)?;
+                            reader.decode_items(items, place, &chunk)
+                        },
                     )
                     .collect::<Result<_, _>>()
             })?;

@@ -34,6 +34,8 @@ Blosc2 is a block-oriented compressor optimized for binary data such as numerica
 - **Plugin codec/filter IDs**: Lower-level constants and registration APIs support NDLZ, ZFP, BYTEDELTA, INT_TRUNC, NDCELL, and NDMEAN paths.
 - **Frame format**: Compatible with C-Blosc2 `.b2frame` files (read and write)
 - **Lazy frame reads**: File-backed `LazySchunk` loads compressed chunks on demand
+- **Partial reads**: Slices read only the blocks they need from large chunks
+- **Read-ahead**: `blosc2_set_prefetch` or the environment variable `BLOSC_PREFETCH=<threads>` let threads read the next chunks of a slice, for network file systems and SSDs. Off by default, as in C-Blosc2
 - **VL-block chunks**: Pure-Rust variable-length block chunks with split/block decompression
 - **Multi-threaded**: Bounded per-call Rayon scheduling for block-level and super-chunk chunk-level work
 - **Zstd dictionaries**: Per-chunk dictionary training with C/Rust-compatible dictionary chunks
@@ -62,7 +64,9 @@ Default Cargo features statically enable the ported C global plugin algorithms:
 but leaves those built-in algorithms unavailable. There is no dynamic plugin
 loader.
 - The `*_c` helpers are Rust-shaped C-name compatibility adapters, not `extern "C"` ABI exports. Full C ABI compatibility would require a separate pointer-ownership and struct-layout layer.
-- These parts of the C API have no counterpart: user-defined I/O (`blosc2_register_io_cb`), tuners (`blosc2_register_tuner`), a custom thread pool (`blosc2_set_threads_callback`), and memory-mapped files. Files are read and written with the Rust standard library.
+- These parts of the C API have no counterpart: user-defined I/O (`blosc2_register_io_cb`), tuners (`blosc2_register_tuner`), and a custom thread pool (`blosc2_set_threads_callback`). Files are read and written with the Rust standard library.
+- Frames are never mapped into memory, so `BLOSC2_IO_FILESYSTEM_MMAP`, `blosc2_stdio_mmap` and `BLOSC_PREFETCH_POPULATE` have no counterpart. If another process cuts a mapped file, the kernel kills the reader, and memory that others can change is no valid `&[u8]`. C-Blosc2 has mapping off by default too; there it made slices of cached files 1.0 to 1.5 times faster than its default. For slow storage there is `blosc2_set_prefetch`.
+- A `Schunk` or `B2ndArray` opened from a contiguous frame keeps this file open as long as it exists, so `BLOSC_MAX_CACHED_READERS` has no counterpart. `LazySchunk` and sparse frames open files only while they read.
 - B2ND does not currently model C's internal `chunk_cache_s`; this is treated as a performance gap rather than a correctness requirement until profiling shows otherwise.
 - Rust-generated frames target format compatibility with C-Blosc2, not byte-for-byte identical output for every offsets chunk or special-value encoding strategy.
 

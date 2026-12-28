@@ -26,6 +26,9 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
+mod parts;
+pub(crate) use parts::{read_chunk, MaskOf, StoredChunk, FIRST_READ};
+
 /// Process-wide default codec used by the Blosc1 API (`blosc1_compress`).
 /// Mirrors C-Blosc2's signed `g_compressor` state, including the historical
 /// `-1` value left by `blosc1_set_compressor` for an unknown name.
@@ -8364,26 +8367,43 @@ pub(crate) fn decompress_unmasked_blocks(
         return Err("Invalid thread count");
     }
     let header = normalize_header_for_regular_decompression(ChunkHeader::read(chunk)?);
-    const MIN_BLOCKSIZE: i32 = 64;
-    let is_masked = |maskout: &Vec<bool>| maskout.contains(&true);
-    if !dparams.block_maskout.as_ref().is_some_and(is_masked)
-        || dparams.postfilter.is_some()
-        || header.vl_blocks()
-        || header.nbytes == 0
-        || header.blocksize < MIN_BLOCKSIZE
-        || !chunk_uses_only_builtin_codecs_and_filters(chunk)
-    {
+    let maskout = dparams.block_maskout.as_deref().unwrap_or(&[]);
+    if dparams.postfilter.is_some() || !has_single_blocks(chunk, &header, maskout) {
         return decompress_chunk_with_dparams(chunk, dparams).map(ChunkBlocks::from);
     }
     validate_header(&header, chunk.len())?;
     let layout = validate_chunk_layout(chunk, &header)?;
-    let dparams = chunk_dparams(dparams, &header);
+    let maskout = validated_block_maskout(dparams, header.nblocks())?.unwrap_or(&[]);
+    decode_blocks(chunk, &header, &layout.block_limits, None, maskout, dparams)
+}
+
+/// Whether the blocks of a chunk are decoded one by one with this mask. Only the header is
+/// used from `chunk`.
+fn has_single_blocks(chunk: &[u8], header: &ChunkHeader, maskout: &[bool]) -> bool {
+    const MIN_BLOCKSIZE: i32 = 64;
+    maskout.contains(&true)
+        && !header.vl_blocks()
+        && header.nbytes != 0
+        && header.blocksize >= MIN_BLOCKSIZE
+        && chunk_uses_only_builtin_codecs_and_filters(chunk)
+}
+
+/// Decode the blocks that are not set in `maskout`. `limits` has the ends of all blocks in
+/// `chunk`, and `starts` where they begin if it does not hold the others, see [`parts::ChunkPart`].
+fn decode_blocks(
+    chunk: &[u8],
+    header: &ChunkHeader,
+    limits: &[usize],
+    starts: Option<&[usize]>,
+    maskout: &[bool],
+    dparams: &DParams,
+) -> Result<ChunkBlocks, &'static str> {
+    let dparams = chunk_dparams(dparams, header);
     let dparams: &DParams = &dparams;
 
     let nbytes = header.nbytes as usize;
     let blocksize = header.blocksize as usize;
     let nblocks = header.nblocks();
-    let maskout = validated_block_maskout(dparams, nblocks)?.unwrap_or(&[]);
     let block_len = |block_idx: usize| blocksize.min(nbytes - block_idx * blocksize);
     let mut blocks = Vec::new();
     let mut positions = vec![StoredBlocks::MASKED; nblocks];
@@ -8401,22 +8421,20 @@ pub(crate) fn decompress_unmasked_blocks(
         header.special_type() == BLOSC2_SPECIAL_UNINIT || !core_builtin_codec(header.compcode()),
     )?;
 
-    let payload_start = embedded_payload_start(chunk, &header)?;
+    let payload_start = embedded_payload_start(chunk, header)?;
     if header.special_type() != BLOSC2_NO_SPECIAL {
         for (&block_idx, dest) in blocks.iter().zip(data.chunks_mut(blocksize)) {
             let start = block_idx * blocksize;
-            write_special_range(chunk, &header, nbytes, payload_start, start, dest)?;
+            write_special_range(chunk, header, nbytes, payload_start, start, dest)?;
         }
     } else if header.memcpyed() {
-        let src = chunk
-            .get(payload_start..payload_start + nbytes)
-            .ok_or("Chunk too small for memcpyed data")?;
         for (&block_idx, dest) in blocks.iter().zip(data.chunks_mut(blocksize)) {
-            let start = block_idx * blocksize;
-            dest.copy_from_slice(&src[start..start + dest.len()]);
+            let start = starts.map_or(payload_start + block_idx * blocksize, |at| at[block_idx]);
+            let src = chunk.get(start..start + dest.len());
+            dest.copy_from_slice(src.ok_or("Chunk too small for memcpyed data")?);
         }
     } else {
-        let dict = embedded_codec_dictionary(chunk, &header)?.map(codecs::CodecDict::new);
+        let dict = embedded_codec_dictionary(chunk, header)?.map(codecs::CodecDict::new);
         let decode = |blocks: &[usize], dest: &mut [u8], dref: Option<&[u8]>| {
             with_decompress_scratch(blocksize, |scratch1, scratch2| {
                 for (&block_idx, dest) in blocks.iter().zip(dest.chunks_mut(blocksize)) {
@@ -8428,14 +8446,14 @@ pub(crate) fn decompress_unmasked_blocks(
                         dest,
                         blocksize,
                         is_leftover,
-                        &header,
+                        header,
                         dref,
                         dict,
                         dparams,
                         scratch1,
                         scratch2,
                         0,
-                        layout.block_limits[block_idx],
+                        limits[block_idx],
                     )?;
                 }
                 Ok(())

@@ -75,6 +75,7 @@ pub(crate) fn normalized_path(path: &Path) -> Cow<'_, Path> {
 /// Initialize global Blosc2 state.
 pub fn blosc2_init() {
     BLOSC2_INITIALIZED.store(true, Ordering::SeqCst);
+    crate::schunk::read_ahead::read_environment();
 }
 
 /// Destroy global Blosc2 state.

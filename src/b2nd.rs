@@ -3939,22 +3939,27 @@ impl B2ndArray {
             chunk_counts[dim] = last_chunk - first_chunk[dim] + 1;
         }
 
-        let mut chunk_index = vec![0usize; ndim];
-        // Intersection of the slice with one chunk, in chunk-local items.
-        let mut local_start = vec![0usize; ndim];
-        let mut extents = vec![0usize; ndim];
-        // Origin of that intersection in the output buffer, in items.
-        let mut dst_start = vec![0usize; ndim];
-        let chunks = self.schunk.chunk_snapshot()?;
-        let mut reader = chunks.unmasked_reader();
-        for touched in 0..product_usize(&chunk_counts)? {
-            let offset = unravel_index(touched, &chunk_counts);
+        /// What the slice needs from one chunk.
+        struct Part {
+            chunk: usize,
+            maskout: Option<Vec<bool>>,
+            /// Intersection of the slice with the chunk, in chunk-local items.
+            start: Vec<usize>,
+            extents: Vec<usize>,
+            /// Origin of that intersection in the output buffer, in items.
+            dst_start: Vec<usize>,
+        }
+        let part_of = |touched: usize| -> Result<Part, &'static str> {
+            let mut chunk_index = unravel_index(touched, &chunk_counts);
+            let mut local_start = vec![0usize; ndim];
+            let mut extents = vec![0usize; ndim];
+            let mut dst_start = vec![0usize; ndim];
             let mut first_block = vec![0usize; ndim];
             let mut block_counts = vec![0usize; ndim];
             for dim in 0..ndim {
                 let chunk = self.meta.chunkshape[dim] as usize;
                 let block = self.meta.blockshape[dim] as usize;
-                chunk_index[dim] = first_chunk[dim] + offset[dim];
+                chunk_index[dim] += first_chunk[dim];
                 let chunk_start = chunk_index[dim] * chunk;
                 let slice_stop = slice.starts[dim] + slice.extents[dim];
                 let start = chunk_start.max(slice.starts[dim]);
@@ -3966,7 +3971,6 @@ impl B2ndArray {
                 let last_block = (local_start[dim] + extents[dim] - 1) / block;
                 block_counts[dim] = last_block - first_block[dim] + 1;
             }
-
             let mut maskout = None;
             if block_counts != layout.blocks_in_chunk {
                 let maskout = maskout.insert(vec![true; nblocks]);
@@ -3978,35 +3982,54 @@ impl B2ndArray {
                     maskout[ravel_index(&block_index, &layout.blocks_in_chunk)?] = false;
                 }
             }
+            Ok(Part {
+                chunk: ravel_index(&chunk_index, &chunk_grid)?,
+                maskout,
+                start: local_start,
+                extents,
+                dst_start,
+            })
+        };
 
-            let linear_chunk = ravel_index(&chunk_index, &chunk_grid)?;
-            if reader.is_zero(linear_chunk, chunk_nbytes)? {
-                if !is_zeroed {
+        let chunks = self.schunk.chunk_snapshot()?;
+        let mut reader = chunks.unmasked_reader();
+        let fetcher = reader.fetcher();
+        fetcher.in_order(
+            product_usize(&chunk_counts)?,
+            |touched, reads| {
+                let part = part_of(touched)?;
+                let chunk = fetcher.fetch_blocks(part.chunk, part.maskout.as_ref(), reads)?;
+                Ok((chunk, part))
+            },
+            |_, (chunk, part)| {
+                let maskout = part.maskout.as_ref();
+                let chunk = reader.decode_unless_zero(part.chunk, &chunk, maskout, chunk_nbytes)?;
+                let Some(chunk) = chunk else {
+                    if is_zeroed {
+                        return Ok(());
+                    }
                     let dst = Strided {
                         data: &mut *out,
-                        start: dense_offset(&dst_start, &vec![0; ndim], &dst_strides)?,
+                        start: dense_offset(&part.dst_start, &vec![0; ndim], &dst_strides)?,
                         strides: &dst_strides,
                     };
-                    zero_box(dst, &extents, typesize)?;
+                    return zero_box(dst, &part.extents, typesize);
+                };
+                if chunk.len() != chunk_nbytes {
+                    return Err(CHUNK_SIZE_MISMATCH);
                 }
-                continue;
-            }
-            let chunk = reader.read_blocks(linear_chunk, maskout)?;
-            if chunk.len() != chunk_nbytes {
-                return Err(CHUNK_SIZE_MISMATCH);
-            }
-            copy_chunk_region_to_dense(
-                &self.meta,
-                &layout,
-                &chunk,
-                &local_start,
-                &extents,
-                out,
-                &dst_start,
-                &dst_strides,
-            )?;
-        }
-        Ok(())
+                copy_chunk_region_to_dense(
+                    &self.meta,
+                    &layout,
+                    &chunk,
+                    &part.start,
+                    &part.extents,
+                    out,
+                    &part.dst_start,
+                    &dst_strides,
+                )
+            },
+        )
     }
 
     fn read_orthogonal_selection_chunks(
@@ -4029,16 +4052,26 @@ impl B2ndArray {
 
         let chunks = self.schunk.chunk_snapshot()?;
         let mut reader = chunks.unmasked_reader();
-        plan.for_each_chunk(&chunk_grid, |linear_chunk, runs| {
-            let maskout = OrthogonalPlan::maskout(runs, nblocks)?;
-            let chunk = reader.read_blocks(linear_chunk, Some(maskout))?;
-            if chunk.len() != chunk_nbytes {
-                return Err(CHUNK_SIZE_MISMATCH);
-            }
-            plan.for_each_run(runs, |src, dst, len| {
-                copy_run(chunk.get(src..src + len)?, 0, out, dst, len)
-            })
-        })
+        let fetcher = reader.fetcher();
+        fetcher.in_order(
+            plan.nchunks()?,
+            |touched, reads| {
+                let (linear_chunk, runs) = plan.chunk(&chunk_grid, touched)?;
+                let maskout = OrthogonalPlan::maskout(&runs, nblocks)?;
+                let chunk = fetcher.fetch_blocks(linear_chunk, Some(&maskout), reads)?;
+                Ok((chunk, maskout))
+            },
+            |touched, (chunk, maskout)| {
+                let (linear_chunk, runs) = plan.chunk(&chunk_grid, touched)?;
+                let chunk = reader.decode_blocks(linear_chunk, &chunk, Some(&maskout))?;
+                if chunk.len() != chunk_nbytes {
+                    return Err(CHUNK_SIZE_MISMATCH);
+                }
+                plan.for_each_run(&runs, |src, dst, len| {
+                    copy_run(chunk.get(src..src + len)?, 0, out, dst, len)
+                })
+            },
+        )
     }
 
     /// Overwrite an orthogonal selection from a dense row-major source buffer.
@@ -5491,18 +5524,31 @@ impl OrthogonalPlan {
         chunk_grid: &[usize],
         mut visit: impl FnMut(usize, &[&[OrthogonalRun]]) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        let counts: Vec<usize> = self.axes.iter().map(Vec::len).collect();
-        let mut chunk_index = vec![0usize; counts.len()];
-        let mut runs: Vec<&[OrthogonalRun]> = vec![&[]; counts.len()];
-        for touched in 0..product_usize(&counts)? {
-            for (axis, &idx) in unravel_index(touched, &counts).iter().enumerate() {
-                let (chunk, axis_runs) = &self.axes[axis][idx];
-                chunk_index[axis] = *chunk;
-                runs[axis] = axis_runs;
-            }
-            visit(ravel_index(&chunk_index, chunk_grid)?, &runs)?;
+        for touched in 0..self.nchunks()? {
+            let (linear_chunk, runs) = self.chunk(chunk_grid, touched)?;
+            visit(linear_chunk, &runs)?;
         }
         Ok(())
+    }
+
+    /// Number of touched chunks.
+    fn nchunks(&self) -> Result<usize, &'static str> {
+        let counts: Vec<usize> = self.axes.iter().map(Vec::len).collect();
+        product_usize(&counts)
+    }
+
+    /// Index in the array of a touched chunk, and its runs along every axis.
+    fn chunk(
+        &self,
+        chunk_grid: &[usize],
+        touched: usize,
+    ) -> Result<(usize, Vec<&[OrthogonalRun]>), &'static str> {
+        let counts: Vec<usize> = self.axes.iter().map(Vec::len).collect();
+        let axes = self.axes.iter().zip(unravel_index(touched, &counts));
+        let (chunk_index, runs): (Vec<usize>, Vec<&[OrthogonalRun]>) = axes
+            .map(|(axis, idx)| (axis[idx].0, &axis[idx].1[..]))
+            .unzip();
+        Ok((ravel_index(&chunk_index, chunk_grid)?, runs))
     }
 
     /// Call `visit` with the byte offsets in the chunk and in the dense buffer and

@@ -241,8 +241,8 @@ impl LazySchunk {
     pub(super) fn read_checked<T>(
         &self,
         idx: usize,
-        file: &mut File,
-        mut read: impl FnMut(&Self, &mut File) -> Result<T, String>,
+        file: &File,
+        read: impl Fn(&Self, &File) -> Result<T, String>,
     ) -> Result<T, String> {
         let place = |schunk: &Self| {
             let chunk = schunk.chunks.get(idx);

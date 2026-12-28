@@ -3,9 +3,11 @@
 use super::free_space::{FreeSpace, LIMIT};
 use super::storage::{read_file_at, Shared, Storage};
 use super::{corrupt, marker_at, FrameError, FrameFile, Marker, MARKER, MARKER_STAMP};
+use crate::compress::{self, MaskOf, StoredChunk, FIRST_READ};
 use crate::constants::*;
 use crate::header::ChunkHeader;
 use crate::schunk::frame::{self, FrameChunkSpec};
+use crate::schunk::read_ahead::{OneByOne, Reads};
 use crate::schunk::{FrameLockGuard, Metalayer};
 use std::fs::File;
 use std::io::ErrorKind;
@@ -48,6 +50,10 @@ const DENSE_STEP: u64 = 16 << 20;
 /// Index entries of stored chunks for each byte of a compressed index, at most. Evenly
 /// spaced chunks compress to less than a hundredth.
 const MAX_INDEX_RATIO: u64 = 512;
+
+/// How much of a chunk is read at first, at most, to have the table of its blocks. The number
+/// of blocks comes from the frame, and may be wrong.
+const MAX_TABLE_READ: u64 = 64 << 10;
 
 /// Different for every version that this crate writes, also by other processes. Only the
 /// metadata can change while it stays, see [`super`].
@@ -400,6 +406,67 @@ impl StoredList {
     }
 }
 
+/// How much of each end of a file is read at once when a frame is opened. Mostly this has the
+/// header, and the index with all behind it. One by one they would take some more round trips
+/// on a network, or places on a hard disk.
+const END_READ: u64 = 32 << 10;
+
+/// A file whose ends are in memory, as they were at one moment.
+struct Ends<'a, S> {
+    store: &'a S,
+    size: u64,
+    /// Position and bytes.
+    parts: [(u64, Vec<u8>); 2],
+}
+
+impl<'a, S: Storage> Ends<'a, S> {
+    /// `base` is where the frame starts.
+    fn read(store: &'a S, base: u64) -> Result<Self, FrameError> {
+        let size = store.size()?;
+        let room = size.saturating_sub(base);
+        let (start, end) = match room <= 2 * END_READ {
+            true => (room, 0),
+            false => (FIRST_READ as u64, END_READ),
+        };
+        let part = |pos, len| Ok::<_, FrameError>((pos, read_part(store, pos, len)?));
+        Ok(Self {
+            store,
+            size,
+            parts: [part(base, start)?, part(size - end, end)?],
+        })
+    }
+}
+
+impl<S: Storage> Storage for Ends<'_, S> {
+    fn read_at(&self, buf: &mut [u8], pos: u64) -> std::io::Result<()> {
+        for (start, bytes) in &self.parts {
+            let from = pos.checked_sub(*start).map(|from| from as usize);
+            let known = from.and_then(|from| bytes.get(from..)?.get(..buf.len()));
+            if let Some(known) = known {
+                buf.copy_from_slice(known);
+                return Ok(());
+            }
+        }
+        self.store.read_at(buf, pos)
+    }
+
+    fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.size)
+    }
+
+    fn set_size(&self, _: u64) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn end_of_list(list: &[u8]) -> Vec<u8> {
     list[list.len().saturating_sub(LIST_END)..].to_vec()
 }
@@ -475,7 +542,8 @@ impl Version {
         store: &S,
         base: u64,
     ) -> Result<(Self, Option<StoredList>), FrameError> {
-        let mut result = Self::load_once(store, base);
+        let load = || Self::load_once(&Ends::read(store, base)?, base);
+        let mut result = load();
         for attempt in 0..20 {
             // It belongs together if the header is still the same afterwards. The parts of
             // the version before the present one are never overwritten by us.
@@ -488,7 +556,7 @@ impl Version {
                 return result;
             }
             std::thread::sleep(Duration::from_millis(attempt));
-            result = Self::load_once(store, base);
+            result = load();
         }
         Err(result.err().unwrap_or(FrameError::Changed))
     }
@@ -1102,22 +1170,73 @@ impl<S: Storage> Snapshot<S> {
 
     /// The compressed chunk `idx`.
     pub fn read_chunk(&self, idx: usize) -> Result<Vec<u8>, FrameError> {
+        self.read_chunk_blocks(idx, None, &OneByOne)
+            .map(StoredChunk::whole)
+    }
+
+    /// Like [`Self::read_chunk`], but it may leave out the blocks that `mask_of` sets.
+    pub(super) fn read_chunk_blocks(
+        &self,
+        idx: usize,
+        mask_of: Option<&MaskOf<'_>>,
+        reads: &dyn Reads,
+    ) -> Result<StoredChunk<Vec<u8>>, FrameError> {
         let offset = self.offset(idx)?;
-        match is_stored(offset) {
-            true => self.read_checked(|| self.read_stored(offset)),
-            false => self.special_chunk(idx, offset),
+        if !is_stored(offset) {
+            return self.special_chunk(idx, offset).map(StoredChunk::Whole);
         }
+        let first = match mask_of {
+            None => {
+                // Mostly the next chunk is right behind it. Else this is only a wrong guess.
+                let next = self.offsets.get(idx + 1).copied().filter(|&o| is_stored(o));
+                let len = next.unwrap_or(self.cbytes).checked_sub(offset);
+                let max_len = self.chunksize() as u64 + BLOSC2_MAX_OVERHEAD as u64;
+                len.filter(|&len| len <= max_len).unwrap_or(0)
+            }
+            Some(_) => {
+                let nblocks = self.chunksize() as u64 / self.blocksize().max(1) as u64 + 1;
+                (nblocks * 4 + BLOSC_EXTENDED_HEADER_LENGTH as u64).min(MAX_TABLE_READ)
+            }
+        };
+        self.read_checked(|| self.read_stored_blocks(offset, first, mask_of, reads))
     }
 
     pub(super) fn read_stored(&self, offset: u64) -> Result<Vec<u8>, FrameError> {
-        let header = self.version.header_at(&*self.store, self.base, offset)?;
+        self.read_stored_blocks(offset, 0, None, &OneByOne)
+            .map(StoredChunk::whole)
+    }
+
+    /// Read the chunk stored at `offset`, starting with at least `first` bytes.
+    fn read_stored_blocks(
+        &self,
+        offset: u64,
+        first: u64,
+        mask_of: Option<&MaskOf<'_>>,
+        reads: &dyn Reads,
+    ) -> Result<StoredChunk<Vec<u8>>, FrameError> {
+        let room = self.cbytes.saturating_sub(offset);
         let pos = self.base + self.version.header.len() as u64 + offset;
-        let chunk = read_part(&*self.store, pos, header.cbytes as u64)?;
-        // Another process may have written in between.
-        let read = self.parse_header(&chunk, self.cbytes - offset)?;
-        match read.cbytes == header.cbytes {
-            true => Ok(chunk),
-            false => Err(FrameError::Changed),
+        let read_at = |buf: &mut [u8], pos| self.store.read_at(buf, pos);
+        let mut head = zeroed(first.max(FIRST_READ as u64).min(room))?;
+        match reads.read(vec![(pos, &mut head)], &read_at) {
+            // The file can end sooner than this version did, but not before its last chunk.
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                head.truncate(BLOSC_EXTENDED_HEADER_LENGTH);
+                reads.read(vec![(pos, &mut head)], &read_at)?;
+            }
+            read => read?,
         }
+        let header = self.parse_header(&head, room)?;
+        compress::read_chunk(head, &header, mask_of, |pieces| {
+            let pieces = pieces.into_iter();
+            let pieces = pieces.map(|(at, buf)| (pos + at as u64, buf)).collect();
+            Ok(reads.read(pieces, &read_at)?)
+        })
+    }
+}
+
+impl From<&'static str> for FrameError {
+    fn from(what: &'static str) -> Self {
+        corrupt(what)
     }
 }

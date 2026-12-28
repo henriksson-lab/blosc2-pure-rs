@@ -56,6 +56,18 @@ pub(super) trait ChunkSource: Send + Sync + std::fmt::Debug {
     fn read_headers(&self, chunks: Range<usize>) -> Result<Vec<ChunkHeader>, &'static str> {
         chunks.map(|idx| self.read_header(idx)).collect()
     }
+
+    /// Like [`Self::read`], but it may leave out the blocks that `mask_of` sets. `reads`
+    /// should do the reading.
+    fn read_blocks(
+        &self,
+        idx: usize,
+        mask_of: Option<&MaskOf<'_>>,
+        reads: &dyn Reads,
+    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+        let _ = (mask_of, reads);
+        self.read(idx).map(StoredChunk::Whole)
+    }
 }
 
 /// A chunk in memory, or one of a file that is read when it is used.
@@ -178,14 +190,49 @@ impl Contents {
             Table::Slots(slots) => slots[idx].read(),
             Table::Stored(source) => {
                 let chunk = source.read(idx)?;
-                // Positions of slices rely on this.
-                match self.known_nbytes(idx) {
-                    Some(nbytes) if chunk.sizes()?.0 != nbytes => {
-                        Err("Chunk uncompressed size mismatch")
-                    }
-                    _ => Ok(chunk),
-                }
+                self.check_nbytes(idx, chunk.sizes()?.0)?;
+                Ok(chunk)
             }
+        }
+    }
+
+    /// Whether chunks have to be read from files.
+    pub(super) fn is_stored(&self) -> bool {
+        matches!(self.table, Table::Stored(_))
+    }
+
+    /// Like [`Self::chunk`], but blocks that `mask_of` sets may be missing.
+    pub(super) fn chunk_blocks(
+        &self,
+        idx: usize,
+        mask_of: Option<&MaskOf<'_>>,
+        reads: &dyn Reads,
+    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+        if idx >= self.len() {
+            return Err(OUT_OF_RANGE);
+        }
+        match &self.table {
+            Table::Slots(slots) => match &slots[idx] {
+                Slot::Memory(chunk) => Ok(StoredChunk::Whole(chunk.clone())),
+                Slot::Stored(source, idx) => source.read_blocks(*idx, mask_of, reads),
+            },
+            Table::Stored(source) => {
+                let chunk = source.read_blocks(idx, mask_of, reads)?;
+                let nbytes = match &chunk {
+                    StoredChunk::Whole(chunk) => chunk.sizes()?.0,
+                    StoredChunk::Part(part) => part.nbytes(),
+                };
+                self.check_nbytes(idx, nbytes)?;
+                Ok(chunk)
+            }
+        }
+    }
+
+    /// Positions of slices rely on this.
+    fn check_nbytes(&self, idx: usize, nbytes: usize) -> Result<(), &'static str> {
+        match self.known_nbytes(idx) {
+            Some(known) if known != nbytes => Err("Chunk uncompressed size mismatch"),
+            _ => Ok(()),
         }
     }
 
