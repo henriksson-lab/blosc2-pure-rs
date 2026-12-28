@@ -106,14 +106,14 @@ other_path = "c-blosc2/blosc/blosc2.c"
 
 [[entries]]
 rust = "append_buffer"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/edit.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_append_buffer"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "copy_schunk_with_params"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/mod.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_copy"
 other_path = "c-blosc2/blosc/schunk.c"
@@ -169,35 +169,35 @@ other_path = "c-blosc2/blosc/blosc2.c"
 
 [[entries]]
 rust = "replace_compressed_chunk"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/edit.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_update_chunk"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "insert_chunk"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/edit.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_insert_chunk"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "append_chunk"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/edit.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_append_chunk"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "delete_chunk"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/edit.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_delete_chunk"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "fill_special"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/edit.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_fill_special"
 other_path = "c-blosc2/blosc/schunk.c"
@@ -218,7 +218,7 @@ other_path = "c-blosc2/blosc/b2nd.c"
 
 [[entries]]
 rust = "to_contiguous_frame"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/storage.rs"
 rust_class = "Schunk"
 other = "frame_from_schunk"
 other_path = "c-blosc2/blosc/frame.c"
@@ -325,236 +325,236 @@ other_path = "c-blosc2/blosc/blosc2.c"
 
 [[entries]]
 rust = "new"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/mod.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_new"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "blosc2_schunk_free_c"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/c_api.rs"
 other = "blosc2_schunk_free"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "open"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/storage.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_open"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "open_frame_at"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/storage.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_open_offset"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "to_contiguous_frame"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/storage.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_to_buffer"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "write_contiguous_frame_file_len"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/storage.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_to_file"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "append_contiguous_frame_file"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/storage.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_append_file"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "blosc2_schunk_from_buffer"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/c_api.rs"
 other = "blosc2_schunk_from_buffer"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "from_contiguous_frame"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/storage.rs"
 rust_class = "Schunk"
 other = "frame_to_schunk"
 other_path = "c-blosc2/blosc/frame.c"
 
 [[entries]]
 rust = "compressed_chunk_bytes"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/read.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_get_chunk"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "lazy_chunk"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/lazy.rs"
 rust_class = "LazySchunk"
 other = "blosc2_schunk_get_lazychunk"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "decompress_vlblock"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/read.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_get_vlblock"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "decompress_chunk_into"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/read.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_decompress_chunk"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "get_slice_nchunks"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/read.rs"
 rust_class = "Schunk"
 other = "schunk_get_slice_nchunks"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "get_cparams"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/mod.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_get_cparams"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "get_dparams"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/mod.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_get_dparams"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "get_slice_items"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/read.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_get_slice_buffer"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "get_sparse_items"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/read.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_get_sparse_buffer"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "set_slice_items"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/edit.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_set_slice_buffer"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "reorder_offsets_c"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/edit.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_reorder_offsets"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "frame_len"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/storage.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_frame_len"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "frame_get_offsets"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/read.rs"
 rust_class = "Schunk"
 other = "blosc2_frame_get_offsets"
 other_path = "c-blosc2/blosc/frame.c"
 
 [[entries]]
 rust = "add_metalayer"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_meta_add"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "update_metalayer"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_meta_update"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "metalayer"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_meta_get"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "try_remove_metalayer"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_meta_delete"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "has_metalayer"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_meta_exists"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "metalayer_names"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_meta_get_names"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "add_vlmetalayer_with_cparams"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_vlmeta_add"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "update_vlmetalayer_with_cparams"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_vlmeta_update"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "vlmetalayer"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_vlmeta_get"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "try_remove_vlmetalayer"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_vlmeta_delete"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "has_vlmetalayer"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_vlmeta_exists"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
 rust = "vlmetalayer_names"
-rust_path = "src/schunk.rs"
+rust_path = "src/schunk/metalayers.rs"
 rust_class = "Schunk"
 other = "blosc2_vlmeta_get_names"
 other_path = "c-blosc2/blosc/schunk.c"
