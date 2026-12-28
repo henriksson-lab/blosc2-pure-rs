@@ -93,7 +93,7 @@ pub(in crate::schunk) fn special_type_from_offset(offset: u64) -> Option<u8> {
     }
 }
 
-pub(super) fn special_chunk_from_offset(
+pub(in crate::schunk) fn special_chunk_from_offset(
     offset: u64,
     logical_idx: usize,
     nchunks: usize,
@@ -289,7 +289,7 @@ pub(super) fn offsets_chunk_len_from_file(
 
 /// Decompress an offsets chunk, unless it lists far more chunks than the
 /// `max_stored` ones that the frame can really hold.
-pub(super) fn decompress_offsets(
+pub(in crate::schunk) fn decompress_offsets(
     offsets_chunk: &[u8],
     max_stored: usize,
 ) -> Result<Vec<u8>, String> {

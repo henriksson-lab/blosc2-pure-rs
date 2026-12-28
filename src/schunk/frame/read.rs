@@ -46,7 +46,7 @@ pub(super) fn validate_frame_vlblocks_flag(
 ///
 /// C can store a repeated value of size 0, although it refuses to decompress it.
 /// Only here such a chunk gives a header, see [`is_empty_repeat_chunk`].
-pub(super) fn read_frame_chunk_header(data: &[u8]) -> Result<ChunkHeader, &'static str> {
+pub(in crate::schunk) fn read_frame_chunk_header(data: &[u8]) -> Result<ChunkHeader, &'static str> {
     ChunkHeader::read(data).or_else(|err| {
         let mut plain = [0u8; BLOSC_EXTENDED_HEADER_LENGTH];
         plain.copy_from_slice(data.get(..BLOSC_EXTENDED_HEADER_LENGTH).ok_or(err)?);
@@ -109,7 +109,7 @@ fn validate_chunk_codec_support(ch: &ChunkHeader) -> Result<(), String> {
 /// materialized chunks whose header parameters differ from the frame
 /// header, so this validates the chunk itself instead of requiring frame
 /// parameter equality.
-pub(super) fn validate_embedded_chunk_header(
+pub(in crate::schunk) fn validate_embedded_chunk_header(
     ch: &ChunkHeader,
     _spec: &FrameChunkSpec,
 ) -> Result<(), String> {

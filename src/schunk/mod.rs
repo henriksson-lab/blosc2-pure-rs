@@ -30,6 +30,8 @@ mod commit;
 mod contents;
 mod edit;
 pub mod frame;
+#[doc(hidden)]
+pub mod frame_file;
 mod lazy;
 mod locks;
 mod metalayers;

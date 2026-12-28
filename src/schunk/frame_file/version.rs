@@ -1,0 +1,673 @@
+//! Reading: what a frame file held at some time.
+
+use super::free_space::{FreeSpace, LIMIT};
+use super::storage::{Shared, Storage};
+use super::{corrupt, FrameError};
+use crate::constants::*;
+use crate::header::ChunkHeader;
+use crate::schunk::frame::{self, FrameChunkSpec};
+use crate::schunk::Metalayer;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use zstd_pure_rs::common::xxhash::XXH64;
+
+pub(super) const HEADER_MIN: usize = 87;
+/// Trailer without VL-metalayers.
+const TRAILER_MIN: u64 = 35;
+/// The end of the trailer: its length and a fingerprint.
+const TRAILER_END: usize = 23;
+
+pub(super) const FRAME_LEN: usize = 16;
+pub(super) const FLAGS: usize = 25;
+pub(super) const NBYTES: usize = 30;
+pub(super) const CBYTES: usize = 39;
+const TYPESIZE: usize = 48;
+const BLOCKSIZE: usize = 53;
+pub(super) const CHUNKSIZE: usize = 58;
+pub(super) const HAS_VLMETA: usize = 68;
+
+const LIST_MAGIC: &[u8; 8] = b"b2free\0\x02";
+/// Length of what follows the pairs of the list of free space.
+pub(super) const LIST_END: usize = 32;
+/// Set in the flags of the list if there may be more gaps than it says.
+const LIST_IS_INCOMPLETE: u32 = 1;
+/// Set if looking for more was of no use.
+const LIST_IS_PROBED: u32 = 2;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ListFlags {
+    pub is_complete: bool,
+    pub is_probed: bool,
+}
+
+/// Header, index and trailer of a frame, as they were when it was opened or changed.
+///
+/// While something holds on to a version, its chunks stay in the file.
+#[derive(Debug)]
+pub struct Version {
+    pub(super) header: Vec<u8>,
+    pub(super) trailer: Vec<u8>,
+    pub(super) frame_len: u64,
+    pub(super) nbytes: i64,
+    /// Where the index is, counted from the end of the header like the offsets.
+    pub(super) cbytes: u64,
+    /// 0 if the chunks have different sizes, maybe negative if there are none.
+    pub(super) chunksize: i32,
+    /// Offsets of chunks, or marks for special ones.
+    pub(super) offsets: Vec<u64>,
+    /// The offsets of stored chunks in ascending order, each one once.
+    by_place: OnceLock<Vec<u64>>,
+    pub(super) index_len: u64,
+    /// Length of the list of free space.
+    pub(super) list_len: u64,
+    /// Hash of index, list and trailer.
+    pub(super) tail_hash: u64,
+}
+
+/// List of free space as stored.
+#[derive(Debug)]
+pub(super) struct StoredList {
+    pairs: Vec<u8>,
+    count: usize,
+    pub flags: ListFlags,
+}
+
+pub(super) fn be<const N: usize>(data: &[u8], at: usize) -> [u8; N] {
+    data[at..at + N].try_into().unwrap()
+}
+
+pub(super) fn zeroed(len: u64) -> Result<Vec<u8>, FrameError> {
+    let len = usize::try_from(len).map_err(|_| corrupt("a part is too large for memory"))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|_| FrameError::Io(std::io::ErrorKind::OutOfMemory.into()))?;
+    data.resize(len, 0);
+    Ok(data)
+}
+
+pub(super) fn read_part<S: Storage>(store: &S, pos: u64, len: u64) -> Result<Vec<u8>, FrameError> {
+    let mut data = zeroed(len)?;
+    store.read_at(&mut data, pos)?;
+    Ok(data)
+}
+
+pub(super) fn is_stored(offset: u64) -> bool {
+    offset >> 63 == 0
+}
+
+pub(super) fn hash_of_parts(parts: &[&[u8]]) -> u64 {
+    let hashes: Vec<u8> = parts
+        .iter()
+        .flat_map(|part| XXH64(part, 0).to_le_bytes())
+        .collect();
+    XXH64(&hashes, 0)
+}
+
+fn list_hash(cbytes: u64, header_len: usize, index: &[u8], pairs: &[u8], numbers: &[u8]) -> u64 {
+    let mut bound = Vec::with_capacity(48);
+    bound.extend_from_slice(&cbytes.to_le_bytes());
+    bound.extend_from_slice(&(header_len as u64).to_le_bytes());
+    bound.extend_from_slice(&XXH64(index, 0).to_le_bytes());
+    bound.extend_from_slice(&XXH64(pairs, 0).to_le_bytes());
+    bound.extend_from_slice(numbers);
+    XXH64(&bound, 0)
+}
+
+/// Compressed pairs for [`finish_list`]: the distance of each gap from the end of the one
+/// before, and its length. This takes fewer bytes than the places.
+pub(super) fn encode_gaps(gaps: impl Iterator<Item = (u64, u64)>) -> (Vec<u8>, usize) {
+    let mut numbers = Vec::new();
+    let mut last = 0;
+    for (start, end) in gaps {
+        numbers.extend([start - last, end - start]);
+        last = end;
+    }
+    let pairs = match numbers.is_empty() {
+        true => Vec::new(),
+        false => frame::build_offsets_chunk(&frame::offsets_bytes(&numbers)),
+    };
+    (pairs, numbers.len() / 2)
+}
+
+/// What follows the pairs. It is only valid for this index at this place.
+pub(super) fn finish_list(
+    cbytes: u64,
+    header_len: usize,
+    index: &[u8],
+    pairs: &[u8],
+    count: usize,
+    flags: ListFlags,
+) -> Vec<u8> {
+    let mut end = LIST_MAGIC.to_vec();
+    end.extend_from_slice(&(count as u32).to_le_bytes());
+    end.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+    let mut bits = 0u32;
+    if !flags.is_complete {
+        bits |= LIST_IS_INCOMPLETE;
+    }
+    if flags.is_probed {
+        bits |= LIST_IS_PROBED;
+    }
+    end.extend_from_slice(&bits.to_le_bytes());
+    end.extend_from_slice(&[0; 4]);
+    let hash = list_hash(cbytes, header_len, index, pairs, &end[8..24]);
+    end.extend_from_slice(&hash.to_le_bytes());
+    end
+}
+
+impl StoredList {
+    /// The gaps below `data_end`, or `None` if they cannot be right. Whether the chunk
+    /// before a gap ends there is not known yet.
+    pub fn decode(&self, by_place: &[u64], data_end: u64) -> Option<FreeSpace> {
+        if self.count == 0 {
+            return Some(FreeSpace::default());
+        }
+        // Look at the size before anything is expanded.
+        let header = ChunkHeader::read(&self.pairs).ok()?;
+        if usize::try_from(header.nbytes).ok()? != self.count.checked_mul(16)? {
+            return None;
+        }
+        let pairs = crate::compress::decompress_chunk(&self.pairs).ok()?;
+        let mut numbers = pairs
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&number| u64::from_le_bytes(number));
+        let mut gaps = Vec::with_capacity(self.count);
+        let (mut last, mut chunks) = (0u64, by_place.iter().peekable());
+        while let (Some(distance), Some(len)) = (numbers.next(), numbers.next()) {
+            let start = last.checked_add(distance)?;
+            let end = start.checked_add(len)?;
+            if len == 0 || (distance == 0 && last > 0) || end > data_end {
+                return None;
+            }
+            // The chunk before the gap has a header at least, and none starts inside.
+            let mut before = None;
+            while let Some(&chunk) = chunks.next_if(|&&chunk| chunk < end) {
+                before = Some(chunk);
+            }
+            if before.is_some_and(|chunk| chunk + BLOSC_MIN_HEADER_LENGTH as u64 > start) {
+                return None;
+            }
+            gaps.push((start, end));
+            last = end;
+        }
+        Some(FreeSpace::of_untrusted(&gaps))
+    }
+}
+
+impl Version {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        header: Vec<u8>,
+        trailer: Vec<u8>,
+        offsets: Vec<u64>,
+        by_place: Vec<u64>,
+        index_len: u64,
+        list_len: u64,
+        tail_hash: u64,
+    ) -> Self {
+        Self {
+            frame_len: u64::from_be_bytes(be(&header, FRAME_LEN)),
+            nbytes: i64::from_be_bytes(be(&header, NBYTES)),
+            cbytes: match offsets.is_empty() {
+                true => 0,
+                false => u64::from_be_bytes(be(&header, CBYTES)),
+            },
+            chunksize: i32::from_be_bytes(be(&header, CHUNKSIZE)),
+            header,
+            trailer,
+            offsets,
+            by_place: by_place.into(),
+            index_len,
+            list_len,
+            tail_hash,
+        }
+    }
+
+    /// Read the frame at `base`, while other processes may change it.
+    pub(super) fn load<S: Storage>(
+        store: &S,
+        base: u64,
+    ) -> Result<(Self, Option<StoredList>), FrameError> {
+        let mut result = Self::load_once(store, base);
+        for attempt in 0..20 {
+            // It belongs together if the header is still the same afterwards. The parts of
+            // the version before the present one are never overwritten by us.
+            if let Ok((version, _)) = &result {
+                if read_part(store, base, version.header.len() as u64)? == version.header {
+                    return result;
+                }
+            } else if attempt == 3 {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(attempt));
+            result = Self::load_once(store, base);
+        }
+        Err(result.err().unwrap_or(FrameError::Changed))
+    }
+
+    fn load_once<S: Storage>(
+        store: &S,
+        base: u64,
+    ) -> Result<(Self, Option<StoredList>), FrameError> {
+        let size = store.size()?;
+        if size >= LIMIT {
+            return Err(corrupt("the file is too large"));
+        }
+        let room = size.saturating_sub(base);
+        if room < HEADER_MIN as u64 {
+            return Err(corrupt("too small"));
+        }
+        let mut header = read_part(store, base, HEADER_MIN as u64)?;
+        if &header[..11] != b"\x9e\xa8b2frame\0\xd2" {
+            return Err(corrupt("no frame starts here"));
+        }
+        let header_len = i32::from_be_bytes(be(&header, 11));
+        let frame_len = u64::from_be_bytes(be(&header, FRAME_LEN));
+        let is_marked = header[15] == 0xcf
+            && header[24] == 0xa4
+            && header[29] == 0xd3
+            && header[38] == 0xd3
+            && [47, 52, 57].iter().all(|&at| header[at] == 0xd2);
+        if !is_marked
+            || header_len < HEADER_MIN as i32
+            || frame_len > room
+            || header_len as u64 + TRAILER_MIN > frame_len
+        {
+            return Err(corrupt("invalid header or cut off"));
+        }
+        let header_len = header_len as u64;
+        if header[FLAGS] & 0x0f > BLOSC2_VERSION_FRAME_FORMAT || header[26] != 0 {
+            return Err(corrupt("not a contiguous frame of a known version"));
+        }
+        header.extend(read_part(
+            store,
+            base + HEADER_MIN as u64,
+            header_len - HEADER_MIN as u64,
+        )?);
+
+        let nbytes = i64::from_be_bytes(be(&header, NBYTES));
+        let cbytes = i64::from_be_bytes(be(&header, CBYTES));
+        let chunksize = i32::from_be_bytes(be(&header, CHUNKSIZE));
+        let typesize = i32::from_be_bytes(be(&header, TYPESIZE));
+        let blocksize = i32::from_be_bytes(be(&header, BLOCKSIZE));
+        let is_variable = header[FLAGS] & FRAME_VARIABLE_CHUNKS != 0;
+        if nbytes < 0
+            || blocksize < 0
+            || !(1..=BLOSC2_MAXTYPESIZE as i32).contains(&typesize)
+            || (is_variable && chunksize != 0)
+        {
+            return Err(corrupt("invalid sizes in the header"));
+        }
+
+        let end: [u8; TRAILER_END] = {
+            let mut end = [0; TRAILER_END];
+            store.read_at(&mut end, base + frame_len - TRAILER_END as u64)?;
+            end
+        };
+        let trailer_len = u64::from(u32::from_be_bytes(be(&end, 1)));
+        if end[0] != 0xce
+            || end[5] != 0xd8
+            || trailer_len < TRAILER_MIN
+            || trailer_len > frame_len - header_len
+        {
+            return Err(corrupt("invalid trailer"));
+        }
+
+        if nbytes == 0 {
+            // C has the trailer here whatever `cbytes` says.
+            let trailer = read_part(store, base + header_len, trailer_len)?;
+            if trailer[0] != 0x94 {
+                return Err(corrupt("no data, but no trailer behind the header"));
+            }
+            let hash = hash_of_parts(&[&[], &[], &trailer]);
+            let mut version = Self::new(header, trailer, vec![], vec![], 0, 0, hash);
+            version.frame_len = frame_len;
+            return Ok((version, None));
+        }
+
+        let data_len = frame_len - header_len;
+        let cbytes = u64::try_from(cbytes).map_err(|_| corrupt("negative size"))?;
+        let tail_len = data_len
+            .checked_sub(trailer_len)
+            .and_then(|end| end.checked_sub(cbytes))
+            .filter(|&len| len >= BLOSC_MIN_HEADER_LENGTH as u64 && len <= i32::MAX as u64)
+            .ok_or_else(|| corrupt("no room for the index"))?;
+        let trailer = read_part(store, base + frame_len - trailer_len, trailer_len)?;
+        if trailer[0] != 0x94 {
+            return Err(corrupt("invalid trailer"));
+        }
+
+        let index_pos = base + header_len + cbytes;
+        let mut index = read_part(store, index_pos, BLOSC_MIN_HEADER_LENGTH as u64)?;
+        let index_len = i64::from(i32::from_le_bytes(be(&index, 12)));
+        if index_len < BLOSC_MIN_HEADER_LENGTH as i64 || index_len as u64 > tail_len {
+            return Err(corrupt("invalid index"));
+        }
+        let index_len = index_len as u64;
+        let rest = BLOSC_MIN_HEADER_LENGTH as u64;
+        index.extend(read_part(store, index_pos + rest, index_len - rest)?);
+        let most_stored = usize::try_from(cbytes / rest).unwrap_or(usize::MAX);
+        let raw = frame::decompress_offsets(&index, most_stored).map_err(FrameError::Corrupt)?;
+        if raw.len() % 8 != 0 {
+            return Err(corrupt("invalid index"));
+        }
+        let offsets: Vec<u64> = raw
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&offset| u64::from_le_bytes(offset))
+            .collect();
+        drop(raw);
+        let is_valid = |&offset: &u64| match is_stored(offset) {
+            true => offset.checked_add(rest).is_some_and(|end| end <= cbytes),
+            false => frame::special_type_from_offset(offset).is_some(),
+        };
+        if !offsets.iter().all(is_valid) {
+            return Err(corrupt("a chunk is outside of the data"));
+        }
+        if chunksize > 0 {
+            let expected = (nbytes as u64).div_ceil(chunksize as u64);
+            // C can append an empty chunk at the end. The other readers show a single one.
+            let is_full = (nbytes as u64).is_multiple_of(chunksize as u64);
+            let found = offsets.len() as u64;
+            if found < expected || (found > expected && !is_full) {
+                return Err(corrupt("the index does not fit the size of the data"));
+            }
+        } else if chunksize < 0 {
+            return Err(corrupt("no chunk size"));
+        }
+
+        let (list, stored) = Self::load_list(
+            store,
+            (index_pos + index_len, tail_len - index_len),
+            (cbytes, header_len as usize),
+            &index,
+            offsets.len(),
+        )?;
+        let hash = hash_of_parts(&[&index, &stored, &trailer]);
+        let version = Self {
+            header,
+            trailer,
+            frame_len,
+            nbytes,
+            cbytes,
+            chunksize,
+            offsets,
+            by_place: OnceLock::new(),
+            index_len,
+            list_len: stored.len() as u64,
+            tail_hash: hash,
+        };
+        Ok((version, list))
+    }
+
+    /// The list of free space, parsed and as it is in the file. No list is fine, too.
+    fn load_list<S: Storage>(
+        store: &S,
+        (pos, len): (u64, u64),
+        (cbytes, header_len): (u64, usize),
+        index: &[u8],
+        nchunks: usize,
+    ) -> Result<(Option<StoredList>, Vec<u8>), FrameError> {
+        let none = Ok((None, Vec::new()));
+        let Some(pairs_len) = len.checked_sub(LIST_END as u64) else {
+            return none;
+        };
+        let end = read_part(store, pos + pairs_len, LIST_END as u64)?;
+        let number = |at| u32::from_le_bytes(be(&end, at));
+        let count = number(8) as usize;
+        // There is a chunk between any two gaps. Compression can add a header.
+        let is_possible = &end[..8] == LIST_MAGIC
+            && u64::from(number(12)) == pairs_len
+            && count <= nchunks
+            && pairs_len <= count as u64 * 16 + BLOSC2_MAX_OVERHEAD as u64;
+        if !is_possible {
+            return none;
+        }
+        let mut stored = read_part(store, pos, pairs_len)?;
+        let hash = list_hash(cbytes, header_len, index, &stored, &end[8..24]);
+        if hash.to_le_bytes() != end[24..] {
+            return none;
+        }
+        let list = StoredList {
+            pairs: stored.clone(),
+            count,
+            flags: ListFlags {
+                is_complete: number(16) & LIST_IS_INCOMPLETE == 0,
+                is_probed: number(16) & LIST_IS_PROBED != 0,
+            },
+        };
+        stored.extend(end);
+        Ok((Some(list), stored))
+    }
+
+    /// Whether the file still has this version. Edits can leave the header as it is, for
+    /// example when C only changes the order.
+    pub(super) fn is_in<S: Storage>(&self, store: &S, base: u64) -> Result<bool, FrameError> {
+        if store.size()? < base + self.frame_len {
+            return Ok(false);
+        }
+        if read_part(store, base, self.header.len() as u64)? != self.header {
+            return Ok(false);
+        }
+        let start = base + self.header.len() as u64;
+        let trailer_len = self.trailer.len() as u64;
+        let (index, list, trailer) = if self.offsets.is_empty() {
+            (vec![], vec![], read_part(store, start, trailer_len)?)
+        } else {
+            let index = start + self.cbytes;
+            (
+                read_part(store, index, self.index_len)?,
+                read_part(store, index + self.index_len, self.list_len)?,
+                read_part(store, base + self.frame_len - trailer_len, trailer_len)?,
+            )
+        };
+        Ok(hash_of_parts(&[&index, &list, &trailer]) == self.tail_hash)
+    }
+
+    pub(super) fn by_place(&self) -> &[u64] {
+        self.by_place.get_or_init(|| {
+            let stored = self.offsets.iter().copied().filter(|&o| is_stored(o));
+            let mut stored: Vec<u64> = stored.collect();
+            // Much faster than an unstable sort when most chunks are in order.
+            stored.sort();
+            stored.dedup();
+            stored
+        })
+    }
+
+    /// The chunk of `nbytes` bytes that a mark in the index stands for.
+    pub(super) fn special_chunk_of(&self, mark: u64, nbytes: i64) -> Result<Vec<u8>, FrameError> {
+        let size = usize::try_from(nbytes).unwrap_or(0);
+        frame::special_chunk_from_offset(mark, 0, 1, nbytes, size, self.blocksize(), &self.spec())
+            .map_err(FrameError::Corrupt)
+    }
+
+    /// Where the frame ends, counted like the offsets.
+    pub(super) fn end(&self) -> u64 {
+        self.frame_len - self.header.len() as u64
+    }
+
+    fn spec(&self) -> FrameChunkSpec {
+        FrameChunkSpec {
+            typesize: self.typesize(),
+        }
+    }
+
+    /// Number of chunks that `nbytes` and the chunk size stand for, if there are others.
+    pub(super) fn regular_nchunks(&self) -> Option<u64> {
+        (self.chunksize > 0).then(|| (self.nbytes as u64).div_ceil(self.chunksize as u64))
+    }
+
+    pub fn nchunks(&self) -> usize {
+        let len = self.offsets.len();
+        let regular = self.regular_nchunks().map_or(len, |n| n as usize);
+        let has_empty_chunk = len == regular + 1 && is_stored(self.offsets[regular]);
+        if has_empty_chunk {
+            len
+        } else {
+            regular
+        }
+    }
+
+    /// Uncompressed size of all chunks.
+    pub fn nbytes(&self) -> i64 {
+        self.nbytes
+    }
+
+    /// Where the data end, with everything that is unused, but without the end of the file.
+    pub fn cbytes(&self) -> u64 {
+        self.cbytes
+    }
+
+    /// Uncompressed size of all chunks but the last one, 0 if they differ.
+    pub fn chunksize(&self) -> usize {
+        self.chunksize.max(0) as usize
+    }
+
+    pub fn typesize(&self) -> i32 {
+        i32::from_be_bytes(be(&self.header, TYPESIZE))
+    }
+
+    pub fn blocksize(&self) -> i32 {
+        i32::from_be_bytes(be(&self.header, BLOCKSIZE))
+    }
+
+    pub fn frame_len(&self) -> u64 {
+        self.frame_len
+    }
+
+    pub fn offsets(&self) -> &[u64] {
+        &self.offsets
+    }
+
+    /// The frame header, as stored.
+    pub fn header(&self) -> &[u8] {
+        &self.header
+    }
+
+    /// The frame trailer, as stored.
+    pub fn trailer(&self) -> &[u8] {
+        &self.trailer
+    }
+
+    pub fn metalayers(&self) -> Result<Vec<Metalayer>, FrameError> {
+        frame::parse_metalayers(&self.header).map_err(FrameError::Corrupt)
+    }
+
+    pub fn vlmetalayers(&self) -> Result<Vec<Metalayer>, FrameError> {
+        let has_vlmeta = self.header[HAS_VLMETA] == 0xc3;
+        let parsed = frame::parse_vlmetalayers(&self.trailer, has_vlmeta);
+        Ok(parsed.map_err(FrameError::Corrupt)?.layers)
+    }
+
+    /// Header of the chunk stored at `offset`.
+    pub(super) fn header_at<S: Storage>(
+        &self,
+        store: &S,
+        base: u64,
+        offset: u64,
+    ) -> Result<ChunkHeader, FrameError> {
+        let room = self.cbytes.saturating_sub(offset);
+        let mut start = [0; BLOSC_EXTENDED_HEADER_LENGTH];
+        let start = &mut start[..room.min(BLOSC_EXTENDED_HEADER_LENGTH as u64) as usize];
+        store.read_at(start, base + self.header.len() as u64 + offset)?;
+        self.parse_header(start, room)
+    }
+
+    fn parse_header(&self, start: &[u8], room: u64) -> Result<ChunkHeader, FrameError> {
+        let header = frame::read_frame_chunk_header(start)
+            .map_err(|_| corrupt("invalid header of a chunk"))?;
+        frame::validate_embedded_chunk_header(&header, &self.spec())
+            .map_err(FrameError::Corrupt)?;
+        if header.cbytes as u64 > room {
+            return Err(corrupt("a chunk is longer than the data"));
+        }
+        Ok(header)
+    }
+}
+
+/// A version of a frame that can be read as long as this exists, whatever other handles in
+/// this process change.
+#[derive(Debug)]
+pub struct Snapshot<S: Storage> {
+    pub(super) store: Arc<S>,
+    pub(super) base: u64,
+    pub(super) version: Arc<Version>,
+    /// Knows which versions are in use.
+    pub(super) shared: Arc<Shared>,
+}
+
+impl<S: Storage> Clone for Snapshot<S> {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            base: self.base,
+            version: self.version.clone(),
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<S: Storage> std::ops::Deref for Snapshot<S> {
+    type Target = Version;
+
+    fn deref(&self) -> &Version {
+        &self.version
+    }
+}
+
+impl<S: Storage> Snapshot<S> {
+    fn offset(&self, idx: usize) -> Result<u64, FrameError> {
+        match idx < self.nchunks() {
+            true => Ok(self.offsets[idx]),
+            false => Err(FrameError::Invalid("chunk index out of range")),
+        }
+    }
+
+    /// The header that stands for a chunk that is only a mark in the index.
+    fn special_chunk(&self, idx: usize, offset: u64) -> Result<Vec<u8>, FrameError> {
+        frame::special_chunk_from_offset(
+            offset,
+            idx,
+            self.nchunks(),
+            self.nbytes,
+            self.chunksize(),
+            self.blocksize(),
+            &self.spec(),
+        )
+        .map_err(FrameError::Corrupt)
+    }
+
+    pub fn chunk_header(&self, idx: usize) -> Result<ChunkHeader, FrameError> {
+        let offset = self.offset(idx)?;
+        if is_stored(offset) {
+            return self.version.header_at(&*self.store, self.base, offset);
+        }
+        ChunkHeader::read(&self.special_chunk(idx, offset)?)
+            .map_err(|_| corrupt("invalid special chunk"))
+    }
+
+    /// The compressed chunk `idx`.
+    pub fn read_chunk(&self, idx: usize) -> Result<Vec<u8>, FrameError> {
+        let offset = self.offset(idx)?;
+        match is_stored(offset) {
+            true => self.read_stored(offset),
+            false => self.special_chunk(idx, offset),
+        }
+    }
+
+    pub(super) fn read_stored(&self, offset: u64) -> Result<Vec<u8>, FrameError> {
+        let header = self.version.header_at(&*self.store, self.base, offset)?;
+        let pos = self.base + self.version.header.len() as u64 + offset;
+        let chunk = read_part(&*self.store, pos, header.cbytes as u64)?;
+        // Another process may have written in between.
+        let read = self.parse_header(&chunk, self.cbytes - offset)?;
+        match read.cbytes == header.cbytes {
+            true => Ok(chunk),
+            false => Err(FrameError::Changed),
+        }
+    }
+}

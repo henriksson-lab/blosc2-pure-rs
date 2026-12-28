@@ -61,8 +61,8 @@ pub(in crate::schunk) fn declared_frame_size(data: &[u8]) -> Option<usize> {
 
 /// Cached frame-level parameters needed for special-offset materialization
 /// and frame chunk validation.
-struct FrameChunkSpec {
-    typesize: i32,
+pub(in crate::schunk) struct FrameChunkSpec {
+    pub(in crate::schunk) typesize: i32,
 }
 
 pub(super) struct FrameMetadata {
