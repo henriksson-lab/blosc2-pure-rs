@@ -28,8 +28,8 @@ M1	fe4a31e7	2026-04-20	check	Document lazy chunk srcsize requirements for getite
 M1	656796e0	2026-04-20	check	prevent divide-by-zero in update_shape when blockshape is zero		b2nd.c	had it: tests/frame_checks.rs damaged_b2nd_metadata; the check is now as wide as that of C (chunk 0 beside a block size is allowed)
 M1	99468212	2026-04-20	check	updated	follow-up of 656796e0	b2nd.c	combined with 656796e0
 M1	9887c8bb	2026-04-20	check	updated	follow-up of 656796e0	b2nd.c	combined with 656796e0
-M1	b3dec240	2026-04-20	tests	updated			skipped: test of frames, see tests/frame_checks.rs of m1data; not compared by m1core
-M1	58ccad2f	2026-04-20	tests	updated			skipped: test of frames, see tests/frame_checks.rs of m1data; not compared by m1core
+M1	b3dec240	2026-04-20	tests	updated			had it: tests/frame_checks.rs damaged_b2nd_metadata
+M1	58ccad2f	2026-04-20	tests	updated			had it: tests/frame_checks.rs damaged_b2nd_metadata
 M1	daa0383e	2026-04-20	docs/build	Add new AI-based contributions policy			skipped: documentation or build of C
 M1	8836da44	2026-04-17	check	Harden lazy VL trailer parsing and reject malformed lazy block metadata		blosc2.c	skipped: we refuse lazy chunks and never read their trailer
 M1	b3df3944	2026-04-18	check	updated	follow-up of 8836da44	blosc2.c	skipped: we refuse lazy chunks and never read their trailer
@@ -41,19 +41,19 @@ M1	802e6582	2026-04-20	check	add centralized nchunk validation to prevent out-of
 M1	afb54592	2026-04-20	check	updated	follow-up of 802e6582	schunk.c	combined with 802e6582
 M1	68423121	2026-04-21	check	Avoid NULL frame dereference		schunk.c	skipped: no NULL frames in Rust
 M1	22b57325	2026-04-21	check	Improve code comment	follow-up of 68423121	schunk.c	combined with 68423121
-M1	20cc754b	2026-04-22	tests	Add test for checking invalid NULL frame dereferences			skipped: test of frames, see tests/frame_checks.rs of m1data; not compared by m1core
+M1	20cc754b	2026-04-22	tests	Add test for checking invalid NULL frame dereferences			skipped: no NULL frames in Rust
 M1	2b4bb189	2026-04-16	check	mmap: harden arithmetic checks and align sizing with size_t		blosc2-stdio.c blosc2-stdio.h	skipped: we have no mmap or stdio backend of our own
 M1	d1a9714a	2026-04-17	check	updated	follow-up of 2b4bb189	blosc2-stdio.c	combined with 2b4bb189
 M1	db1c263e	2026-04-17	check	updated	follow-up of 2b4bb189	blosc2-stdio.c	combined with 2b4bb189
-M1	98ddce9a	2026-04-17	tests	Apply suggestion from @Copilot			skipped: test of frames, see tests/frame_checks.rs of m1data; not compared by m1core
-M1	327f0d05	2026-04-17	tests	updated			skipped: test of frames, see tests/frame_checks.rs of m1data; not compared by m1core
+M1	98ddce9a	2026-04-17	tests	Apply suggestion from @Copilot			skipped: test of mmap, which we do not have
+M1	327f0d05	2026-04-17	tests	updated			skipped: test of mmap, which we do not have
 M1	b79a30eb	2026-04-21	port	Return -1 in case of unknown or unsupported compcode		blosc2.c	ported
 M1	6f90eb80	2026-04-22	tests	Add test for unknown codec in blosc2_compcode_to_compname			combined with b79a30eb
 M1	aad930c9	2026-04-21	check	Properly check the cframe argument		schunk.c	had it: tests/frame_checks.rs damaged_headers_and_trailers
 M1	4bc5ec8b	2026-04-22	check	Apply suggestion from @Copilot	follow-up of aad930c9	schunk.c	combined with aad930c9
-M1	19cfea72	2026-04-22	tests	Add test for correct check of the magic_number for cframe			skipped: test of frames, see tests/frame_checks.rs of m1data; not compared by m1core
+M1	19cfea72	2026-04-22	tests	Add test for correct check of the magic_number for cframe			had it: tests/frame_checks.rs damaged_headers_and_trailers
 M1	fa23b467	2026-04-22	merge	Merge branch 'main' into 699		blosc2-stdio.c blosc2-stdio.h blosc2.c schunk.c	skipped: merge, content is in its parents
-M1	59830bd3	2026-04-22	tests	Fix collisions with main			skipped: test of frames, see tests/frame_checks.rs of m1data; not compared by m1core
+M1	59830bd3	2026-04-22	tests	Fix collisions with main			had it: tests/frame_checks.rs damaged_headers_and_trailers
 M1	4cdf1ad3	2026-04-22	merge	Merge branch '699'		schunk.c	skipped: merge, content is in its parents
 M1	e3fd6111	2026-04-22	check	Harden frame open-path offsets validation and add malformed-offset open test		frame.c schunk.c	had it: tests/frame_checks.rs damaged_chunk_offsets
 M1	f26cb450	2026-04-22	check	updated	follow-up of e3fd6111	frame.c	had it: tests/frame_checks.rs damaged_chunk_offsets
@@ -78,8 +78,8 @@ M1	c076d6ce	2026-04-22	n/a	Some compiler warnings fixed		b2nd.c frame.c	skipped:
 M1	c7573841	2026-04-22	tests	Some compiler warnings fixed (II)			skipped: compiler warnings in tests
 M1	814ccc66	2026-04-22	tests	Some compiler warnings fixed (III)			skipped: compiler warnings in tests
 M1	6f05258e	2026-04-22	docs/build	header_size -> header_len and frame_size -> frame_len. Fixes #746.			skipped: documentation or build of C
-M1	fac9c5a4	2026-04-22	release	Getting ready for release 3.0.0.rc2		blosc2.h	skipped: release, only the version numbers (m1core)
-M1	b8b27bdc	2026-04-22	release	Post 3.0.0.rc2 release actions done		blosc2.h	skipped: release, only the version numbers (m1core)
+M1	fac9c5a4	2026-04-22	release	Getting ready for release 3.0.0.rc2		blosc2.h	skipped: release, only the version numbers
+M1	b8b27bdc	2026-04-22	release	Post 3.0.0.rc2 release actions done		blosc2.h	skipped: release, only the version numbers
 M1	56b9bc5a	2026-04-22	docs/build	Add diagrams for the new shared thread pool architecture			skipped: documentation or build of C
 M1	ede15dde	2026-04-23	n/a	Fix typos	follow-up of a5320553	blosc2.c	skipped: n/a confirmed, name of a function
 M1	9fa13e1c	2026-04-24	check	overflow in VL-block size accumulation causing OOB write		blosc2.c	had it: tests/decode_robustness.rs vl_blocks_larger_than_the_chunk_are_refused
@@ -95,15 +95,15 @@ M1	caccfd81	2026-04-27	n/a	updated	follow-up of 4e761d74	blosc2.c	combined with 
 M1	69646127	2026-04-28	n/a	updated	follow-up of 4e761d74	blosc2.c	combined with 4e761d74
 M1	e98b6fc6	2026-04-28	n/a	updated	follow-up of 4e761d74	blosc2.c	combined with 4e761d74
 M1	96cf6006	2026-04-28	tests	updated			skipped: test of the locks of C, not ported
-M1	917ec73d	2026-04-28	release	Getting ready for release 3.0.0		blosc2.h	ported: this release removes BLOSC2_MAX_DIM; the version numbers are for m1core
-M1	8440a3e3	2026-04-28	release	Post 3.0.0 release actions done		blosc2.h	skipped: release, only the version numbers (m1core)
+M1	917ec73d	2026-04-28	release	Getting ready for release 3.0.0		blosc2.h	ported: removes BLOSC2_MAX_DIM; the rest are version numbers
+M1	8440a3e3	2026-04-28	release	Post 3.0.0 release actions done		blosc2.h	skipped: release, only the version numbers
 M1	e0802374	2026-04-30	n/a	Fix dependency mode and install layout		b2nd.c blosc2.c codecs-registry.c	skipped: n/a confirmed, build of C
 M1	1b01d0fe	2026-04-30	docs/build	Fold bundled dependency archives into libblosc2.a			skipped: documentation or build of C
 M1	b4fdc6a0	2026-04-30	docs/build	Generate a properly escaped command for windows			skipped: documentation or build of C
 M1	5d645581	2026-04-30	docs/build	Generate a properly escaped command for windows (II)			skipped: documentation or build of C
 M1	e698795c	2026-04-30	docs/build	Generate a properly escaped command for windows (III)			skipped: documentation or build of C
-M1	67cfe749	2026-04-30	release	Getting ready for release 3.0.1		blosc2.h	skipped: release, only the version numbers (m1core)
-M1	1ba92573	2026-04-30	release	Post 3.0.1 release actions done		blosc2.h	skipped: release, only the version numbers (m1core)
+M1	67cfe749	2026-04-30	release	Getting ready for release 3.0.1		blosc2.h	skipped: release, only the version numbers
+M1	1ba92573	2026-04-30	release	Post 3.0.1 release actions done		blosc2.h	skipped: release, only the version numbers
 M1	df9ea679	2026-05-03	port	Fix DELTA pipelines after byte-transforming filters		blosc2.c	ported: final form with 6f83c66f; the encoding was the same already, now also stored uncompressed only when C does
 M1	7e830860	2026-05-03	tests	Protection against ZSTD not included in internal codecs			combined with df9ea679
 M1	27dbb2ca	2026-05-01	check	Harden metalayer APIs against invalid lengths and unsafe memory usage		blosc2.h schunk.c	ported: lengths were checked, too large VL-metalayers now give INVALID_PARAM; tests/frame_checks.rs metalayers_of_wrong_or_no_size
@@ -112,8 +112,8 @@ M1	f083d50c	2026-05-02	check	updated	follow-up of 27dbb2ca	blosc2.h schunk.c	com
 M1	33580681	2026-05-03	check	updated	follow-up of 27dbb2ca	schunk.c	combined with 27dbb2ca
 M1	37da9dae	2026-05-03	check	updated	follow-up of 27dbb2ca	schunk.c	combined with 27dbb2ca
 M1	51439748	2026-05-04	n/a	Fix for windows when using ctx API from multiple threads. Closes #763.		blosc2.c	skipped: n/a confirmed, threads of C
-M1	c33052d6	2026-05-04	release	Getting ready for release 3.0.5		blosc2.h	skipped: release, only the version numbers (m1core)
-M1	9d2a5b81	2026-05-04	release	Post 3.0.2 release actions done		blosc2.h	skipped: release, only the version numbers (m1core)
+M1	c33052d6	2026-05-04	release	Getting ready for release 3.0.5		blosc2.h	skipped: release, only the version numbers
+M1	9d2a5b81	2026-05-04	release	Post 3.0.2 release actions done		blosc2.h	skipped: release, only the version numbers
 M1	c46fe2c4	2026-05-05	check	Validate frame trailer length to prevent invalid offset computation		frame.c	had it: tests/frame_checks.rs damaged_headers_and_trailers
 M1	6abc10d4	2026-05-06	check	Replace unsafe string operations with bounded alternatives to prevent buffer overflows		blosc2.c frame.c	skipped: C string functions
 M1	cf6dea61	2026-05-06	check	updated	follow-up of 6abc10d4	blosc2.c frame.c	combined with 6abc10d4
@@ -133,8 +133,8 @@ M1	51e41be3	2026-05-13	check	updated	follow-up of ebce24e3	blosc2-stdio.c frame.
 M1	0af8e181	2026-05-13	check	updated	follow-up of ebce24e3	blosc2-stdio.c schunk.c	combined with ebce24e3
 M1	30676106	2026-05-13	check	Validate negative indices in reorder_offsets		schunk.c	had it: tests/frame_checks.rs chunk_indexes_out_of_range
 M1	d686af23	2026-05-13	check	updated	follow-up of 30676106	schunk.c	combined with 30676106
-M1	ca746eef	2026-05-15	release	Getting ready for release 3.0.3		blosc2.h	skipped: release, only the version numbers (m1core)
-M1	4f98499d	2026-05-15	release	Post 3.0.3 release actions done		blosc2.h	skipped: release, only the version numbers (m1core)
+M1	ca746eef	2026-05-15	release	Getting ready for release 3.0.3		blosc2.h	skipped: release, only the version numbers
+M1	4f98499d	2026-05-15	release	Post 3.0.3 release actions done		blosc2.h	skipped: release, only the version numbers
 M1	00ff93ed	2026-05-15	check	Fix trailer vlmetalayer parsing and NULL-check missing allocation		frame.c	had it: tests/frame_checks.rs damaged_metalayers
 M1	3b41ef71	2026-05-16	check	updated	follow-up of 00ff93ed	frame.c	combined with 00ff93ed
 M1	274918e3	2026-05-23	check	Fix divide-by-zero in b2nd update_shape		b2nd.c	had it: tests/frame_checks.rs damaged_b2nd_metadata
@@ -148,16 +148,16 @@ M1	32a2a935	2026-05-25	port	New b2nd_deserialize_meta_inline() for allowing plug
 M1	ebda9b33	2026-05-25	port	New tests for blosc2_schunk_get_sparse_buffer		schunk.c	ported
 M1	88d94cf4	2026-05-19	port	Register J2K and HTJ2K codec ids		blosc2.h codecs-registry.c codecs-registry.h	ported
 M1	3350d955	2026-05-25	port	Restore original value of BLOSC2_GLOBAL_REGISTERED_CODECS to 5		blosc2.h	combined with 88d94cf4
-M1	5ac52ba9	2026-05-25	release	Getting ready for release 3.1.0		blosc2.h	skipped: release, only the version numbers (m1core)
-M1	47c22e1b	2026-05-25	release	Post 3.0.1 release actions done		blosc2.h	skipped: release, only the version numbers (m1core)
+M1	5ac52ba9	2026-05-25	release	Getting ready for release 3.1.0		blosc2.h	skipped: release, only the version numbers
+M1	47c22e1b	2026-05-25	release	Post 3.0.1 release actions done		blosc2.h	skipped: release, only the version numbers
 M1	401dba05	2026-05-25	n/a	Include static functions in user-facing docs		b2nd.h	skipped: n/a confirmed, documentation
 M1	4b7a1ba1	2026-05-25	docs/build	Manually include missing functions that were added recently			skipped: documentation or build of C
-M1	ac2f244b	2026-05-26	speed	Optimize orthogonal selection: reuse chunk buffer and batch element copies		b2nd.c	had it: runs along the last axis were copied together
-M1	20339169	2026-05-28	release	Getting ready for release 3.1.1		blosc2.h	skipped: release, only the version numbers (m1core)
-M1	4b822374	2026-05-28	release	Post 3.1.1 release actions done		blosc2.h	skipped: release, only the version numbers (m1core)
+M1	ac2f244b	2026-05-26	speed	Optimize orthogonal selection: reuse chunk buffer and batch element copies		b2nd.c	ported
+M1	20339169	2026-05-28	release	Getting ready for release 3.1.1		blosc2.h	skipped: release, only the version numbers
+M1	4b822374	2026-05-28	release	Post 3.1.1 release actions done		blosc2.h	skipped: release, only the version numbers
 M1	3190e9a0	2026-05-28	speed	Fix orthogonal selection batching across outer dimensions		b2nd.c	combined with ac2f244b
-M1	fe60da3d	2026-05-28	release	Getting ready for release 3.1.2		blosc2.h	skipped: release, only the version numbers (m1core)
-M1	43b4bcd6	2026-05-28	release	Post 3.1.2 release actions done		blosc2.h	skipped: release, only the version numbers (m1core)
+M1	fe60da3d	2026-05-28	release	Getting ready for release 3.1.2		blosc2.h	skipped: release, only the version numbers
+M1	43b4bcd6	2026-05-28	release	Post 3.1.2 release actions done		blosc2.h	skipped: release, only the version numbers
 M1	e1e5ec34	2026-06-01	check	Validate NDLZ decompression input references		ndlz4x4.c ndlz8x8.c	had it: tests/compress_equivalence.rs test_broken_ndlz_streams_decode_like_c; small differences for headers of 8 bytes and cells at the edge ported
 M1	03519b30	2026-06-01	check	updated	follow-up of e1e5ec34	ndlz4x4.c ndlz8x8.c	combined with e1e5ec34
 M1	a9413054	2026-06-01	check	updated	follow-up of e1e5ec34	ndlz4x4.c ndlz8x8.c	combined with e1e5ec34
@@ -168,8 +168,8 @@ M1	6c16487c	2026-06-04	check	updated	follow-up of 7ff10197	blosc2-zfp.c	combined
 M1	bb0a1585	2026-06-06	check	@ Harden ndlz/zfp/ndmean plugin decoders against crafted b2nd metalayers		blosc2-zfp.c ndlz4x4.c ndlz8x8.c ndmean.c	had it: tests of wrong block shapes in src/codecs.rs and src/filters.rs
 M1	0b39f352	2026-06-10	speed	[OPT] Use a lazy chunk instead of reading the whole chunk		frame.c	had it: opening lazily reads only the headers of chunks
 M1	bc0c1fb8	2026-06-10	check	Better handling the ZFP codec workflow when input_len is smaller than the block		blosc2-zfp.c	ported
-M1	387992bd	2026-06-10	release	Getting ready for release 3.1.3		blosc2.h	skipped: release, only the version numbers (m1core)
-M1	50b51306	2026-06-10	release	Post 3.1.3 release actions done		blosc2.h	skipped: release, only the version numbers (m1core)
+M1	387992bd	2026-06-10	release	Getting ready for release 3.1.3		blosc2.h	skipped: release, only the version numbers
+M1	50b51306	2026-06-10	release	Post 3.1.3 release actions done		blosc2.h	skipped: release, only the version numbers
 M1	5a9a7dfe	2026-06-15	n/a	Fix memory leak in create_shared_pool on thread-creation failure		blosc2.c	skipped: n/a confirmed, threads of C
 M1	c21eea35	2026-06-16	n/a	Fix NULL thread-pool SEGV when shared-pool creation fails in do_job		blosc2.c	skipped: n/a confirmed, threads of C
 M1	b03a8f52	2026-06-11	check	ndmean: prevent blockshape overflow in block size validation		ndmean.c	had it: src/filters.rs test_nd_filters_refuse_wrong_block_shapes
@@ -182,11 +182,11 @@ M1	94ebef36	2026-06-10	docs/build	Recognize riscv64 targets in CMake			skipped: 
 M1	8c938c68	2026-06-11	check	Fix heap buffer overflow in NDCELL decompression path		ndcell.c	had it: src/filters.rs test_nd_filters_refuse_wrong_block_shapes
 M1	d300639c	2026-06-16	check	updated	follow-up of 8c938c68	ndcell.c	ported: NDCELL cells of 128 to 255 items
 M1	dfec5bc0	2026-06-16	check	updated	follow-up of 8c938c68	ndcell.c	combined with d300639c
-M1	e88e5a79	2026-06-17	release	Getting ready for release 3.1.4		blosc2.h	skipped: release, only the version numbers (m1core)
-M1	f309c198	2026-06-17	release	Post 3.1.4 release actions done		blosc2.h	skipped: release, only the version numbers (m1core)
+M1	e88e5a79	2026-06-17	release	Getting ready for release 3.1.4		blosc2.h	skipped: release, only the version numbers
+M1	f309c198	2026-06-17	release	Post 3.1.4 release actions done		blosc2.h	skipped: release, only the version numbers
 M1	ee80a982	2026-06-22	docs/build	Bump actions/checkout from 6 to 7			skipped: documentation or build of C
 M1	59d1fc8c	2026-06-22	port	Fix decompression of all-zeros buffers with non-multiple-of-typesize length		blosc2.c	had it: tests/decode_robustness.rs zero_chunks_may_end_in_the_middle_of_an_item
-M1	09c50ca1	2026-06-26	release	Getting ready for release 3.1.5		blosc2.h	ported: version constants are 3.1.5; skipped: release, only the version numbers (m1core)
+M1	09c50ca1	2026-06-26	release	Getting ready for release 3.1.5		blosc2.h	ported: our version constants say 3.1.5
 M2	98531f22	2026-06-26	release	Post 3.1.5 release actions done		blosc2.h	skipped: release
 M2	4c04110a	2026-07-07	port	Fix stale handle coherence for on-disk frames modified by another handle		blosc2.h frame.c sframe.c	open
 M2	6f316652	2026-07-07	port	Add opt-in file locking for disk-based frames shared across processes		blosc2-stdio.h blosc2.c blosc2.h directories.c frame.c frame.h	open
