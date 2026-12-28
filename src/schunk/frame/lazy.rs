@@ -667,6 +667,7 @@ fn read_lazy_frame_from(
         sframe_index: None,
         version,
         pin: None,
+        watch: None,
     })
 }
 

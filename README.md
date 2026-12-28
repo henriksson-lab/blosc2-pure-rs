@@ -62,7 +62,7 @@ Default Cargo features statically enable the ported C global plugin algorithms:
 but leaves those built-in algorithms unavailable. There is no dynamic plugin
 loader.
 - The `*_c` helpers are Rust-shaped C-name compatibility adapters, not `extern "C"` ABI exports. Full C ABI compatibility would require a separate pointer-ownership and struct-layout layer.
-- These parts of the C API have no counterpart: user-defined I/O (`blosc2_register_io_cb`, `blosc2_schunk_open_udio`), tuners (`blosc2_register_tuner`), a custom thread pool (`blosc2_set_threads_callback`), and memory-mapped files. Files are read and written with the Rust standard library.
+- These parts of the C API have no counterpart: user-defined I/O (`blosc2_register_io_cb`), tuners (`blosc2_register_tuner`), a custom thread pool (`blosc2_set_threads_callback`), and memory-mapped files. Files are read and written with the Rust standard library.
 - B2ND does not currently model C's internal `chunk_cache_s`; this is treated as a performance gap rather than a correctness requirement until profiling shows otherwise.
 - Rust-generated frames target format compatibility with C-Blosc2, not byte-for-byte identical output for every offsets chunk or special-value encoding strategy.
 

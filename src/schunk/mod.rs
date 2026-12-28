@@ -29,6 +29,7 @@ mod chunk_checks;
 mod commit;
 mod contents;
 mod edit;
+mod follow;
 pub mod frame;
 #[doc(hidden)]
 pub mod frame_file;
@@ -63,6 +64,7 @@ use self::change::*;
 use self::chunk_checks::*;
 use self::commit::*;
 use self::contents::*;
+pub use self::follow::LockableSchunk;
 pub(crate) use self::frame_lock::sidecar_path;
 pub use self::frame_lock::{FrameLock, FrameLockGuard, StdioParams};
 use self::lazy::*;

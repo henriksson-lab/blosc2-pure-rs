@@ -217,6 +217,37 @@ other = "b2nd_get_slice_nchunks"
 other_path = "c-blosc2/blosc/b2nd.c"
 
 [[entries]]
+rust = "blosc2_schunk_open_udio"
+rust_path = "src/schunk/c_api.rs"
+other = "blosc2_schunk_open_udio"
+other_path = "c-blosc2/blosc/schunk.c"
+
+[[entries]]
+rust = "blosc2_schunk_open_offset_udio"
+rust_path = "src/schunk/c_api.rs"
+other = "blosc2_schunk_open_offset_udio"
+other_path = "c-blosc2/blosc/schunk.c"
+
+[[entries]]
+rust = "blosc2_schunk_lock"
+rust_path = "src/schunk/c_api.rs"
+other = "blosc2_schunk_lock"
+other_path = "c-blosc2/blosc/schunk.c"
+
+[[entries]]
+rust = "blosc2_schunk_unlock"
+rust_path = "src/schunk/c_api.rs"
+other = "blosc2_schunk_unlock"
+other_path = "c-blosc2/blosc/schunk.c"
+
+[[entries]]
+rust = "refresh"
+rust_path = "src/schunk/follow.rs"
+rust_class = "LazySchunk"
+other = "blosc2_schunk_refresh"
+other_path = "c-blosc2/blosc/schunk.c"
+
+[[entries]]
 rust = "to_contiguous_frame"
 rust_path = "src/schunk/storage.rs"
 rust_class = "Schunk"

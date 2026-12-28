@@ -148,12 +148,12 @@ pub fn blosc2_schunk_from_buffer_owned_c(
 
 /// C-name adapter for lazy on-disk frame opening.
 pub fn blosc2_schunk_open(path: &str) -> Result<LazySchunk, String> {
-    Schunk::open_lazy_frame(path)
+    LazySchunk::open_with(path, 0, StdioParams::default())
 }
 
 /// C-style status adapter for lazy on-disk frame opening.
 pub fn blosc2_schunk_open_c(path: &str) -> (i32, Option<LazySchunk>) {
-    match Schunk::open_lazy_frame(path) {
+    match LazySchunk::open_with(path, 0, StdioParams::default()) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
         Err(err) => (schunk_string_error_code(&err), None),
     }
@@ -167,7 +167,7 @@ pub fn blosc2_schunk_open_offset(
     if offset < 0 {
         return Err("Invalid frame offset".into());
     }
-    Schunk::open_lazy_frame_at(path, offset as u64)
+    LazySchunk::open_with(path, offset as u64, StdioParams::default())
 }
 
 /// C-style status adapter for lazy on-disk frame opening at an offset.
@@ -179,7 +179,7 @@ pub fn blosc2_schunk_open_offset_c(
         Ok(offset) => offset,
         Err(_) => return (BLOSC2_ERROR_FILE_OPEN, None),
     };
-    match Schunk::open_lazy_frame_at(path, offset) {
+    match LazySchunk::open_with(path, offset, StdioParams::default()) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
         Err(err) => (schunk_string_error_code(&err), None),
     }
@@ -187,12 +187,12 @@ pub fn blosc2_schunk_open_offset_c(
 
 /// C-name-style lazy open helper for [`Schunk::open_lazy_frame`].
 pub fn blosc2_schunk_open_lazy(path: impl AsRef<Path>) -> Result<LazySchunk, String> {
-    Schunk::open_lazy_frame(path)
+    LazySchunk::open_with(path, 0, StdioParams::default())
 }
 
 /// C-style status adapter for [`Schunk::open_lazy_frame`].
 pub fn blosc2_schunk_open_lazy_c(path: impl AsRef<Path>) -> (i32, Option<LazySchunk>) {
-    match Schunk::open_lazy_frame(path) {
+    match LazySchunk::open_with(path, 0, StdioParams::default()) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
         Err(err) => (schunk_string_error_code(&err), None),
     }
@@ -206,7 +206,7 @@ pub fn blosc2_schunk_open_lazy_offset(
     if offset < 0 {
         return Err("Invalid frame offset".into());
     }
-    Schunk::open_lazy_frame_at(path, offset as u64)
+    LazySchunk::open_with(path, offset as u64, StdioParams::default())
 }
 
 /// C-style status adapter for [`Schunk::open_lazy_frame_at`].
@@ -218,9 +218,55 @@ pub fn blosc2_schunk_open_lazy_offset_c(
         Ok(offset) => offset,
         Err(_) => return (BLOSC2_ERROR_FILE_OPEN, None),
     };
-    match Schunk::open_lazy_frame_at(path, offset) {
+    match LazySchunk::open_with(path, offset, StdioParams::default()) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
         Err(err) => (schunk_string_error_code(&err), None),
+    }
+}
+
+/// Open a frame on disk with parameters for files, like `blosc2_schunk_open_udio` with
+/// `BLOSC2_IO_FILESYSTEM` in C.
+pub fn blosc2_schunk_open_udio(
+    path: impl AsRef<Path>,
+    params: &StdioParams,
+) -> Result<LazySchunk, String> {
+    LazySchunk::open_with(path, 0, *params)
+}
+
+/// Like [`blosc2_schunk_open_udio`], for a frame at an offset.
+pub fn blosc2_schunk_open_offset_udio(
+    path: impl AsRef<Path>,
+    offset: i64,
+    params: &StdioParams,
+) -> Result<LazySchunk, String> {
+    let offset = u64::try_from(offset).map_err(|_| "Invalid frame offset")?;
+    LazySchunk::open_with(path, offset, *params)
+}
+
+/// Take the exclusive lock of the frame and hold it for several operations, which then are
+/// one for others that use the lock. Can be nested. Does nothing if locking is off.
+/// [`FrameLock::exclusive`] is the same with a guard.
+pub fn blosc2_schunk_lock<S: LockableSchunk + ?Sized>(schunk: &S) -> i32 {
+    match schunk.frame_lock().map(|lock| lock.acquire(true)) {
+        Some(Err(_)) => BLOSC2_ERROR_LOCK,
+        _ => BLOSC2_ERROR_SUCCESS,
+    }
+}
+
+/// Give back what [`blosc2_schunk_lock`] took.
+pub fn blosc2_schunk_unlock<S: LockableSchunk + ?Sized>(schunk: &S) -> i32 {
+    if let Some(lock) = schunk.frame_lock() {
+        lock.release();
+    }
+    BLOSC2_ERROR_SUCCESS
+}
+
+/// Take over what others have changed in the frame, for readers of a frame that grows.
+/// Returns 1 if there was anything, 0 if not, or an error.
+pub fn blosc2_schunk_refresh<S: LockableSchunk + ?Sized>(schunk: &mut S) -> i32 {
+    match schunk.refresh_frame() {
+        Ok(is_changed) => i32::from(is_changed),
+        Err(err) => schunk_string_error_code(&err),
     }
 }
 
@@ -1218,6 +1264,7 @@ pub(super) fn metalayer_error_code(err: &str) -> i32 {
 
 pub(super) fn schunk_error_code(err: &str) -> i32 {
     match err {
+        err if err.starts_with(frame_lock::LOCK_FAILED) => BLOSC2_ERROR_LOCK,
         "Invalid chunk permutation" => BLOSC2_ERROR_DATA,
         "Chunk index out of range"
         | "Chunk does not use VL-blocks"
@@ -1253,7 +1300,9 @@ pub(super) fn schunk_chunk_mutation_error_code(err: &str, operation_error: i32) 
 }
 
 fn schunk_string_error_code(err: &str) -> i32 {
-    if err.contains("Failed to read file")
+    if err.starts_with(frame_lock::LOCK_FAILED) {
+        BLOSC2_ERROR_LOCK
+    } else if err.contains("Failed to read file")
         || err.contains("Failed to open")
         || err.contains("No such file")
         || err.contains("Permission denied")

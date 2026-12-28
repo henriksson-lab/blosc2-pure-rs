@@ -657,6 +657,7 @@ fn read_lazy_sframe_chunks(
                 sframe_index,
                 version,
                 pin: None,
+                watch: None,
             });
         }
     }
@@ -790,6 +791,7 @@ fn read_lazy_sframe_chunks(
         sframe_index,
         version,
         pin: None,
+        watch: None,
     })
 }
 
