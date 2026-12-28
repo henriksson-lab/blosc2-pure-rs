@@ -51,7 +51,11 @@ impl AsRef<[u8]> for ChunkBytes {
 }
 
 impl From<Vec<u8>> for ChunkBytes {
-    fn from(bytes: Vec<u8>) -> Self {
+    fn from(mut bytes: Vec<u8>) -> Self {
+        // Compressing needs room for more than there is in the end.
+        if bytes.capacity() - bytes.len() > bytes.len() / 4 {
+            bytes.shrink_to_fit();
+        }
         Self(Arc::new(bytes))
     }
 }
