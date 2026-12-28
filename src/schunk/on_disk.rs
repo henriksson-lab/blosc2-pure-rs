@@ -51,6 +51,10 @@ impl Schunk {
         let Some(frame) = &self.attached_frame else {
             return Ok(());
         };
+        if self.has_waiting_updates() {
+            let err = "The changes since begin_updates are only written by end_updates";
+            return Err(std::io::Error::other(err));
+        }
         let path = resolve_symlink(&frame.path);
         if frame.storage == FrameStorage::Contiguous {
             sync_file(&path)?;

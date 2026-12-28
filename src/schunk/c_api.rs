@@ -261,6 +261,22 @@ pub fn blosc2_schunk_unlock<S: LockableSchunk + ?Sized>(schunk: &S) -> i32 {
     BLOSC2_ERROR_SUCCESS
 }
 
+/// Start collecting changes, see [`Schunk::begin_updates`].
+pub fn blosc2_schunk_begin_updates(schunk: &mut Schunk) -> i32 {
+    match schunk.begin_updates() {
+        Ok(()) => BLOSC2_ERROR_SUCCESS,
+        Err(err) => schunk_string_error_code(err),
+    }
+}
+
+/// Write the changes since [`blosc2_schunk_begin_updates`], see [`Schunk::end_updates`].
+pub fn blosc2_schunk_end_updates(schunk: &mut Schunk) -> i32 {
+    match schunk.end_updates() {
+        Ok(()) => BLOSC2_ERROR_SUCCESS,
+        Err(err) => schunk_string_error_code(err),
+    }
+}
+
 /// Take over what others have changed in the frame, for readers of a frame that grows.
 /// Returns 1 if there was anything, 0 if not, or an error.
 pub fn blosc2_schunk_refresh<S: LockableSchunk + ?Sized>(schunk: &mut S) -> i32 {

@@ -114,6 +114,18 @@ impl<'a> Metadata<'a> {
 }
 
 impl OwnedMetadata {
+    /// The `chunksize`, and whether it counts as variable.
+    pub(super) fn chunksizes(&self) -> (usize, bool) {
+        (self.chunksize, self.variable_chunks)
+    }
+
+    /// Whether this need not be made again for `other`, apart from the parameters.
+    pub(super) fn is_same(&self, other: &Metadata<'_>) -> bool {
+        self.chunksizes() == (other.chunksize, other.variable_chunks)
+            && self.layers.0 == other.metalayers
+            && self.layers.1 == other.vlmetalayers
+    }
+
     pub(super) fn with_layers(&self, layers: FrameMetadata) -> Self {
         Self {
             layers,
@@ -163,12 +175,15 @@ impl Schunk {
         if edit.changes_layout() && self.is_view_of_attached_frame() {
             return Err("Cannot add or remove chunks through a view of a file-backed array");
         }
+        if edit.order.is_some() {
+            self.write_updates()?;
+        }
         let contents = self.contents()?;
         let after = contents.totals_after(&edit)?;
         let totals = after.totals;
         let (mut chunksize, mut variable_chunks) =
             chunksize.chunksize_after(self.chunksize, self.variable_chunks, &totals);
-        let is_in_place = matches!(self.stored_frame(), Some(Stored::InPlace(_)));
+        let is_in_place = matches!(self.known_frame(), Some(Stored::InPlace(_)));
         let ends_empty = is_in_place && totals.nchunks > 1 && totals.last_nbytes == 0;
         if ends_empty {
             // With a chunksize, their number follows from the total size, without this one.
@@ -210,12 +225,19 @@ impl Schunk {
                         }
                     }
                 };
-                let change = Change {
-                    edit: &edit,
-                    info: metadata.frame_info(&totals),
-                    chunks: &contents,
-                };
-                Some(store_frame(frame, self.stored_frame(), &change)?)
+                if self.can_wait(&edit, &contents) {
+                    let info = metadata.frame_info(&totals);
+                    validate_info(&info).map_err(|_| "Failed to write attached frame")?;
+                    self.wait_with(&edit, &contents, metadata);
+                    None
+                } else {
+                    let change = Change {
+                        edit: &edit,
+                        info: metadata.frame_info(&totals),
+                        chunks: &contents,
+                    };
+                    Some(store_frame(frame, self.known_frame(), &change)?)
+                }
             }
         };
         // Else the table would be copied.
@@ -234,6 +256,9 @@ impl Schunk {
         self.borrowed_frame = None;
         let is_new_layout = edit.changes_layout() || is_new_shape;
         self.publish(&edit, after, is_new_layout, stored);
+        if self.has_much_waiting() {
+            return self.write_updates();
+        }
         if let Some(Stored::InPlace(frame)) = self.stored_frame() {
             // The old chunks were in use until now.
             frame.trim();
@@ -261,6 +286,10 @@ impl Schunk {
 
     pub(super) fn metadata(&self) -> Metadata<'_> {
         let (chunksize, variable_chunks) = self.current_chunksize();
+        self.metadata_with(chunksize, variable_chunks)
+    }
+
+    pub(super) fn metadata_with(&self, chunksize: usize, variable_chunks: bool) -> Metadata<'_> {
         Metadata {
             cparams: &self.cparams,
             dparams: &self.dparams,

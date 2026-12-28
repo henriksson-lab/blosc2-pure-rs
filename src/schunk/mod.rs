@@ -46,6 +46,7 @@ mod shared;
 mod storage;
 #[cfg(test)]
 mod test_util;
+mod updates;
 
 use crate::codecs;
 use crate::compress::{self, CParams, ChunkBlocks, DParams, MaskOf, StoredChunk};
@@ -91,6 +92,7 @@ pub(crate) use self::shared::Present;
 use self::shared::*;
 pub(crate) use self::storage::FrameStorage;
 use self::storage::*;
+use self::updates::*;
 
 /// Memory that opening a frame may spend on data that is not backed by bytes of
 /// its own in the file: special chunks, chunks sharing one offset and expanded

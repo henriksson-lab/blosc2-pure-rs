@@ -19,20 +19,22 @@ pub(super) struct Backing {
 pub(super) struct BackingState {
     pub(super) contents: Arc<Contents>,
     /// Counts changes of `contents`.
-    changes: u64,
+    pub(super) changes: u64,
     /// The viewed array inserted, deleted or reordered chunks and left. `contents`
     /// stay as they were before, but views must not be used any longer.
     outdated: bool,
     /// What the attached frame was last seen to be like.
-    stored: Option<Stored>,
+    pub(super) stored: Option<Stored>,
     /// What somebody else changed the frame to. Reading finds it if locking is on; the
     /// next change goes on with it.
     fresh: Option<Arc<Fresh>>,
     /// Counts how often the frame was read again because somebody else changed it.
-    refreshes: u64,
+    pub(super) refreshes: u64,
     /// Metadata of the array for the frame, which views leave alone. Only kept while
     /// an attached array may have views.
-    metadata: Option<Arc<OwnedMetadata>>,
+    pub(super) metadata: Option<Arc<OwnedMetadata>>,
+    /// Changes that are written together, see [`Schunk::begin_updates`].
+    pub(super) updates: Option<Updates>,
 }
 
 impl Backing {
@@ -46,9 +48,20 @@ impl Backing {
                 fresh: None,
                 refreshes: 0,
                 metadata: None,
+                updates: None,
             }),
             turns: Arc::default(),
         })
+    }
+}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        let state = self.state.get_mut();
+        let state = state.unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(mut updates) = state.updates.take() {
+            updates.write_at_drop(&state.contents, state.stored.take());
+        }
     }
 }
 
@@ -137,7 +150,10 @@ pub(crate) struct WriterClaim {
 }
 
 impl WriterClaim {
-    fn new(turns: Arc<WriterTurns>, guard: Option<FrameLockGuard>) -> Result<Self, &'static str> {
+    pub(super) fn new(
+        turns: Arc<WriterTurns>,
+        guard: Option<FrameLockGuard>,
+    ) -> Result<Self, &'static str> {
         let may_wait = WRITER_CLAIMS.get() == 0 && !compress::is_library_worker();
         let mut tickets = lock_recovering(&turns.tickets);
         if tickets.current != tickets.next && !may_wait {
@@ -208,8 +224,17 @@ impl Schunk {
         Arc::clone(&lock_recovering(&self.backing.state).contents)
     }
 
-    /// The attached frame as it was last written or read.
+    /// The attached frame as it was last written or read. `None` if it does not have the
+    /// latest changes, see [`Self::begin_updates`].
     pub(super) fn stored_frame(&self) -> Option<Stored> {
+        match self.has_waiting_updates() {
+            true => None,
+            false => self.known_frame(),
+        }
+    }
+
+    /// [`Self::stored_frame`], also without the latest changes.
+    pub(super) fn known_frame(&self) -> Option<Stored> {
         lock_recovering(&self.backing.state).stored.clone()
     }
 
@@ -302,7 +327,10 @@ impl Schunk {
     }
 
     /// Lock the frame on disk, if locking is on.
-    fn lock_frame(&self, exclusive: bool) -> Result<Option<FrameLockGuard>, &'static str> {
+    pub(super) fn lock_frame(
+        &self,
+        exclusive: bool,
+    ) -> Result<Option<FrameLockGuard>, &'static str> {
         let lock = self.frame_on_disk().and_then(|frame| frame.lock.as_ref());
         let Some(lock) = lock else {
             return Ok(None);
@@ -339,6 +367,10 @@ impl Schunk {
 
     /// The version that somebody else put in the place of the one that is known here.
     fn look_at_file(&self) -> Result<Option<Arc<Fresh>>, &'static str> {
+        if self.has_waiting_updates() {
+            // Writing them finds out.
+            return Ok(None);
+        }
         let (known, fresh) = {
             let state = lock_recovering(&self.backing.state);
             (state.stored.clone(), state.fresh.clone())
@@ -446,8 +478,10 @@ impl Schunk {
             (self.seen_changes, self.seen_refreshes) = (state.changes, state.refreshes);
         } else {
             state.outdated = true;
+            let updates = state.updates.take();
             drop(state);
             self.backing = Backing::new(contents, stored);
+            lock_recovering(&self.backing.state).updates = updates;
             self.seen_changes = 0;
             self.seen_refreshes += 1;
             lock_recovering(&self.backing.state).refreshes = self.seen_refreshes;
@@ -529,9 +563,16 @@ impl Schunk {
         let mut state = lock_recovering(&self.backing.state);
         if is_new_layout && self.has_siblings() {
             let mut contents = Arc::clone(&state.contents);
+            // Without a file, a view leaves the array.
+            let (updates, stored) = match self.is_view {
+                true => (None, stored),
+                false => (state.updates.take(), stored.or_else(|| state.stored.take())),
+            };
             drop(state);
             Arc::make_mut(&mut contents).apply(edit, after, source);
-            let old = std::mem::replace(&mut self.backing, Backing::new(contents, stored));
+            let new = Backing::new(contents, stored);
+            lock_recovering(&new.state).updates = updates;
+            let old = std::mem::replace(&mut self.backing, new);
             if !self.is_view {
                 lock_recovering(&old.state).outdated = true;
             }

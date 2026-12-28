@@ -94,6 +94,17 @@ impl Slot {
         }
     }
 
+    fn read_blocks(
+        &self,
+        mask_of: Option<&MaskOf<'_>>,
+        reads: &dyn Reads,
+    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+        match self {
+            Self::Memory(chunk) => Ok(StoredChunk::Whole(chunk.clone())),
+            Self::Stored(source, idx) => source.read_blocks(*idx, mask_of, reads),
+        }
+    }
+
     fn header(&self) -> Result<ChunkHeader, &'static str> {
         match self {
             Self::Memory(chunk) => ChunkHeader::read(chunk),
@@ -108,6 +119,28 @@ enum Table {
     Slots(Vec<Slot>),
     /// All chunks of a frame. There is no list of them besides its index.
     Stored(Arc<dyn ChunkSource>),
+    Changed(Changed),
+}
+
+/// Chunks of a frame, of which some have other ones in their place, and new ones behind them.
+#[derive(Clone, Debug)]
+struct Changed {
+    source: Arc<dyn ChunkSource>,
+    replaced: BTreeMap<usize, ChunkBytes>,
+    added: Vec<ChunkBytes>,
+}
+
+impl Changed {
+    fn slot(&self, idx: usize) -> Slot {
+        let new = match idx.checked_sub(self.source.len()) {
+            Some(idx) => Some(&self.added[idx]),
+            None => self.replaced.get(&idx),
+        };
+        match new {
+            Some(chunk) => Slot::Memory(chunk.clone()),
+            None => Slot::Stored(self.source.clone(), idx),
+        }
+    }
 }
 
 impl Default for Table {
@@ -189,19 +222,18 @@ impl Contents {
         if idx >= self.len() {
             return Err(OUT_OF_RANGE);
         }
-        match &self.table {
-            Table::Slots(slots) => slots[idx].read(),
-            Table::Stored(source) => {
-                let chunk = source.read(idx)?;
-                self.check_nbytes(idx, chunk.sizes()?.0)?;
-                Ok(chunk)
-            }
-        }
+        let chunk = match &self.table {
+            Table::Slots(slots) => return slots[idx].read(),
+            Table::Changed(chunks) => chunks.slot(idx).read()?,
+            Table::Stored(source) => source.read(idx)?,
+        };
+        self.check_nbytes(idx, chunk.sizes()?.0)?;
+        Ok(chunk)
     }
 
     /// Whether chunks have to be read from files.
     pub(super) fn is_stored(&self) -> bool {
-        matches!(self.table, Table::Stored(_))
+        matches!(self.table, Table::Stored(_) | Table::Changed(_))
     }
 
     /// Like [`Self::chunk`], but blocks that `mask_of` sets may be missing.
@@ -214,21 +246,17 @@ impl Contents {
         if idx >= self.len() {
             return Err(OUT_OF_RANGE);
         }
-        match &self.table {
-            Table::Slots(slots) => match &slots[idx] {
-                Slot::Memory(chunk) => Ok(StoredChunk::Whole(chunk.clone())),
-                Slot::Stored(source, idx) => source.read_blocks(*idx, mask_of, reads),
-            },
-            Table::Stored(source) => {
-                let chunk = source.read_blocks(idx, mask_of, reads)?;
-                let nbytes = match &chunk {
-                    StoredChunk::Whole(chunk) => chunk.sizes()?.0,
-                    StoredChunk::Part(part) => part.nbytes(),
-                };
-                self.check_nbytes(idx, nbytes)?;
-                Ok(chunk)
-            }
-        }
+        let chunk = match &self.table {
+            Table::Slots(slots) => return slots[idx].read_blocks(mask_of, reads),
+            Table::Changed(chunks) => chunks.slot(idx).read_blocks(mask_of, reads)?,
+            Table::Stored(source) => source.read_blocks(idx, mask_of, reads)?,
+        };
+        let nbytes = match &chunk {
+            StoredChunk::Whole(chunk) => chunk.sizes()?.0,
+            StoredChunk::Part(part) => part.nbytes(),
+        };
+        self.check_nbytes(idx, nbytes)?;
+        Ok(chunk)
     }
 
     /// Positions of slices rely on this.
@@ -253,6 +281,7 @@ impl Contents {
         }
         match &self.table {
             Table::Slots(slots) => slots[idx].header(),
+            Table::Changed(chunks) => chunks.slot(idx).header(),
             Table::Stored(source) => source.read_header(idx),
         }
     }
@@ -322,17 +351,18 @@ impl Contents {
             .try_reserve_exact(self.len())
             .map_err(|_| "Failed to allocate the list of chunks")?;
         for idx in 0..self.len() {
-            let (source, place) = match &self.table {
-                Table::Stored(source) => (Some(source), idx),
-                Table::Slots(all) => match &all[idx] {
-                    Slot::Stored(source, idx) => (Some(source), *idx),
-                    Slot::Memory(_) => (None, 0),
-                },
+            let slot = match &self.table {
+                Table::Stored(source) => Slot::Stored(source.clone(), idx),
+                Table::Changed(chunks) => chunks.slot(idx),
+                Table::Slots(all) => all[idx].clone(),
             };
-            let place = source.and_then(|source| {
-                let address = Arc::as_ptr(source).cast::<()>() as usize;
-                Some((address, source.place(place)?))
-            });
+            let place = match &slot {
+                Slot::Stored(source, idx) => source.place(*idx).map(|place| {
+                    let address = Arc::as_ptr(source).cast::<()>() as usize;
+                    (address, place)
+                }),
+                Slot::Memory(_) => None,
+            };
             let chunk = match place.and_then(|place| known.get(&place)) {
                 Some(chunk) => ChunkBytes::clone(chunk),
                 None => self.chunk(idx)?,
@@ -354,7 +384,7 @@ impl Contents {
 
     /// Whether the chunks are those of `source`.
     pub(super) fn is_of(&self, source: &Arc<dyn ChunkSource>) -> bool {
-        matches!(&self.table, Table::Stored(own) if Arc::ptr_eq(own, source))
+        matches!(&self.table, Table::Stored(own) if is_same_source(own, source))
     }
 
     /// What goes when a chunk is taken out. A damaged one can go, too, if its size is known.
@@ -467,6 +497,7 @@ impl Contents {
         match &self.table {
             Table::Slots(slots) => slots.as_ptr().cast(),
             Table::Stored(source) => Arc::as_ptr(source).cast(),
+            Table::Changed(chunks) => Arc::as_ptr(&chunks.source).cast(),
         }
     }
 
@@ -478,13 +509,112 @@ impl Contents {
     }
 
     fn slots(&mut self) -> &mut Vec<Slot> {
-        if let Table::Stored(source) = &self.table {
-            let slots = (0..self.totals.nchunks).map(|idx| Slot::Stored(source.clone(), idx));
-            self.table = Table::Slots(slots.collect());
+        let chunks = 0..self.totals.nchunks;
+        match &self.table {
+            Table::Slots(_) => {}
+            Table::Stored(source) => {
+                let slots = chunks.map(|idx| Slot::Stored(source.clone(), idx));
+                self.table = Table::Slots(slots.collect());
+            }
+            Table::Changed(changed) => {
+                self.table = Table::Slots(chunks.map(|idx| changed.slot(idx)).collect());
+            }
         }
         match &mut self.table {
             Table::Slots(slots) => slots,
-            Table::Stored(_) => unreachable!(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Do a change without a list of all chunks, which would take long for very many of them.
+    fn change_few(&mut self, edit: &ChunkEdit) -> bool {
+        let len = self.len();
+        let is_simple = edit.order.is_none()
+            && edit.deleted.is_empty()
+            && edit.inserted.first().is_none_or(|&(idx, _)| idx >= len);
+        if let (true, Table::Stored(source)) = (is_simple, &self.table) {
+            self.table = Table::Changed(Changed {
+                source: source.clone(),
+                replaced: BTreeMap::new(),
+                added: Vec::new(),
+            });
+        }
+        let (true, Table::Changed(chunks)) = (is_simple, &mut self.table) else {
+            return false;
+        };
+        for (idx, chunk) in &edit.replaced {
+            match idx.checked_sub(chunks.source.len()) {
+                Some(idx) => chunks.added[idx] = chunk.clone(),
+                None => _ = chunks.replaced.insert(*idx, chunk.clone()),
+            }
+        }
+        let inserted = edit.inserted.iter();
+        chunks
+            .added
+            .extend(inserted.map(|(_, chunk)| chunk.clone()));
+        true
+    }
+
+    /// The change that makes these chunks from `base`, whose table is that of a frame or
+    /// empty. No chunk may have moved in front of one that was before it.
+    pub(super) fn edit_since(&self, base: &Self) -> Result<ChunkEdit, &'static str> {
+        let base_source = match &base.table {
+            Table::Stored(source) => Some(source),
+            _ => None,
+        };
+        let is_base = |source: &Arc<dyn ChunkSource>| {
+            base_source.is_some_and(|base| is_same_source(base, source))
+        };
+        let mut edit = ChunkEdit::default();
+        match &self.table {
+            Table::Stored(source) if is_base(source) => {}
+            Table::Changed(chunks) if is_base(&chunks.source) => {
+                let replaced = chunks.replaced.iter();
+                edit.replaced = replaced.map(|(&idx, chunk)| (idx, chunk.clone())).collect();
+                edit.inserted = (base.len()..).zip(chunks.added.iter().cloned()).collect();
+            }
+            _ => {
+                // New chunks between two old ones first take the place of those that are gone.
+                let mut next_old = 0;
+                let mut new = Vec::new();
+                let mut add = |new: &mut Vec<_>, gone: Range<usize>| {
+                    let mut gone = gone;
+                    for (idx, chunk) in new.drain(..) {
+                        match gone.next() {
+                            Some(old) => edit.replaced.push((old, chunk)),
+                            None => edit.inserted.push((idx, chunk)),
+                        }
+                    }
+                    edit.deleted.extend(gone);
+                };
+                for idx in 0..self.len() {
+                    match self.slot(idx) {
+                        Slot::Stored(source, old) if is_base(&source) && old >= next_old => {
+                            add(&mut new, next_old..old);
+                            next_old = old + 1;
+                        }
+                        other => new.push((idx, other.read()?)),
+                    }
+                }
+                add(&mut new, next_old..base.len());
+            }
+        }
+        Ok(edit)
+    }
+
+    fn slot(&self, idx: usize) -> Slot {
+        match &self.table {
+            Table::Slots(slots) => slots[idx].clone(),
+            Table::Stored(source) => Slot::Stored(source.clone(), idx),
+            Table::Changed(chunks) => chunks.slot(idx),
+        }
+    }
+
+    /// All chunks were written to a file, from which they are read now.
+    pub(super) fn move_to(&mut self, source: Arc<dyn ChunkSource>) {
+        // A frame without data has no chunks.
+        if source.len() == self.len() {
+            self.table = Table::Stored(source);
         }
     }
 
@@ -521,11 +651,16 @@ impl Contents {
         };
         match source.filter(|source| source.len() == after.totals.nchunks) {
             Some(source) => self.table = Table::Stored(source),
-            None if edit.is_empty() => {}
+            None if edit.is_empty() || self.change_few(edit) => {}
             None => edit.apply_to(self.slots(), new(&edit.replaced), new(&edit.inserted)),
         }
         self.totals = after.totals;
     }
+}
+
+/// Only looks at the address, as the rest of a pointer to a trait object can differ.
+fn is_same_source(one: &Arc<dyn ChunkSource>, other: &Arc<dyn ChunkSource>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(one), Arc::as_ptr(other))
 }
 
 const OUT_OF_RANGE: &str = "Chunk index out of range";

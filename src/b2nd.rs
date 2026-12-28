@@ -4541,10 +4541,13 @@ impl B2ndArray {
         let claim = self.schunk.begin_write();
         self.follow_schunk(seen)?;
         let _claim = claim?;
+        let seen = self.schunk.refreshes();
         self.schunk.set_changing(true);
         // A filter or codec of the user can panic.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mutation(self)));
         self.schunk.set_changing(false);
+        // Changes that waited can have failed, also the shape.
+        self.follow_schunk(seen)?;
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
@@ -4558,6 +4561,23 @@ impl B2ndArray {
         let refreshed = self.schunk.refresh();
         self.follow_schunk(seen)?;
         refreshed
+    }
+
+    /// Collect many small changes, such as [`Self::set_slice`] and [`Self::resize`], and
+    /// write them together, see [`Schunk::begin_updates`].
+    pub fn begin_updates(&mut self) -> Result<(), &'static str> {
+        let seen = self.schunk.refreshes();
+        let result = self.schunk.begin_updates();
+        self.follow_schunk(seen)?;
+        result
+    }
+
+    /// Write the changes since [`Self::begin_updates`]. If this fails, they are undone.
+    pub fn end_updates(&mut self) -> Result<(), &'static str> {
+        let seen = self.schunk.refreshes();
+        let result = self.schunk.end_updates();
+        self.follow_schunk(seen)?;
+        result
     }
 
     /// Take over the shape after somebody else changed the frame. `seen` tells how often
