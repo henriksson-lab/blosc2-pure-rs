@@ -3,7 +3,7 @@
 Written 2026-12-28, before the work. What became of each commit is in the `status` column of `commits.tsv`, and what changed for users in
 `COMPATIBILITY.md`. The text below is the plan as it was; where it says "now" or "ours", it means `372328d`.
 
-**State:** M0 to M8 and S are done.
+**State:** M0 to M8 and S are done. Some changes are left out, mostly about speed, see "Not ported" in `COMPATIBILITY.md`.
 M9 is done: the public functions were compared with those of C, and the API changed where that was better or closer to C.
 
 - From: `22e744e0` (2026-04-10, "3.0.0.dev"). Our `c-blosc2/` matches it exactly.

@@ -131,14 +131,28 @@ Versions since `680ccb7` use LZ4 1.11.1 instead of 1.10.0. That changes the byte
 ### Different from C on purpose
 - **Without locking, a handle shows changes by others only after `refresh()` or its own next change.** C looks at the file before most reads. This holds for `chunk_range()`
   and VL-metalayers too, and for VL-metalayers also with locking.
+- **Without locking, a `LazySchunk` of a contiguous file gives `Error::Changed` after any change by another process of this crate, also an append,** until `refresh()`.
+  The place of a chunk can have another chunk of the same size by then. C reads whatever is there.
+- Without locking next to a program that writes all the time, opening and reading can often fail. Use `BLOSC_LOCKING=1`.
 - A kill during a single change leaves the old or the new version, or whole parts of a large change.
 - `end_updates` writes all changes at once; before that they are only known to the handle that makes them. C writes each of them.
+  If writing fails, those that were not written are undone, and the error is `Error::UpdatesLost`. Saving over the own frame before `end_updates` gives `Error::NotAllowed`.
 - `flush()` also works for sparse frames.
 - `b2nd_refresh` follows a new shape. If the chunk or block shape changed, it is an error.
 - Read-ahead threads read the data themselves, only when reads turn out to be slow. They also work on Windows and for sparse frames.
 - Errors that only closing a file would give are not seen. `flush()` finds them.
 
-What is missing is in the [README](../../README.md#current-limitations).
+### Not ported
+Functions of C that are missing are in the [README](../../README.md#current-limitations): own functions for files, tuners and threads, mapped files, and lazy chunks
+for functions that decompress a chunk. Of the changes in C since `22e744e0`, these are missing too:
+
+- Writing array slices without a buffer for each chunk, and touching new memory before threads fill it (`1aae9481`). Only its reads are ported, for several
+  threads. This is about speed.
+- Bitshuffle leaves out bit planes that are constant only as a whole, not up to the place where they change (`ccca6ad4`). This is about speed.
+- BloscLZ has portable code instead of that for ARM NEON (`9f72da1d`, `84eca99e`). Its speed on ARM was not measured.
+- The state of LZ4 is not used again, and the calling thread does no share of the work (`bd4f49c0`, `fd14eee7`). We measured both, and gains came with losses.
+- Trace messages, and plugins in shared libraries.
+- Not every test of C was ported. `commits.tsv` tells where a commit had tests that we left out.
 
 ## Changes of the API
 

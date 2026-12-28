@@ -406,7 +406,9 @@ The scheme of `372328d` stays: new files with new IDs, index replaced by rename,
 9. **Sparse directories** the same way.
 10. **Merge `LazySchunk`**, pins, `compact()`, and cost tests at 1 MB, 1 GB and 1 TB.
 
-Steps 1 to 9 are done, and `compact()` of step 10.
+Steps 1 to 9 are done, and `compact()`, pins and cost tests of step 10. `LazySchunk` is still a type of its own.
+Without locking, it refuses to read a contiguous frame after any change by another process of this crate, until `refresh()`: the header tells that there is another
+version, but not which chunks are the same.
 
 Steps 1-5 change no files on disk. After 7 the writing goal is reached, after 8 the memory goal.
 

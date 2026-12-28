@@ -133,23 +133,62 @@ writer.end_updates().unwrap();
 
 **Many small changes.** Each change writes the index of all chunks, which has megabytes for a million chunks. Between `begin_updates()` and `end_updates()`,
 changes are collected and the index is written once. The changes stay in memory until then, or until there are about 48 MB of new chunks. If writing fails, those
-that were not written yet are undone; the error is `Error::UpdatesLost`. With locking, others wait until the end.
+that were not written yet are undone. The error is `Error::UpdatesLost`, with the reason inside. With locking, others wait until the end. A schunk cannot be
+saved over its own file in between.
 
 **If the program is killed** during a change, the file has the old or the new version; changes with more than 48 MB of new compressed chunks are done in parts,
 each of which is complete. There is no such promise after a power failure, unless `flush()` was called after the last change.
 
-**Several programs.** Turn on locking if one program changes a file that others have open, in all of them: with `StdioParams { locking: true }`, or for all
+**Several programs.** **If one program writes all the time, set `BLOSC_LOCKING=1` in all of them.** Without locking, opening the file and reading much of it
+at once often give errors then, as the file changes in between. In general, turn on locking if one program changes a file that others have open, in all of them: with `StdioParams { locking: true }`, or for all
 files with the environment variable `BLOSC_LOCKING=1`. C-Blosc2 since 3.2.0 uses the same lock files, called `data.b2frame.b2lock`, or `.b2lock` in a sparse directory.
 
 - Locking is off by default, as in C-Blosc2, and only protects from programs that use it too.
-- Without it, a handle shows the version that it knows until `refresh()` or its next change. If a chunk was overwritten, reading it is an error.
-  If one of the programs uses C-Blosc2, it can also give wrong data without an error.
-- Next to a program that writes all the time, opening and reading without locking can fail often. Use `BLOSC_LOCKING=1` then, in all of them.
+- Without it, a `Schunk` or `B2ndArray` shows the version that it knows until `refresh()` or its next change. If a chunk was overwritten, reading it is an error.
+- Without it, a `LazySchunk` of a contiguous file gives `Error::Changed` for every chunk after any change by another program with this crate, also after an append.
+  `refresh()` goes on with the present version, see the example below.
+- Without it, changes by C-Blosc2 can go unnoticed, and reading can give wrong data without an error.
 - `lock()` gives a guard that keeps others out, to do several things as one.
 - There is no time limit for waiting. If a program needs the locks of several files, it should always take them in the same order.
 - Use the same path everywhere: programs that open a file through different links do not lock each other out.
 - C-Blosc2 does not support locking on NFS. On Linux it may work there; it was not tested.
 - WebAssembly has no locks.
+
+A reader that follows a growing file, with or without locking, refreshes and tries again:
+
+```rust
+use blosc2_pure_rs::compress::{CParams, DParams};
+use blosc2_pure_rs::schunk::Schunk;
+use blosc2_pure_rs::Error;
+
+let dir = tempfile::tempdir().unwrap();
+let path = dir.path().join("growing.b2frame");
+let mut writer = Schunk::new(CParams::default(), DParams::default());
+writer.append_buffer(&[1; 1000]).unwrap();
+writer.to_file(&path).unwrap();
+let mut reader = Schunk::open_lazy_frame(&path).unwrap();
+
+// In another program
+let mut writer = Schunk::open(&path).unwrap();
+writer.append_buffer(&[2; 1000]).unwrap();
+
+let mut next = 0;
+while next < 2 {
+    reader.refresh().unwrap();
+    while next < reader.nchunks() {
+        match reader.decompress_chunk(next) {
+            Ok(data) => {
+                assert_eq!(data, vec![next as u8 + 1; 1000]);
+                next += 1;
+            }
+            // The file has changed since `refresh()`
+            Err(Error::Changed(_)) => break,
+            Err(err) => panic!("{err}"),
+        }
+    }
+    // Wait a little here if there was nothing new
+}
+```
 
 **After `fork()`**, a child process can go on using this crate. It gets new threads, and has none of the locks of its parent.
 
