@@ -1,5 +1,5 @@
 //! Operations that must not unpack or copy the whole array, checked by the bytes
-//! they allocate. A single test, because the counter is for the whole process.
+//! they allocate.
 
 use blosc2_pure_rs::b2nd::*;
 use blosc2_pure_rs::compress::{CParams, DParams};
@@ -33,6 +33,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// Allocations are counted for the whole process.
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn allocated<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let before = ALLOCATED.load(Ordering::Relaxed);
     let result = f();
@@ -41,6 +44,7 @@ fn allocated<T>(f: impl FnOnce() -> T) -> (T, usize) {
 
 #[test]
 fn whole_arrays_are_not_unpacked_or_copied() {
+    let _alone = ALONE.lock();
     const SIDE: usize = 2048;
     let shape = vec![SIDE as i64; 2];
     let data: Vec<u8> = (0..SIDE * SIDE)
@@ -126,4 +130,60 @@ fn whole_arrays_are_not_unpacked_or_copied() {
     let (result, bytes) = allocated(|| array.schunk.chunk_offsets());
     assert!(bytes < 10_000, "chunk_offsets: {bytes}");
     assert_eq!(result, offsets);
+}
+
+/// Except for the index: a few numbers for each chunk are copied.
+#[test]
+fn edits_cost_what_they_change() {
+    let _alone = ALONE.lock();
+    const CHUNK: usize = 256;
+    const ROW: usize = 8 * CHUNK;
+    let cparams = CParams {
+        typesize: 1,
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut small = Vec::new();
+    for (chunk_rows, is_file) in [(20, false), (2000, false), (20, true), (2000, true)] {
+        let rows = (chunk_rows * CHUNK) as i64;
+        let (chunks, blocks) = (vec![CHUNK as i32; 2], vec![64; 2]);
+        let meta = B2ndMeta::with_default_dtype(vec![rows, ROW as i64], chunks, blocks, 1).unwrap();
+        let mut array = B2ndArray::full(meta, &[7], cparams.clone(), DParams::default()).unwrap();
+        if is_file {
+            let path = dir.path().join(chunk_rows.to_string());
+            array.save(&path).unwrap();
+            array = b2nd_open(path.to_str().unwrap()).unwrap();
+        }
+        let middle = rows / 2;
+        let noise: Vec<u8> = (0..CHUNK * ROW).map(|i| (i * i / 7) as u8).collect();
+        type Edit<'a> = &'a dyn Fn(&mut B2ndArray) -> Result<(), &'static str>;
+        let edits: [(&str, Edit<'_>); 7] = [
+            ("set_slice", &|array| {
+                array.set_slice(&[middle + 5, 9], &[middle + 105, 509], &noise[..50_000])
+            }),
+            ("append", &|array| {
+                array.append(0, &[CHUNK as i64, ROW as i64], &noise)
+            }),
+            ("insert", &|array| {
+                array.insert(0, middle, &[CHUNK as i64, ROW as i64], &noise)
+            }),
+            ("delete", &|array| array.delete(0, middle, CHUNK as i64)),
+            ("shrink", &|array| array.resize(vec![rows - 5, ROW as i64])),
+            ("grow", &|array| array.resize(vec![rows + 300, ROW as i64])),
+            ("grow in the middle", &|array| {
+                array.resize_with_start(vec![rows + 556, ROW as i64], Some(&[middle, 0]))
+            }),
+        ];
+        for (idx, (name, edit)) in edits.into_iter().enumerate() {
+            let (result, bytes) = allocated(|| edit(&mut array));
+            assert_eq!(result, Ok(()), "{name}");
+            if chunk_rows == 20 {
+                small.push(bytes);
+            } else {
+                let index = 8 * chunk_rows * 300;
+                let small = small[idx + 7 * usize::from(is_file)];
+                assert!(bytes < small + index, "{name}: {bytes}, not {small}");
+            }
+        }
+    }
 }

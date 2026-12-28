@@ -76,7 +76,7 @@ impl Schunk {
         &self,
         alloc: impl FnOnce(usize) -> Option<&'a mut [u8]>,
     ) -> std::io::Result<Option<&'a mut [u8]>> {
-        let mut write_into = |len: usize, write: &dyn Fn(&mut &mut [u8]) -> std::io::Result<()>| {
+        let write_into = |len: usize, write: &dyn Fn(&mut &mut [u8]) -> std::io::Result<()>| {
             let Some(buffer) = alloc(len) else {
                 return Ok(None);
             };

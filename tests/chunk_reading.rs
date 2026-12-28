@@ -1,13 +1,13 @@
 //! Reading chunks and parts of them, after these tests of C-Blosc2: test_dict_memcpyed.c,
 //! test_split_blocksize.c, test_getitem_bytes.c, test_getitem_ranges.c,
-//! test_special_value_cbytes_srcsize.c, test_vlblocks.c and test_prefilter_full_write.c.
+//! test_special_value_cbytes_srcsize.c, test_dict_lz4_content.c, test_vlblocks.c and test_prefilter_full_write.c.
 
 use blosc2_pure_rs::compress::{
     blosc1_decompress, blosc2_chunk_repeatval_with_cparams, blosc2_ctx_get_cparams,
     blosc2_getitem_bytes_ctx, blosc2_getitem_ctx_c, blosc2_set_prefilter_full_write,
     blosc2_vlblock_get_nbytes_ctx, blosc2_vldecompress_block_into_ctx, compress,
     decompress_with_dparams, decompress_with_threads, get_items, validate_chunk, vl_block_size,
-    vlcompress, CContext, CParams, DContext, DParams, PrefilterParams,
+    vlcompress, vldecompress, CContext, CParams, DContext, DParams, PrefilterParams,
 };
 use blosc2_pure_rs::constants::*;
 use blosc2_pure_rs::schunk::Schunk;
@@ -473,6 +473,47 @@ fn schunk_items_larger_than_a_header_typesize() {
             schunk.set_slice_items(498, 503, &new).unwrap();
             data[498 * typesize..503 * typesize].copy_from_slice(&new);
             assert!(schunk.get_slice_items(0, 2 * NITEMS).unwrap() == data);
+        }
+    }
+}
+
+/// From test_dict_lz4_content.c of C-Blosc2. Chunks with a wrong dictionary would still be
+/// unpacked right, because both sides use the same one.
+#[test]
+fn lz4_dictionaries_hold_the_start_of_the_data() {
+    const NBLOCKS: usize = 8;
+    const BLOCKSIZE: usize = 4096;
+    let input: Vec<u8> = (0..NBLOCKS * BLOCKSIZE).map(|i| (i % 251) as u8).collect();
+    for compcode in [BLOSC_LZ4, BLOSC_LZ4HC] {
+        let cparams = CParams {
+            compcode,
+            typesize: 1,
+            clevel: 5,
+            use_dict: true,
+            blocksize: BLOCKSIZE as i32,
+            splitmode: BLOSC_NEVER_SPLIT,
+            filters: [0; BLOSC2_MAX_FILTERS],
+            ..Default::default()
+        };
+        let mut blocks = Vec::new();
+        let mut rest = &input[..];
+        for i in 0..NBLOCKS {
+            let (block, after) = rest.split_at(BLOCKSIZE - 16 * i);
+            blocks.push(block);
+            rest = after;
+        }
+        let vl = vlcompress(&blocks, &cparams).unwrap();
+        let regular = compress(&input, &cparams).unwrap();
+        assert!(decompress_with_threads(&regular, 1).unwrap() == input);
+        assert!(vldecompress(&vl).unwrap() == blocks);
+        let total = input.len() - rest.len();
+        for (chunk, total) in [(regular, input.len()), (vl, total)] {
+            assert_ne!(chunk[BLOSC2_CHUNK_BLOSC2_FLAGS] & BLOSC2_USEDICT, 0);
+            let size_at = BLOSC_EXTENDED_HEADER_LENGTH + 4 * NBLOCKS;
+            let (size, dict) = chunk[size_at..].split_at(4);
+            let size = u32::from_le_bytes(size.try_into().unwrap()) as usize;
+            assert_eq!(size, total / 20);
+            assert!(dict[..size] == input[..size]);
         }
     }
 }
