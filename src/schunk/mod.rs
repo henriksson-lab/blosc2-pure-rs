@@ -81,6 +81,7 @@ pub use self::lazy::{LazyChunkRef, LazySchunk, SchunkLazyChunkAccessor};
 use self::locks::*;
 pub use self::metalayers::Metalayer;
 use self::metalayers::*;
+pub use self::new_schunk::Storage;
 pub(crate) use self::new_schunk::*;
 pub use self::on_disk::*;
 use self::read::*;
@@ -353,6 +354,26 @@ impl Schunk {
         dparams: DParams,
     ) -> Result<Self, Error> {
         self.copy_with_b2nd_metadata(cparams, dparams, None, None)
+    }
+
+    /// [`Self::copy_schunk_with_params`] into a file, if there is one.
+    fn copy_to(
+        &self,
+        cparams: CParams,
+        dparams: DParams,
+        file: Option<NewFile<'_>>,
+    ) -> Result<Self, Error> {
+        let present = self.present()?;
+        let schunk = present.get(self);
+        if schunk.chunksize == 0 || schunk.variable_chunks || schunk.has_vlblocks() {
+            // Chunks of different sizes cannot be written one by one.
+            let copy = schunk.copy_with_b2nd_metadata(cparams, dparams, None, None)?;
+            return match file {
+                Some(file) => file.save(copy),
+                None => Ok(copy),
+            };
+        }
+        schunk.copy_with_b2nd_metadata(cparams, dparams, None, file)
     }
 
     pub(crate) fn copy_with_b2nd_metadata(

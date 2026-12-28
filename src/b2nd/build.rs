@@ -424,6 +424,7 @@ mod tests {
                 B2ndStorage {
                     contiguous,
                     urlpath: Some(path.clone()),
+                    params: StdioParams::default(),
                 },
             )
             .unwrap();

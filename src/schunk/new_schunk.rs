@@ -2,13 +2,59 @@
 
 use super::*;
 
+/// How the frame of a new super-chunk is stored on disk, see [`Schunk::create`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Storage {
+    /// One file, instead of a directory with a file for each chunk.
+    pub contiguous: bool,
+    pub params: StdioParams,
+}
+
+impl Storage {
+    pub(crate) fn kind(self) -> FrameStorage {
+        match self.contiguous {
+            true => FrameStorage::Contiguous,
+            false => FrameStorage::Sparse,
+        }
+    }
+}
+
 /// Where a new schunk goes if it is not in memory.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NewFile<'a> {
-    /// There must be nothing yet.
-    pub(crate) path: &'a Path,
-    pub(crate) storage: FrameStorage,
+    path: &'a Path,
+    storage: Storage,
 }
+
+impl<'a> NewFile<'a> {
+    /// `path` is a normalized one. There must be nothing yet.
+    pub(crate) fn new(path: &'a Path, storage: Storage) -> Result<Self, Error> {
+        match path.exists() {
+            true => Err(DESTINATION_EXISTS),
+            false => Ok(Self { path, storage }),
+        }
+    }
+
+    /// Write a schunk that is in memory, and go on with the file.
+    pub(crate) fn save(self, schunk: Schunk) -> Result<Schunk, Error> {
+        match self.storage.contiguous {
+            true => schunk.write_contiguous_frame_path(self.path).map(|_| ())?,
+            false => schunk.write_sparse_frame_dir(self.path)?,
+        }
+        self.open(schunk)
+    }
+
+    /// The file, with the parameters that `schunk` was made with, like in C.
+    fn open(self, schunk: Schunk) -> Result<Schunk, Error> {
+        let mut opened = Schunk::open_with(self.path, 0, self.storage.params)?;
+        opened.cparams = schunk.cparams;
+        opened.dparams = schunk.dparams;
+        Ok(opened)
+    }
+}
+
+pub(crate) const DESTINATION_EXISTS: Error =
+    Error::CannotWrite("There already is something at the path of the new frame");
 
 /// Takes the chunks of a new schunk. With a file, no chunk stays in memory, and the file is
 /// at its place only after [`Self::finish`].
@@ -36,7 +82,7 @@ impl<'a> SchunkBuilder<'a> {
             None => None,
             Some(file) => {
                 validate_info(&schunk.frame_info())?;
-                let stream = match file.storage {
+                let stream = match file.storage.kind() {
                     FrameStorage::Contiguous => {
                         let (staging, output) = ContiguousFrameStagingFile::create(file.path)?;
                         let output = BufWriter::new(output);
@@ -89,11 +135,35 @@ impl<'a> SchunkBuilder<'a> {
             }
             FrameStream::Sparse(stream) => stream.finish()?,
         }
-        let mut opened = Schunk::open_frame_at(file.path, 0)?;
-        // Like in C, it keeps working with the parameters that it was made with.
-        opened.cparams = self.schunk.cparams;
-        opened.dparams = self.schunk.dparams;
-        Ok(opened)
+        file.open(self.schunk)
+    }
+}
+
+impl Schunk {
+    /// Make a super-chunk without chunks in a new file or directory. Everything that is added
+    /// to it is written there at once, see [`Self::open`]. There must be nothing at `path` yet.
+    ///
+    /// ```
+    /// use blosc2_pure_rs::schunk::{Schunk, StdioParams, Storage};
+    /// use blosc2_pure_rs::compress::{CParams, DParams};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let path = dir.path().join("data.b2frame");
+    /// let storage = Storage { contiguous: true, params: StdioParams::default() };
+    /// let mut schunk = Schunk::create(&path, CParams::default(), DParams::default(), storage)?;
+    /// schunk.append_buffer(b"some data")?;
+    /// assert_eq!(Schunk::open_frame_at(&path, 0)?.decompress_all()?, b"some data");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn create(
+        path: impl AsRef<Path>,
+        cparams: CParams,
+        dparams: DParams,
+        storage: Storage,
+    ) -> Result<Self, Error> {
+        let path = normalized_path(path.as_ref());
+        let file = NewFile::new(path.as_ref(), storage)?;
+        SchunkBuilder::new(Schunk::new(cparams, dparams), Some(file))?.finish()
     }
 }
 

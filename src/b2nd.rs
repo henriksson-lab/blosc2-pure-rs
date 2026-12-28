@@ -37,7 +37,7 @@ use crate::filters::filter_can_be_lossy;
 use crate::header::ChunkHeader;
 use crate::schunk::{
     blosc2_schunk_to_buffer, ChunkBytes, Compacted, FrameStorage, Schunk, SchunkBuilder,
-    StdioParams,
+    StdioParams, Storage, DESTINATION_EXISTS,
 };
 use crate::utils::normalized_path;
 use build::{build_array, schunk_for_array, NewFile, Part, StoredChunks};
@@ -76,13 +76,15 @@ pub struct B2ndContext {
     pub storage: Option<B2ndStorage>,
 }
 
-/// Rust model for the storage fields of C-Blosc2's `blosc2_storage`.
+/// The fields of C's `blosc2_storage` that tell where a new array or super-chunk is stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct B2ndStorage {
     /// `true` writes/marks contiguous frames; `false` writes/marks sparse frames.
     pub contiguous: bool,
-    /// Optional file or directory target for context-created arrays.
+    /// The new file or directory. Without one it is in memory.
     pub urlpath: Option<PathBuf>,
+    /// For the file, `io` in C.
+    pub params: StdioParams,
 }
 
 impl B2ndStorage {
@@ -90,7 +92,7 @@ impl B2ndStorage {
     pub fn in_memory(contiguous: bool) -> Self {
         Self {
             contiguous,
-            urlpath: None,
+            ..Self::default()
         }
     }
 
@@ -99,6 +101,7 @@ impl B2ndStorage {
         Self {
             contiguous: true,
             urlpath: Some(path.into()),
+            ..Self::default()
         }
     }
 
@@ -107,6 +110,14 @@ impl B2ndStorage {
         Self {
             contiguous: false,
             urlpath: Some(path.into()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn storage(&self) -> Storage {
+        Storage {
+            contiguous: self.contiguous,
+            params: self.params,
         }
     }
 }
@@ -2260,24 +2271,15 @@ fn b2nd_ctx_build_to_c(
     build: impl FnOnce(Option<NewFile<'_>>) -> Result<B2ndArray, Error>,
 ) -> (i32, Option<B2ndArray>) {
     let storage = ctx.storage.as_ref();
-    let target = storage.and_then(|storage| Some((storage.contiguous, storage.urlpath.as_ref()?)));
+    let target = storage.and_then(|storage| Some((storage.storage(), storage.urlpath.as_ref()?)));
     // Without items there are no chunks for a file.
     let target = target.filter(|_| !ctx.meta.shape.contains(&0));
-    let Some((contiguous, path)) = target else {
+    let Some((storage, path)) = target else {
         return b2nd_ctx_array_result_to_c(ctx, build(None));
     };
     let path = normalized_path(path.as_path());
-    if path.as_ref().exists() {
-        return (b2nd_array_error_code(DESTINATION_EXISTS), None);
-    }
-    let file = NewFile {
-        path: path.as_ref(),
-        storage: match contiguous {
-            true => FrameStorage::Contiguous,
-            false => FrameStorage::Sparse,
-        },
-    };
-    match build(Some(file)) {
+    let array = NewFile::new(path.as_ref(), storage).and_then(|file| build(Some(file)));
+    match array {
         Ok(array) => (BLOSC2_ERROR_SUCCESS, Some(array)),
         Err(err) => (b2nd_array_error_code(err), None),
     }
@@ -2304,35 +2306,18 @@ fn b2nd_get_slice_array_with_meta_c(
     array.slice_with_meta_and_metalayers(start, stop, meta, cparams, dparams, metalayers)
 }
 
-const DESTINATION_EXISTS: Error = Error::CannotWrite("B2ND destination already exists");
-
 fn finish_ctx_array_storage(ctx: &B2ndContext, mut array: B2ndArray) -> Result<B2ndArray, Error> {
     let Some(storage) = &ctx.storage else {
         return Ok(array);
     };
-    array.schunk.set_storage(if storage.contiguous {
-        FrameStorage::Contiguous
-    } else {
-        FrameStorage::Sparse
-    });
+    array.schunk.set_storage(storage.storage().kind());
     let Some(urlpath) = &storage.urlpath else {
         return Ok(array);
     };
-
     let path = normalized_path(urlpath.as_path());
-    if path.as_ref().exists() {
-        return Err(DESTINATION_EXISTS);
-    }
-    if storage.contiguous {
-        array.schunk.write_contiguous_frame_path(path.as_ref())?;
-    } else {
-        array.save_sframe(path.as_ref())?;
-    }
-    let mut opened = B2ndArray::open(path.as_ref())?;
-    // Like in C, the array keeps working with the parameters of the context.
-    opened.schunk.cparams = array.schunk.cparams;
-    opened.schunk.dparams = array.schunk.dparams;
-    Ok(opened)
+    let file = NewFile::new(path.as_ref(), storage.storage())?;
+    array.schunk = file.save(array.schunk)?;
+    Ok(array)
 }
 
 fn b2nd_expand_dims_view_c(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray, Error> {

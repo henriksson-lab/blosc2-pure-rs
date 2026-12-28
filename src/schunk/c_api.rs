@@ -1,6 +1,7 @@
 //! Functions with the names and return codes of C.
 
 use super::*;
+use crate::b2nd::B2ndStorage;
 
 /// C-name adapter for [`Schunk::append_chunk_c`].
 ///
@@ -40,18 +41,33 @@ pub fn blosc2_schunk_append_chunk_c(
     blosc2_schunk_append_chunk(schunk, chunk, copy)
 }
 
-/// C-style constructor using defaults for omitted parameter blocks.
+/// A super-chunk without chunks, in memory or in a new file. The parameters are the fields of
+/// C's `blosc2_storage`; what is `None` has its default. See [`Schunk::create`].
+pub fn blosc2_schunk_new(
+    cparams: Option<CParams>,
+    dparams: Option<DParams>,
+    storage: Option<&B2ndStorage>,
+) -> Result<Schunk, Error> {
+    let (cparams, dparams) = (cparams.unwrap_or_default(), dparams.unwrap_or_default());
+    let storage = storage.cloned().unwrap_or_default();
+    if let Some(path) = &storage.urlpath {
+        return Schunk::create(path, cparams, dparams, storage.storage());
+    }
+    let mut schunk = Schunk::new(cparams, dparams);
+    schunk.set_storage(storage.storage().kind());
+    Ok(schunk)
+}
+
+/// [`blosc2_schunk_new`] with a status code.
 pub fn blosc2_schunk_new_c(
     cparams: Option<CParams>,
     dparams: Option<DParams>,
+    storage: Option<&B2ndStorage>,
 ) -> (i32, Option<Schunk>) {
-    (
-        BLOSC2_ERROR_SUCCESS,
-        Some(Schunk::new(
-            cparams.unwrap_or_default(),
-            dparams.unwrap_or_default(),
-        )),
-    )
+    match blosc2_schunk_new(cparams, dparams, storage) {
+        Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
+        Err(err) => (schunk_error_code(err), None),
+    }
 }
 
 /// Nullable lifecycle adapter for C API parity.
@@ -340,27 +356,41 @@ pub fn blosc2_schunk_append_file(schunk: &Schunk, path: impl AsRef<Path>) -> i64
     }
 }
 
-/// C-name adapter for [`Schunk::copy_schunk_with_params`].
+/// Copy a super-chunk to memory or to a new file. The parameters are the fields of C's
+/// `blosc2_storage`. Without `cparams` or `dparams` the copy has those of `schunk`.
 pub fn blosc2_schunk_copy(
     schunk: &Schunk,
     cparams: Option<CParams>,
     dparams: Option<DParams>,
+    storage: Option<&B2ndStorage>,
 ) -> Result<Schunk, Error> {
-    match (cparams, dparams) {
-        (Some(cparams), Some(dparams)) => schunk.copy_schunk_with_params(cparams, dparams),
-        (Some(cparams), None) => schunk.copy_schunk_with_params(cparams, schunk.dparams.clone()),
-        (None, Some(dparams)) => schunk.copy_schunk_with_params(schunk.cparams.clone(), dparams),
-        (None, None) => schunk.copy_schunk(),
+    let storage = storage.cloned().unwrap_or_default();
+    let path = storage.urlpath.as_ref().map(|path| normalized_path(path));
+    let file = path
+        .as_ref()
+        .map(|path| NewFile::new(path.as_ref(), storage.storage()));
+    let mut copy = match (cparams, dparams, file.transpose()?) {
+        (None, None, None) => schunk.copy_schunk()?,
+        (cparams, dparams, file) => {
+            let cparams = cparams.unwrap_or_else(|| schunk.cparams.clone());
+            let dparams = dparams.unwrap_or_else(|| schunk.dparams.clone());
+            schunk.copy_to(cparams, dparams, file)?
+        }
+    };
+    if storage.urlpath.is_none() {
+        copy.set_storage(storage.storage().kind());
     }
+    Ok(copy)
 }
 
-/// C-style status adapter for [`blosc2_schunk_copy`].
+/// [`blosc2_schunk_copy`] with a status code.
 pub fn blosc2_schunk_copy_c(
     schunk: &Schunk,
     cparams: Option<CParams>,
     dparams: Option<DParams>,
+    storage: Option<&B2ndStorage>,
 ) -> (i32, Option<Schunk>) {
-    match blosc2_schunk_copy(schunk, cparams, dparams) {
+    match blosc2_schunk_copy(schunk, cparams, dparams, storage) {
         Ok(copy) => (BLOSC2_ERROR_SUCCESS, Some(copy)),
         Err(err) => (schunk_error_code(err), None),
     }
@@ -1344,7 +1374,7 @@ mod tests {
         let mut schunk = Schunk::new(cparams.clone(), DParams::default());
         schunk.append_buffer(b"chunk-zero").unwrap();
         schunk.append_buffer(b"chunk-one").unwrap();
-        let (new_rc, new_schunk) = blosc2_schunk_new_c(None, None);
+        let (new_rc, new_schunk) = blosc2_schunk_new_c(None, None, None);
         assert_eq!(new_rc, BLOSC2_ERROR_SUCCESS);
         assert_eq!(new_schunk.unwrap().nchunks(), 0);
         assert_eq!(blosc2_schunk_free_c(None), BLOSC2_ERROR_SUCCESS);
@@ -1394,12 +1424,12 @@ mod tests {
             .0 < 0
         );
 
-        let copied = blosc2_schunk_copy(&restored, None, None).unwrap();
+        let copied = blosc2_schunk_copy(&restored, None, None, None).unwrap();
         assert_eq!(
             copied.decompress_all().unwrap(),
             restored.decompress_all().unwrap()
         );
-        let (copy_rc, copy_c) = blosc2_schunk_copy_c(&restored, None, None);
+        let (copy_rc, copy_c) = blosc2_schunk_copy_c(&restored, None, None, None);
         assert_eq!(copy_rc, BLOSC2_ERROR_SUCCESS);
         assert_eq!(
             copy_c.unwrap().decompress_all().unwrap(),
