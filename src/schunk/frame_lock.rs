@@ -81,10 +81,10 @@ impl StdioParams {
 /// Use this to do several things without others in between:
 ///
 /// ```no_run
-/// use blosc2_pure_rs::schunk::{LockableSchunk, Schunk, StdioParams};
+/// use blosc2_pure_rs::schunk::{Schunk, StdioParams};
 ///
 /// let mut schunk = Schunk::open_with("data.b2frame", 0, StdioParams { locking: true })?;
-/// let guard = schunk.frame_lock().map(|lock| lock.exclusive()).transpose()?;
+/// let guard = schunk.lock()?;
 /// schunk.refresh()?;
 /// let nchunks = schunk.nchunks();
 /// schunk.insert_buffer(nchunks / 2, &[1, 2, 3])?;

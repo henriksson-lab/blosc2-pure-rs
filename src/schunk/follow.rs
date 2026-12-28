@@ -278,12 +278,30 @@ impl LazySchunk {
     }
 }
 
-/// A super-chunk that may have a frame which can be locked, see [`FrameLock`].
+/// What the functions with C names for locks take: super-chunks and arrays, which may have a
+/// frame that can be locked. They all have `lock()` and `refresh()` themselves, too.
 pub trait LockableSchunk {
     /// The lock of this handle, or `None` if it has no frame on disk or locking is off.
     fn frame_lock(&self) -> Option<&Arc<FrameLock>>;
     /// Take over what others have changed in the frame. Tells whether there was anything.
     fn refresh_frame(&mut self) -> Result<bool, Error>;
+}
+
+/// For the `lock()` of all of them.
+pub(crate) fn exclusive_lock(
+    schunk: &impl LockableSchunk,
+) -> Result<Option<FrameLockGuard>, Error> {
+    let guard = schunk.frame_lock().map(|lock| lock.exclusive());
+    guard.transpose().map_err(Error::lock)
+}
+
+impl LazySchunk {
+    /// Keep others that use the lock from changing or reading the frame until the guard is
+    /// dropped, to do several things as one, see [`FrameLock`]. Waits until nobody else uses
+    /// the frame. `None` if locking is off or there is no frame on disk.
+    pub fn lock(&self) -> Result<Option<FrameLockGuard>, Error> {
+        exclusive_lock(self)
+    }
 }
 
 impl LockableSchunk for LazySchunk {

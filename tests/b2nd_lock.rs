@@ -80,11 +80,11 @@ fn child() {
         }
         "shrink" => {
             for _ in 0..30 {
-                assert_eq!(blosc2_schunk_lock(&array.schunk), 0);
+                assert_eq!(blosc2_schunk_lock(&array), 0);
                 assert!(b2nd_refresh(&mut array) >= 0);
                 let len = array.shape()[0];
                 array.resize(vec![len - len.min(7)]).unwrap();
-                blosc2_schunk_unlock(&array.schunk);
+                blosc2_schunk_unlock(&array);
             }
         }
         "fill" => {
@@ -96,8 +96,7 @@ fn child() {
         "rows" => {
             // Every row says how many there are, as soon as somebody else can see it.
             for rows in (1..60).chain((5..60).rev()) {
-                let lock = array.schunk.frame_lock().unwrap().clone();
-                let _guard = lock.exclusive().unwrap();
+                let _guard = array.lock().unwrap();
                 array.resize(vec![rows, 20]).unwrap();
                 let data = bytes(rows as i32, rows as usize * 20);
                 array.set_slice(&[0, 0], &[rows, 20], &data).unwrap();

@@ -70,6 +70,7 @@ use self::change::*;
 use self::chunk_checks::*;
 use self::commit::*;
 use self::contents::*;
+pub(crate) use self::follow::exclusive_lock;
 pub use self::follow::LockableSchunk;
 pub use self::frame_file::Compacted;
 pub(crate) use self::frame_lock::sidecar_path;

@@ -256,7 +256,7 @@ pub fn blosc2_schunk_open_offset_udio(
 
 /// Take the exclusive lock of the frame and hold it for several operations, which then are
 /// one for others that use the lock. Can be nested. Does nothing if locking is off.
-/// [`FrameLock::exclusive`] is the same with a guard.
+/// [`Schunk::lock`] is the same with a guard.
 pub fn blosc2_schunk_lock<S: LockableSchunk + ?Sized>(schunk: &S) -> i32 {
     match schunk.frame_lock().map(|lock| lock.acquire(true)) {
         Some(Err(_)) => BLOSC2_ERROR_LOCK,

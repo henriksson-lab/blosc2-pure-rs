@@ -6,7 +6,7 @@
 
 use blosc2_pure_rs::compress::{self, CParams, DParams};
 use blosc2_pure_rs::schunk::frame_file::{Edit, FrameFile};
-use blosc2_pure_rs::schunk::{FrameLock, LazySchunk, LockableSchunk, Schunk, StdioParams};
+use blosc2_pure_rs::schunk::{FrameLock, LazySchunk, Schunk, StdioParams};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -123,7 +123,7 @@ fn is_sparse(path: &Path) -> bool {
 pub fn rewrite(path: &Path, frame: &mut Option<FrameFile>, tag: u32) {
     if is_sparse(path) || tag & 1 == 0 {
         let mut schunk = Schunk::open_with(path, 0, LOCKING).unwrap();
-        let _guard = schunk.frame_lock().unwrap().exclusive().unwrap();
+        let _guard = schunk.lock().unwrap();
         schunk.refresh().unwrap();
         for idx in 0..NCHUNKS {
             schunk
@@ -148,7 +148,7 @@ pub fn rewrite(path: &Path, frame: &mut Option<FrameFile>, tag: u32) {
 pub fn append(path: &Path, frame: &mut Option<FrameFile>, tag: u32, at_start: bool) {
     if is_sparse(path) || tag & 1 == 0 {
         let mut schunk = Schunk::open_with(path, 0, LOCKING).unwrap();
-        let _guard = schunk.frame_lock().unwrap().exclusive().unwrap();
+        let _guard = schunk.lock().unwrap();
         schunk.refresh().unwrap();
         let nchunk = if at_start { 0 } else { schunk.nchunks() };
         schunk.insert_buffer(nchunk, &data(tag, 0)).unwrap();

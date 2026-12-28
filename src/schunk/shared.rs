@@ -636,6 +636,15 @@ impl Schunk {
     }
 }
 
+impl Schunk {
+    /// Keep others that use the lock from changing or reading the frame until the guard is
+    /// dropped, to do several things as one, see [`FrameLock`]. Waits until nobody else uses
+    /// the frame. `None` if locking is off or there is no frame on disk.
+    pub fn lock(&self) -> Result<Option<FrameLockGuard>, Error> {
+        exclusive_lock(self)
+    }
+}
+
 impl LockableSchunk for Schunk {
     fn frame_lock(&self) -> Option<&Arc<FrameLock>> {
         self.frame_on_disk()?.lock.as_ref()

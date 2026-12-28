@@ -36,14 +36,15 @@ use crate::error::Error;
 use crate::filters::filter_can_be_lossy;
 use crate::header::ChunkHeader;
 use crate::schunk::{
-    blosc2_schunk_to_buffer, ChunkBytes, Compacted, FrameStorage, Schunk, SchunkBuilder,
-    StdioParams, Storage, DESTINATION_EXISTS,
+    blosc2_schunk_to_buffer, ChunkBytes, Compacted, FrameLock, FrameLockGuard, FrameStorage,
+    LockableSchunk, Schunk, SchunkBuilder, StdioParams, Storage, DESTINATION_EXISTS,
 };
 use crate::utils::normalized_path;
 use build::{build_array, schunk_for_array, NewFile, Part, StoredChunks};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Name of the fixed-size metalayer that carries the b2nd shape descriptor.
 pub const B2ND_METALAYER_NAME: &str = "b2nd";
@@ -119,6 +120,16 @@ impl B2ndStorage {
             contiguous: self.contiguous,
             params: self.params,
         }
+    }
+}
+
+impl LockableSchunk for B2ndArray {
+    fn frame_lock(&self) -> Option<&Arc<FrameLock>> {
+        self.schunk.frame_lock()
+    }
+
+    fn refresh_frame(&mut self) -> Result<bool, Error> {
+        self.refresh()
     }
 }
 
@@ -4484,6 +4495,12 @@ impl B2ndArray {
         let refreshed = self.schunk.refresh();
         self.follow_schunk(seen)?;
         refreshed
+    }
+
+    /// Keep others from changing or reading the array until the guard is dropped, see
+    /// [`Schunk::lock`].
+    pub fn lock(&self) -> Result<Option<FrameLockGuard>, Error> {
+        self.schunk.lock()
     }
 
     /// Collect many small changes, such as [`Self::set_slice`] and [`Self::resize`], and

@@ -7,7 +7,7 @@
 mod frame_lock_util;
 
 use blosc2_pure_rs::schunk::frame_file::{Edit, FrameError, FrameFile};
-use blosc2_pure_rs::schunk::{FrameLock, LazySchunk, LockableSchunk, Schunk, StdioParams};
+use blosc2_pure_rs::schunk::{FrameLock, LazySchunk, Schunk, StdioParams};
 use blosc2_pure_rs::{
     blosc2_remove_urlpath, blosc2_schunk_lock, blosc2_schunk_open, blosc2_schunk_refresh,
     blosc2_schunk_unlock, constants::BLOSC2_ERROR_LOCK,
@@ -176,8 +176,7 @@ fn no_change_is_lost_if_index_files_look_the_same() {
 fn count_up(path: &Path, changes: u32) {
     let mut schunk = Schunk::open_with(path, 0, LOCKING).unwrap();
     for _ in 0..changes {
-        let lock = schunk.frame_lock().unwrap().clone();
-        let _guard = lock.exclusive().unwrap();
+        let _guard = schunk.lock().unwrap();
         schunk.refresh().unwrap();
         let (count, _) = tag_of(&schunk.decompress_chunk(0).unwrap());
         schunk.update_buffer(0, &data(count + 1, 0)).unwrap();
