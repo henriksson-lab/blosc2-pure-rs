@@ -160,3 +160,76 @@ impl Schunk {
         Arc::ptr_eq(&self.backing, &other.backing)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frame_file::FAIL_AFTER_FIRST_CHUNK;
+
+    const CHUNK: usize = 1 << 16;
+
+    /// Data that cannot be compressed.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        };
+        (0..len).map(|_| next()).collect()
+    }
+
+    fn open_new(path: &Path, data: &[u8]) -> Schunk {
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        for chunk in data.chunks(CHUNK) {
+            schunk.append_buffer(chunk).unwrap();
+        }
+        schunk.write_contiguous_frame_path(path).unwrap();
+        Schunk::open(path.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_large_change_needs_room_for_a_few_parts_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let mut schunk = open_new(&path, &noise(1, 100 * CHUNK));
+        let size = std::fs::metadata(&path).unwrap().len();
+        PART_BYTES_FOR_TEST.set(Some(4 * CHUNK));
+        for seed in 2..5 {
+            let new = noise(seed, 100 * CHUNK);
+            schunk.set_slice(0, &new).unwrap();
+            let grown = std::fs::metadata(&path).unwrap().len();
+            assert!(grown < size + 12 * CHUNK as u64, "{size} {grown}");
+            assert!(schunk.get_slice(0, new.len()).unwrap() == new);
+        }
+        PART_BYTES_FOR_TEST.set(None);
+    }
+
+    #[test]
+    fn after_a_change_that_stopped_half_way_the_schunk_is_as_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let old = noise(1, 3 * CHUNK);
+        let mut schunk = open_new(&path, &old);
+        let new = noise(2, 3 * CHUNK);
+        FAIL_AFTER_FIRST_CHUNK.set(true);
+        assert_eq!(schunk.set_slice(0, &new), Err(PARTLY_WRITTEN));
+        let expected = [&new[..CHUNK], &old[CHUNK..]].concat();
+        let is_as_expected = |schunk: &Schunk| schunk.get_slice(0, old.len()).unwrap() == expected;
+        assert!(is_as_expected(&schunk));
+        assert!(is_as_expected(
+            &Schunk::open(path.to_str().unwrap()).unwrap()
+        ));
+
+        // The handle goes on from there.
+        schunk.append_buffer(&old[..CHUNK]).unwrap();
+        assert!(is_as_expected(&schunk));
+        schunk.set_slice(0, &new).unwrap();
+        let saved = Schunk::open(path.to_str().unwrap()).unwrap();
+        for schunk in [&schunk, &saved] {
+            assert_eq!(schunk.nchunks(), 4);
+            assert!(schunk.get_slice(0, new.len()).unwrap() == new);
+        }
+    }
+}

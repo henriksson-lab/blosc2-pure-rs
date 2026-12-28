@@ -56,6 +56,8 @@ mod version;
 
 pub use plan::{trailer_with, Edit, MetadataEdit};
 pub use storage::{DiskFile, FileKey, Replaced, Storage};
+#[cfg(test)]
+pub(super) use store::FAIL_AFTER_FIRST_CHUNK;
 pub(super) use store::{edit_of, FrameStore};
 pub(super) use version::{Mark, VersionPin};
 pub use version::{Snapshot, Version};

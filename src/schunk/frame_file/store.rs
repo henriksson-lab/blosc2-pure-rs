@@ -89,6 +89,15 @@ impl FrameStore {
         }
         let header = frame::build_header(&change.info, 0);
         let trailer = frame::build_trailer(&change.info);
+        #[cfg(test)]
+        if FAIL_AFTER_FIRST_CHUNK.take() {
+            frame.commit(&Edit {
+                replaced: edit.replaced[..1].to_vec(),
+                ..Edit::default()
+            })?;
+            let error = Box::new(FrameError::NoRoom);
+            return Err(FrameError::Unfinished { done: 1, error });
+        }
         frame.commit_to(edit, Some(&(header, trailer)))?;
         Ok(frame.snapshot())
     }
@@ -98,6 +107,13 @@ impl FrameStore {
         // The next edit does it otherwise.
         let _ = lock(&self.frame).trim();
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The next change stops after the first replaced chunk, like after a failed part.
+    pub(in crate::schunk) static FAIL_AFTER_FIRST_CHUNK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// The chunks of `change` for [`FrameStore::change`].
