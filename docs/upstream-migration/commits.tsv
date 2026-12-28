@@ -52,9 +52,9 @@ M1	6f90eb80	2026-04-22	tests	Add test for unknown codec in blosc2_compcode_to_co
 M1	aad930c9	2026-04-21	check	Properly check the cframe argument		schunk.c	had it: tests/frame_checks.rs damaged_headers_and_trailers
 M1	4bc5ec8b	2026-04-22	check	Apply suggestion from @Copilot	follow-up of aad930c9	schunk.c	combined with aad930c9
 M1	19cfea72	2026-04-22	tests	Add test for correct check of the magic_number for cframe			had it: tests/frame_checks.rs damaged_headers_and_trailers
-M1	fa23b467	2026-04-22	merge	Merge branch 'main' into 699		blosc2-stdio.c blosc2-stdio.h blosc2.c schunk.c	skipped: merge, content is in its parents
+M1	fa23b467	2026-04-22	merge	Merge branch 'main' into 699		blosc2-stdio.c blosc2-stdio.h blosc2.c schunk.c	skipped: merge
 M1	59830bd3	2026-04-22	tests	Fix collisions with main			had it: tests/frame_checks.rs damaged_headers_and_trailers
-M1	4cdf1ad3	2026-04-22	merge	Merge branch '699'		schunk.c	skipped: merge, content is in its parents
+M1	4cdf1ad3	2026-04-22	merge	Merge branch '699'		schunk.c	skipped: merge
 M1	e3fd6111	2026-04-22	check	Harden frame open-path offsets validation and add malformed-offset open test		frame.c schunk.c	had it: tests/frame_checks.rs damaged_chunk_offsets
 M1	f26cb450	2026-04-22	check	updated	follow-up of e3fd6111	frame.c	had it: tests/frame_checks.rs damaged_chunk_offsets
 M1	973c08f5	2026-04-22	check	Make frame_to_schunk cleanup consistent on error		frame.c	skipped: C memory management on errors
@@ -78,8 +78,8 @@ M1	c076d6ce	2026-04-22	n/a	Some compiler warnings fixed		b2nd.c frame.c	skipped:
 M1	c7573841	2026-04-22	tests	Some compiler warnings fixed (II)			skipped: compiler warnings in tests
 M1	814ccc66	2026-04-22	tests	Some compiler warnings fixed (III)			skipped: compiler warnings in tests
 M1	6f05258e	2026-04-22	docs/build	header_size -> header_len and frame_size -> frame_len. Fixes #746.			skipped: documentation or build of C
-M1	fac9c5a4	2026-04-22	release	Getting ready for release 3.0.0.rc2		blosc2.h	skipped: release, only the version numbers
-M1	b8b27bdc	2026-04-22	release	Post 3.0.0.rc2 release actions done		blosc2.h	skipped: release, only the version numbers
+M1	fac9c5a4	2026-04-22	release	Getting ready for release 3.0.0.rc2		blosc2.h	skipped: release
+M1	b8b27bdc	2026-04-22	release	Post 3.0.0.rc2 release actions done		blosc2.h	skipped: release
 M1	56b9bc5a	2026-04-22	docs/build	Add diagrams for the new shared thread pool architecture			skipped: documentation or build of C
 M1	ede15dde	2026-04-23	n/a	Fix typos	follow-up of a5320553	blosc2.c	skipped: n/a confirmed, name of a function
 M1	9fa13e1c	2026-04-24	check	overflow in VL-block size accumulation causing OOB write		blosc2.c	had it: tests/decode_robustness.rs vl_blocks_larger_than_the_chunk_are_refused
@@ -95,15 +95,15 @@ M1	caccfd81	2026-04-27	n/a	updated	follow-up of 4e761d74	blosc2.c	combined with 
 M1	69646127	2026-04-28	n/a	updated	follow-up of 4e761d74	blosc2.c	combined with 4e761d74
 M1	e98b6fc6	2026-04-28	n/a	updated	follow-up of 4e761d74	blosc2.c	combined with 4e761d74
 M1	96cf6006	2026-04-28	tests	updated			skipped: test of the locks of C, not ported
-M1	917ec73d	2026-04-28	release	Getting ready for release 3.0.0		blosc2.h	ported: removes BLOSC2_MAX_DIM; the rest are version numbers
-M1	8440a3e3	2026-04-28	release	Post 3.0.0 release actions done		blosc2.h	skipped: release, only the version numbers
+M1	917ec73d	2026-04-28	release	Getting ready for release 3.0.0		blosc2.h	skipped: release
+M1	8440a3e3	2026-04-28	release	Post 3.0.0 release actions done		blosc2.h	skipped: release
 M1	e0802374	2026-04-30	n/a	Fix dependency mode and install layout		b2nd.c blosc2.c codecs-registry.c	skipped: n/a confirmed, build of C
 M1	1b01d0fe	2026-04-30	docs/build	Fold bundled dependency archives into libblosc2.a			skipped: documentation or build of C
 M1	b4fdc6a0	2026-04-30	docs/build	Generate a properly escaped command for windows			skipped: documentation or build of C
 M1	5d645581	2026-04-30	docs/build	Generate a properly escaped command for windows (II)			skipped: documentation or build of C
 M1	e698795c	2026-04-30	docs/build	Generate a properly escaped command for windows (III)			skipped: documentation or build of C
-M1	67cfe749	2026-04-30	release	Getting ready for release 3.0.1		blosc2.h	skipped: release, only the version numbers
-M1	1ba92573	2026-04-30	release	Post 3.0.1 release actions done		blosc2.h	skipped: release, only the version numbers
+M1	67cfe749	2026-04-30	release	Getting ready for release 3.0.1		blosc2.h	skipped: release
+M1	1ba92573	2026-04-30	release	Post 3.0.1 release actions done		blosc2.h	skipped: release
 M1	df9ea679	2026-05-03	port	Fix DELTA pipelines after byte-transforming filters		blosc2.c	ported: final form with 6f83c66f; the encoding was the same already, now also stored uncompressed only when C does
 M1	7e830860	2026-05-03	tests	Protection against ZSTD not included in internal codecs			combined with df9ea679
 M1	27dbb2ca	2026-05-01	check	Harden metalayer APIs against invalid lengths and unsafe memory usage		blosc2.h schunk.c	ported: lengths were checked, too large VL-metalayers now give INVALID_PARAM; tests/frame_checks.rs metalayers_of_wrong_or_no_size
@@ -112,8 +112,8 @@ M1	f083d50c	2026-05-02	check	updated	follow-up of 27dbb2ca	blosc2.h schunk.c	com
 M1	33580681	2026-05-03	check	updated	follow-up of 27dbb2ca	schunk.c	combined with 27dbb2ca
 M1	37da9dae	2026-05-03	check	updated	follow-up of 27dbb2ca	schunk.c	combined with 27dbb2ca
 M1	51439748	2026-05-04	n/a	Fix for windows when using ctx API from multiple threads. Closes #763.		blosc2.c	skipped: n/a confirmed, threads of C
-M1	c33052d6	2026-05-04	release	Getting ready for release 3.0.5		blosc2.h	skipped: release, only the version numbers
-M1	9d2a5b81	2026-05-04	release	Post 3.0.2 release actions done		blosc2.h	skipped: release, only the version numbers
+M1	c33052d6	2026-05-04	release	Getting ready for release 3.0.5		blosc2.h	skipped: release
+M1	9d2a5b81	2026-05-04	release	Post 3.0.2 release actions done		blosc2.h	skipped: release
 M1	c46fe2c4	2026-05-05	check	Validate frame trailer length to prevent invalid offset computation		frame.c	had it: tests/frame_checks.rs damaged_headers_and_trailers
 M1	6abc10d4	2026-05-06	check	Replace unsafe string operations with bounded alternatives to prevent buffer overflows		blosc2.c frame.c	skipped: C string functions
 M1	cf6dea61	2026-05-06	check	updated	follow-up of 6abc10d4	blosc2.c frame.c	combined with 6abc10d4
@@ -133,8 +133,8 @@ M1	51e41be3	2026-05-13	check	updated	follow-up of ebce24e3	blosc2-stdio.c frame.
 M1	0af8e181	2026-05-13	check	updated	follow-up of ebce24e3	blosc2-stdio.c schunk.c	combined with ebce24e3
 M1	30676106	2026-05-13	check	Validate negative indices in reorder_offsets		schunk.c	had it: tests/frame_checks.rs chunk_indexes_out_of_range
 M1	d686af23	2026-05-13	check	updated	follow-up of 30676106	schunk.c	combined with 30676106
-M1	ca746eef	2026-05-15	release	Getting ready for release 3.0.3		blosc2.h	skipped: release, only the version numbers
-M1	4f98499d	2026-05-15	release	Post 3.0.3 release actions done		blosc2.h	skipped: release, only the version numbers
+M1	ca746eef	2026-05-15	release	Getting ready for release 3.0.3		blosc2.h	skipped: release
+M1	4f98499d	2026-05-15	release	Post 3.0.3 release actions done		blosc2.h	skipped: release
 M1	00ff93ed	2026-05-15	check	Fix trailer vlmetalayer parsing and NULL-check missing allocation		frame.c	had it: tests/frame_checks.rs damaged_metalayers
 M1	3b41ef71	2026-05-16	check	updated	follow-up of 00ff93ed	frame.c	combined with 00ff93ed
 M1	274918e3	2026-05-23	check	Fix divide-by-zero in b2nd update_shape		b2nd.c	had it: tests/frame_checks.rs damaged_b2nd_metadata
@@ -148,16 +148,16 @@ M1	32a2a935	2026-05-25	port	New b2nd_deserialize_meta_inline() for allowing plug
 M1	ebda9b33	2026-05-25	port	New tests for blosc2_schunk_get_sparse_buffer		schunk.c	ported
 M1	88d94cf4	2026-05-19	port	Register J2K and HTJ2K codec ids		blosc2.h codecs-registry.c codecs-registry.h	ported
 M1	3350d955	2026-05-25	port	Restore original value of BLOSC2_GLOBAL_REGISTERED_CODECS to 5		blosc2.h	combined with 88d94cf4
-M1	5ac52ba9	2026-05-25	release	Getting ready for release 3.1.0		blosc2.h	skipped: release, only the version numbers
-M1	47c22e1b	2026-05-25	release	Post 3.0.1 release actions done		blosc2.h	skipped: release, only the version numbers
+M1	5ac52ba9	2026-05-25	release	Getting ready for release 3.1.0		blosc2.h	skipped: release
+M1	47c22e1b	2026-05-25	release	Post 3.0.1 release actions done		blosc2.h	skipped: release
 M1	401dba05	2026-05-25	n/a	Include static functions in user-facing docs		b2nd.h	skipped: n/a confirmed, documentation
 M1	4b7a1ba1	2026-05-25	docs/build	Manually include missing functions that were added recently			skipped: documentation or build of C
 M1	ac2f244b	2026-05-26	speed	Optimize orthogonal selection: reuse chunk buffer and batch element copies		b2nd.c	ported
-M1	20339169	2026-05-28	release	Getting ready for release 3.1.1		blosc2.h	skipped: release, only the version numbers
-M1	4b822374	2026-05-28	release	Post 3.1.1 release actions done		blosc2.h	skipped: release, only the version numbers
+M1	20339169	2026-05-28	release	Getting ready for release 3.1.1		blosc2.h	skipped: release
+M1	4b822374	2026-05-28	release	Post 3.1.1 release actions done		blosc2.h	skipped: release
 M1	3190e9a0	2026-05-28	speed	Fix orthogonal selection batching across outer dimensions		b2nd.c	combined with ac2f244b
-M1	fe60da3d	2026-05-28	release	Getting ready for release 3.1.2		blosc2.h	skipped: release, only the version numbers
-M1	43b4bcd6	2026-05-28	release	Post 3.1.2 release actions done		blosc2.h	skipped: release, only the version numbers
+M1	fe60da3d	2026-05-28	release	Getting ready for release 3.1.2		blosc2.h	skipped: release
+M1	43b4bcd6	2026-05-28	release	Post 3.1.2 release actions done		blosc2.h	skipped: release
 M1	e1e5ec34	2026-06-01	check	Validate NDLZ decompression input references		ndlz4x4.c ndlz8x8.c	had it: tests/compress_equivalence.rs test_broken_ndlz_streams_decode_like_c; small differences for headers of 8 bytes and cells at the edge ported
 M1	03519b30	2026-06-01	check	updated	follow-up of e1e5ec34	ndlz4x4.c ndlz8x8.c	combined with e1e5ec34
 M1	a9413054	2026-06-01	check	updated	follow-up of e1e5ec34	ndlz4x4.c ndlz8x8.c	combined with e1e5ec34
@@ -168,8 +168,8 @@ M1	6c16487c	2026-06-04	check	updated	follow-up of 7ff10197	blosc2-zfp.c	combined
 M1	bb0a1585	2026-06-06	check	@ Harden ndlz/zfp/ndmean plugin decoders against crafted b2nd metalayers		blosc2-zfp.c ndlz4x4.c ndlz8x8.c ndmean.c	had it: tests of wrong block shapes in src/codecs.rs and src/filters.rs
 M1	0b39f352	2026-06-10	speed	[OPT] Use a lazy chunk instead of reading the whole chunk		frame.c	had it: opening lazily reads only the headers of chunks
 M1	bc0c1fb8	2026-06-10	check	Better handling the ZFP codec workflow when input_len is smaller than the block		blosc2-zfp.c	ported
-M1	387992bd	2026-06-10	release	Getting ready for release 3.1.3		blosc2.h	skipped: release, only the version numbers
-M1	50b51306	2026-06-10	release	Post 3.1.3 release actions done		blosc2.h	skipped: release, only the version numbers
+M1	387992bd	2026-06-10	release	Getting ready for release 3.1.3		blosc2.h	skipped: release
+M1	50b51306	2026-06-10	release	Post 3.1.3 release actions done		blosc2.h	skipped: release
 M1	5a9a7dfe	2026-06-15	n/a	Fix memory leak in create_shared_pool on thread-creation failure		blosc2.c	skipped: n/a confirmed, threads of C
 M1	c21eea35	2026-06-16	n/a	Fix NULL thread-pool SEGV when shared-pool creation fails in do_job		blosc2.c	skipped: n/a confirmed, threads of C
 M1	b03a8f52	2026-06-11	check	ndmean: prevent blockshape overflow in block size validation		ndmean.c	had it: src/filters.rs test_nd_filters_refuse_wrong_block_shapes
@@ -182,11 +182,11 @@ M1	94ebef36	2026-06-10	docs/build	Recognize riscv64 targets in CMake			skipped: 
 M1	8c938c68	2026-06-11	check	Fix heap buffer overflow in NDCELL decompression path		ndcell.c	had it: src/filters.rs test_nd_filters_refuse_wrong_block_shapes
 M1	d300639c	2026-06-16	check	updated	follow-up of 8c938c68	ndcell.c	ported: NDCELL cells of 128 to 255 items
 M1	dfec5bc0	2026-06-16	check	updated	follow-up of 8c938c68	ndcell.c	combined with d300639c
-M1	e88e5a79	2026-06-17	release	Getting ready for release 3.1.4		blosc2.h	skipped: release, only the version numbers
-M1	f309c198	2026-06-17	release	Post 3.1.4 release actions done		blosc2.h	skipped: release, only the version numbers
+M1	e88e5a79	2026-06-17	release	Getting ready for release 3.1.4		blosc2.h	skipped: release
+M1	f309c198	2026-06-17	release	Post 3.1.4 release actions done		blosc2.h	skipped: release
 M1	ee80a982	2026-06-22	docs/build	Bump actions/checkout from 6 to 7			skipped: documentation or build of C
 M1	59d1fc8c	2026-06-22	port	Fix decompression of all-zeros buffers with non-multiple-of-typesize length		blosc2.c	had it: tests/decode_robustness.rs zero_chunks_may_end_in_the_middle_of_an_item
-M1	09c50ca1	2026-06-26	release	Getting ready for release 3.1.5		blosc2.h	ported: our version constants say 3.1.5
+M1	09c50ca1	2026-06-26	release	Getting ready for release 3.1.5		blosc2.h	skipped: release
 M2	98531f22	2026-06-26	release	Post 3.1.5 release actions done		blosc2.h	skipped: release
 M2	4c04110a	2026-07-07	port	Fix stale handle coherence for on-disk frames modified by another handle		blosc2.h frame.c sframe.c	open
 M2	6f316652	2026-07-07	port	Add opt-in file locking for disk-based frames shared across processes		blosc2-stdio.h blosc2.c blosc2.h directories.c frame.c frame.h	open
@@ -240,11 +240,11 @@ M3	d30c76e3	2026-07-31	speed	Address code review: refcount the cached read handl
 M3	0d4450a6	2026-07-31	docs/build	Note the concurrent-reader gain in the 3.3.1 release notes			open
 M3	96e7f026	2026-08-04	release	Getting ready for release 3.3.1		blosc2.h	skipped: release
 M3	a50eeb7f	2026-08-04	release	Post 3.3.1 release actions done		blosc2.h	skipped: release
-M3	118c33ae	2026-08-04	port	Fix bytedelta dropping the trailing partial element		bytedelta.c	open
+M3	118c33ae	2026-08-04	port	Fix bytedelta dropping the trailing partial element		bytedelta.c	had it: our code always stored and restored the partial element; test_bytedelta.c case ported (de28b25)
 M3	a7f9a5be	2026-08-05	docs/build	Export the configured includedir instead of a hardcoded 'include'			open
 M3	d1905e9d	2026-08-06	release	Getting ready for release 3.3.2		blosc2.h	skipped: release
 M3	b17d0c3d	2026-08-06	release	Post 3.3.2 release actions done		blosc2.h	skipped: release
-M3	fe2964d1	2026-08-31	check	Fix integer and pointer overflow in blosclz decompression bounds checks		blosclz.c	open
+M3	fe2964d1	2026-08-31	check	Fix integer and pointer overflow in blosclz decompression bounds checks		blosclz.c	had it (checked against C with damaged streams); test_blosclz_bounds.c ported except the chunk case and the plain roundtrip
 M3	681c1d97	2026-08-31	release	Getting ready for release 3.3.3		blosc2.h	skipped: release
 M4	c3059fa0	2026-08-31	release	Post 3.3.3 release actions done		blosc2.h	skipped: release
 M4	9f3fb46b	2026-09-06	port	Implement bounded-buffer contiguous-frame tail updates and sparse chunk eviction		frame.c frame.h sframe.c	open
@@ -256,7 +256,7 @@ M4	0035f0ef	2026-09-10	release	Getting ready for release 3.3.4		blosc2.h	skipped
 M4	0612adea	2026-09-10	release	Post 3.3.4 release actions done		blosc2.h	skipped: release
 M4	533a79cf	2026-09-24	check	Fix division-by-zero (FPE) in frame_get_chunk/frame_get_lazychunk when chunksize=0		frame.c	open
 M4	7843953e	2026-09-24	check	Fix heap-buffer-overflow in ZFP decompress paths due to missing input size validation		blosc2-zfp.c	combined with dd070bd4 (M4)
-M4	314b8043	2026-09-24	check	Fix integer overflow in blosclz match-length accumulation (heap-buffer-overflow)		blosclz.c	open
+M4	314b8043	2026-09-24	check	Fix integer overflow in blosclz match-length accumulation (heap-buffer-overflow)		blosclz.c	had it (checked against C with damaged streams)
 M4	dd070bd4	2026-09-24	check	Fix ZFP decompress input size validation regression		blosc2-zfp.c	ported (M4)
 M4	ef926783	2026-09-24	release	Getting ready for release 3.3.5		blosc2.h	skipped: release
 M4	6b06dd65	2026-09-24	release	Post 3.3.5 release actions done		blosc2.h	skipped: release
@@ -287,7 +287,7 @@ M4	0fa6a9ba	2026-10-15	docs/build	make vl-chunks example print statements more h
 M4	7755c7a4	2026-10-17	docs/build	add buffer size check to variable chunk example			open
 M4	eaf33d66	2026-10-18	docs/build	better comments for variable-length chunk example			open
 M4	38258631	2026-10-18	docs/build	minor print changes to variable-length chunks example			open
-M4	33cec590	2026-10-20	port	Copy leftover bytes when reading bit-shuffled Blosc1 chunks		shuffle.c	open
+M4	33cec590	2026-10-20	port	Copy leftover bytes when reading bit-shuffled Blosc1 chunks		shuffle.c	had it; test_blosc1_bitshuffle_leftover.c ported (de28b25)
 M4	66ad8b76	2026-10-22	port	Add an opt-in writer for Blosc1 (C-Blosc 1.x compatible) chunks		blosc2.c blosc2.h context.h stune.c	open
 M4	b0e6078b	2026-10-22	tests	Skip codecs that are not built in test_blosc1_format			open
 M4	680c8b97	2026-10-22	tests	Probe codec availability with data that reaches the codec			open
@@ -342,7 +342,7 @@ M5	0155e6e0	2026-10-30	port	Compress frame offsets with typesize 8 everywhere		f
 M5	9d9223e9	2026-10-30	n/a	Fix leaks and dangling state on error paths		b2nd.c blosc-private.h blosc2.c blosc2.h context.h frame.c	open
 M5	0c036707	2026-11-03	docs/build	Add the 3.4.2 release notes of these fixes			open
 M5	4cc178e8	2026-11-04	n/a	Open Windows symlink frames using the target size		frame.c	open
-M5	ff3460c6	2026-10-30	speed	Skip the byte shuffle for 1-byte types		blosc2.c shuffle.c	open
+M5	ff3460c6	2026-10-30	speed	Skip the byte shuffle for 1-byte types		blosc2.c shuffle.c	ported for mixed pipelines (fbd11d2); a single SHUFFLE of 1-byte elements was already skipped
 M5	63e59ce2	2026-11-03	docs/build	Add the 3.4.2 release notes of the 1-byte shuffle			open
 M5	25426f41	2026-11-03	docs/build	Run the decompress_file example test after compress_file			open
 M5	59e898d7	2026-11-03	port	Add blosc2_schunk_get_chunk_range()		blosc2.h frame.c frame.h schunk.c	open
@@ -383,7 +383,7 @@ M6	72d1786d	2026-11-06	docs/build	Add an example for blosc2_schunk_insert_buffer
 M6	4b0a63c7	2026-11-06	docs/build	Add an example for blosc2_schunk_begin_updates() and end_updates()			open
 M6	402b4f55	2026-11-05	port	Keep prefilters and postfilters away from vlmetalayer content		b2nd.c blosc2.h schunk.c	open
 M6	b5d24a03	2026-11-05	n/a	Drop the unused idle_cv of the shared thread pools		blosc2.c	open
-M6	a9fe8f23	2026-11-05	n/a	Give bitshuffle a scratch buffer instead of allocating one per block		bitshuffle-altivec.c bitshuffle-altivec.h bitshuffle-avx2.c bitshuffle-avx2.h bitshuffle-avx512.c bitshuffle-avx512.h	open
+M6	a9fe8f23	2026-11-05	n/a	Give bitshuffle a scratch buffer instead of allocating one per block		bitshuffle-altivec.c bitshuffle-altivec.h bitshuffle-avx2.c bitshuffle-avx2.h bitshuffle-avx512.c bitshuffle-avx512.h	ported differently: the scratch buffer is kept by the thread, not passed in by the context (09dc825); test_bitshuffle_scratch.c ported in part (constant planes, scratch against no scratch)
 M6	a5855830	2026-11-05	speed	Merge whole trailing dimensions in orthogonal selection copies		b2nd.c	ported
 M6	33543d0b	2026-11-06	speed	prefetch: check only the needed blocks of partly read chunks for residency		prefetch.c	open
 M6	4ab03ea2	2026-11-06	n/a	Do not free never-set chunk pointers when copying a damaged frame		frame.c	open
@@ -398,9 +398,9 @@ M6	6bbd7ef0	2026-11-08	speed	Skip the start hint at open for frame files read wi
 M6	4a2d0a29	2026-11-06	check	Check lazy chunk reads of frames before using them		blosc2.c blosc2.h frame.c	open
 M6	7046692c	2026-11-06	check	Reject b2nd metalayers that contradict their super-chunk		b2nd.c b2nd.h	open
 M6	ba55e712	2026-11-09	release	Getting ready for release 3.6.0		blosc2.h	skipped: release
-M6	7be5eeed	2026-11-07	speed	Compare 64 bytes per iteration in get_run()		blosc2.c	open
-M6	05c0e1e1	2026-11-07	speed	Take the SIMD path of get_run() with MSVC on ARM64 too		blosc2.c	open
-M6	38d025d5	2026-11-06	speed	Vectorize bitunshuffle's last step for 1- and 2-byte elements		bitshuffle-avx2.c bitshuffle-avx512.c bitshuffle-sse2.c	open
+M6	7be5eeed	2026-11-07	speed	Compare 64 bytes per iteration in get_run()		blosc2.c	done by blosclz (efd2e8b, then "Use AVX2 to find runs"); its measurement: about level with C on whole runs
+M6	05c0e1e1	2026-11-07	speed	Take the SIMD path of get_run() with MSVC on ARM64 too		blosc2.c	left to blosclz, as 7be5eeed
+M6	38d025d5	2026-11-06	speed	Vectorize bitunshuffle's last step for 1- and 2-byte elements		bitshuffle-avx2.c bitshuffle-avx512.c bitshuffle-sse2.c	combined with f1256e39 (09dc825); AVX-512 kernels skipped: our AVX2 is mostly faster than C's AVX-512 on the Xeon Gold 6138
 M6	69a001f5	2026-11-06	n/a	Keep unused thread pools for the next contexts with the same nthreads		blosc2.c blosc2.h	open
 M6	742fe1d4	2026-11-09	docs/build	Update release notes and announcement for PRs #874, #867, and #865			open
 M6	d8c84975	2026-11-05	port	Serialize the stored chunks of super-chunks that have filters		blosc2.h schunk.c	open
@@ -415,7 +415,7 @@ M6	d3b4bdb7	2026-11-09	port	Address follow-up Copilot review findings on PR #879
 M6	cad79c50	2026-11-09	n/a	Wait for teardown to finish before reinitializing Blosc		blosc2.c	open
 M6	732752ea	2026-11-09	check	Check orthogonal selection metadata allocation sizes		b2nd.c	open
 M6	a83d4542	2026-11-09	n/a	Free prefetch thread handles after zero-worker startup		prefetch.c	open
-M6	ffba3c18	2026-11-09	speed	Verify lane-local bitshuffle layout and fork-child teardown		bitshuffle-avx2.c bitshuffle-avx512.c	open
+M6	ffba3c18	2026-11-09	speed	Verify lane-local bitshuffle layout and fork-child teardown		bitshuffle-avx2.c bitshuffle-avx512.c	combined with f1256e39 (09dc825)
 M6	637e308b	2026-11-09	n/a	Synchronize shared-pool release with global teardown		blosc2.c	open
 M6	4f91829f	2026-11-09	docs/build	Add missing public documentation for schunk update batching and list new APIs in release notes			open
 M6	4e4444b7	2026-11-09	release	Post 3.6.0 release actions done		blosc2.h	skipped: release
@@ -429,41 +429,41 @@ M6	a2f6f843	2026-11-12	docs/build	Update bundled LZ4 from 1.10.0 to 1.11.1			ope
 M6	b9cf2730	2026-11-12	release	Getting ready for release 3.6.2		blosc2.h	skipped: release
 M7	1f25f0e9	2026-11-12	release	Post 3.6.2 release actions done		blosc2.h	skipped: release
 M7	bd4f49c0	2026-11-13	speed	Reuse LZ4 worker state and reduce scheduler locking		blosc2.c	open
-M7	2dedbe70	2026-11-13	speed	Extend fused SHUFFLE+BYTEDELTA to SSSE3 and 2-byte groups		blosc2.c bytedelta.c bytedelta.h shuffle-bytedelta-ssse3.c shuffle.c	open
+M7	2dedbe70	2026-11-13	speed	Extend fused SHUFFLE+BYTEDELTA to SSSE3 and 2-byte groups		blosc2.c bytedelta.c bytedelta.h shuffle-bytedelta-ssse3.c shuffle.c	ported (09dc825 kernels, fbd11d2 pipeline); test_shuffle_bytedelta.c ported except the postfilter, DELTA and missing-schunk chunk cases
 M7	9aa35b47	2026-11-13	docs/build	Enable fused SHUFFLE+BYTEDELTA by default			open
-M7	6307c47f	2026-11-14	speed	Improve SIMD shuffle/unshuffle for 2/4/8/16-byte types on NEON, SSE2, and AVX2		shuffle-avx2.c shuffle-neon.c shuffle-sse2.c	open
-M7	f1256e39	2026-11-15	speed	Accelerate SIMD bitshuffle and unbitshuffle		bitshuffle-avx2.c bitshuffle-neon.c bitshuffle-sse2.c bitshuffle-sse2.h shuffle.c	open
-M7	ccca6ad4	2026-11-15	speed	Accelerate bitshuffle for constant byte-plane prefixes		bitshuffle-avx2.c bitshuffle-constant.h bitshuffle-neon.c bitshuffle-sse2.c	open
-M7	a68fa2aa	2026-11-15	blosclz	Accelerate BloscLZ compression and ARM64 decoding		blosclz.c	open
-M7	e246ef79	2026-11-16	blosclz	Reuse BloscLZ worker hash state		blosc2.c blosclz.c blosclz.h context.h	open
-M7	6baa69c7	2026-11-16	blosclz	Improve BloscLZ match coverage and bump version to 2.6.0		blosclz.c blosclz.h	open
-M7	7a2efaa5	2026-11-16	blosclz	Improve BloscLZ matching on periodic filtered data		blosclz.c	open
+M7	6307c47f	2026-11-14	speed	Improve SIMD shuffle/unshuffle for 2/4/8/16-byte types on NEON, SSE2, and AVX2		shuffle-avx2.c shuffle-neon.c shuffle-sse2.c	ported: same bytes, 2/4/8/16-byte elements; our AVX2 code for 2/4/8 was already level with C, gains are for 3, 12, 24, 32 and other sizes (09dc825)
+M7	f1256e39	2026-11-15	speed	Accelerate SIMD bitshuffle and unbitshuffle		bitshuffle-avx2.c bitshuffle-neon.c bitshuffle-sse2.c bitshuffle-sse2.h shuffle.c	ported (09dc825)
+M7	ccca6ad4	2026-11-15	speed	Accelerate bitshuffle for constant byte-plane prefixes		bitshuffle-avx2.c bitshuffle-constant.h bitshuffle-neon.c bitshuffle-sse2.c	ported: constant byte planes, for whole planes only (09dc825); prefixes of planes that change later skipped, not measured apart
+M7	a68fa2aa	2026-11-15	blosclz	Accelerate BloscLZ compression and ARM64 decoding		blosclz.c	ported (final form, combined in 75f08ad)
+M7	e246ef79	2026-11-16	blosclz	Reuse BloscLZ worker hash state		blosc2.c blosclz.c blosclz.h context.h	ported (75f08ad, b3f872d); the state is a thread-local in codecs.rs, not in the worker context; test_blosclz_state.c ported except test_worker_reuse
+M7	6baa69c7	2026-11-16	blosclz	Improve BloscLZ match coverage and bump version to 2.6.0		blosclz.c blosclz.h	ported (final form, combined in 75f08ad)
+M7	7a2efaa5	2026-11-16	blosclz	Improve BloscLZ matching on periodic filtered data		blosclz.c	ported (final form, combined in 75f08ad)
 M7	be06f086	2026-11-16	port	Add safe prefilter full-write opt-in for C-Blosc2 3.7		b2nd.c blosc2.c blosc2.h context.h	open
 M7	5ab51f26	2026-11-13	check	do not treat special-value chunks as lazy when checking cbytes		blosc2.c	open
 M7	d007f4a7	2026-11-15	check	resize worker temporaries when the typesize grows		blosc2.c	open
 M7	89175dcd	2026-11-18	n/a	Handle worker scratch allocation failures		blosc2.c	open
 M7	1c09c50f	2026-11-18	release	Getting ready for release 3.7.0		blosc2.h	skipped: release
-M7	9fc7e131	2026-11-18	blosclz	Enable BloscLZ decoder fast paths on AMD64		blosclz.c	open
+M7	9fc7e131	2026-11-18	blosclz	Enable BloscLZ decoder fast paths on AMD64		blosclz.c	ported (final form, combined in 75f08ad)
 M7	94bf8868	2026-11-18	docs/build	Some tweaks for annuncement			open
 M7	57836107	2026-11-18	release	Post 3.7.0 release actions done		blosc2.h	skipped: release
-M7	26a56941	2026-11-19	n/a	Add the shuffle_bytedelta_neon_* symbols. Fixes #883.		shuffle.c	open
-M7	93f23d4f	2026-11-20	blosclz	Accelerate BloscLZ and fused SHUFFLE+BYTEDELTA with AVX2/SSE2 (BloscLZ 2.7.0)		blosc2.c blosclz-avx2.c blosclz.c blosclz.h bytedelta.h shuffle-bytedelta-avx2.c	open
-M7	9f72da1d	2026-11-20	blosclz	Optimize ARM64 NEON match and run detection in BloscLZ and get_run		blosc2.c blosclz.c	open
+M7	26a56941	2026-11-19	n/a	Add the shuffle_bytedelta_neon_* symbols. Fixes #883.		shuffle.c	skipped: only C symbols and its build
+M7	93f23d4f	2026-11-20	blosclz	Accelerate BloscLZ and fused SHUFFLE+BYTEDELTA with AVX2/SSE2 (BloscLZ 2.7.0)		blosc2.c blosclz-avx2.c blosclz.c blosclz.h bytedelta.h shuffle-bytedelta-avx2.c	ported: BloscLZ part and AVX2 get_run (75f08ad, 43cf2cc, efd2e8b; get_run as portable code); get_run compiled for AVX2 in 2632857; the fused SHUFFLE+BYTEDELTA part is not done here; shuffle_bytedelta part ported in final form (09dc825); BloscLZ and get_run part: see blosclz.tsv
+M7	9f72da1d	2026-11-20	blosclz	Optimize ARM64 NEON match and run detection in BloscLZ and get_run		blosc2.c blosclz.c	ported (75f08ad, 43cf2cc, efd2e8b), with portable code instead of NEON intrinsics for match and run scans; ARM64 speed not measured; NEON get_run left to blosclz, as 7be5eeed
 M7	5ec62b87	2026-11-20	n/a	Use clock_gettime on macOS and skip unused compression timestamp		blosc2.c timestamp.c	open
 M7	fd14eee7	2026-11-20	n/a	Reduce thread pool synchronization overhead and run tid 0 on caller		blosc2.c	open
 M7	c02db223	2026-11-20	n/a	Reuse thread-local scratch buffer in schunk_compress_store		schunk.c	open
 M7	5fa39245	2026-11-20	n/a	Guard POSIX shared thread pool implementation under !_WIN32 for MSVC		blosc2.c	open
 M7	f671accc	2026-11-21	n/a	Remove hot-path BLOSC_TRACE_INFO calls in disposable prefilter loop		blosc2.c	open
-M7	dec01283	2026-11-21	speed	Optimize ARM64 NEON shuffle_bytedelta backward with record-parallel prefix sum		bytedelta.c	open
-M7	84eca99e	2026-11-21	blosclz	Optimize ARM64 NEON match copying in blosclz_decompress and fastcopy		blosclz.c fastcopy.c	open
+M7	dec01283	2026-11-21	speed	Optimize ARM64 NEON shuffle_bytedelta backward with record-parallel prefix sum		bytedelta.c	combined with 2dedbe70 (09dc825)
+M7	84eca99e	2026-11-21	blosclz	Optimize ARM64 NEON match copying in blosclz_decompress and fastcopy		blosclz.c fastcopy.c	ported (75f08ad): match copying; ARM64 only compiled, not run; fastcopy.c itself has no counterpart
 M7	edea68d5	2026-11-21	n/a	Spawn nthreads - 1 workers in shared thread pool and skip redundant wakeups		blosc2.c	open
-M7	abb92882	2026-11-21	speed	Optimize x86-64 SSE2/SSSE3/AVX2 shuffle_bytedelta backward and blosclz match copying		blosclz.c shuffle-bytedelta-avx2.c shuffle-bytedelta-ssse3.c	open
-M7	3a59e8b3	2026-11-21	blosclz	Add zero-high-planes shuffle_bytedelta fast path and 2/4-byte blosclz pattern broadcast		blosclz.c bytedelta.c shuffle-bytedelta-avx2.c shuffle-bytedelta-ssse3.c	open
-M7	039053e4	2026-11-21	blosclz	Improve BloscLZ low-level hash table floor and early-exit entropy probe		blosclz.c	open
-M7	0ba2985b	2026-11-22	blosclz	Optimize BloscLZ 6-byte hashing, bounded head/tail probe, and bulk literals		blosclz.c	open
-M7	2d04627b	2026-11-22	blosclz	Accelerate BloscLZ match selection and ARM64 decoding		blosclz.c	open
-M7	614a4012	2026-11-22	blosclz	Add BloscLZ low-level exponential skip ramp, hoisted prevhash, and backward match extension		blosclz.c	open
-M7	83ae77d1	2026-11-22	blosclz	Use SSSE3/AVX2 pshufb short-match table and single 32-byte literal copy in BloscLZ		blosclz.c	open
+M7	abb92882	2026-11-21	speed	Optimize x86-64 SSE2/SSSE3/AVX2 shuffle_bytedelta backward and blosclz match copying		blosclz.c shuffle-bytedelta-avx2.c shuffle-bytedelta-ssse3.c	ported: BloscLZ match copying (75f08ad); the shuffle_bytedelta part is not done here; shuffle_bytedelta part combined with 2dedbe70 (09dc825); BloscLZ part: see blosclz.tsv
+M7	3a59e8b3	2026-11-21	blosclz	Add zero-high-planes shuffle_bytedelta fast path and 2/4-byte blosclz pattern broadcast		blosclz.c bytedelta.c shuffle-bytedelta-avx2.c shuffle-bytedelta-ssse3.c	ported: 2/4-byte pattern part of BloscLZ (75f08ad); the shuffle_bytedelta part is not done here; shuffle_bytedelta part (constant high bytes of 8-byte elements) ported (09dc825); BloscLZ part: see blosclz.tsv
+M7	039053e4	2026-11-21	blosclz	Improve BloscLZ low-level hash table floor and early-exit entropy probe		blosclz.c	ported (final form, combined in 75f08ad)
+M7	0ba2985b	2026-11-22	blosclz	Optimize BloscLZ 6-byte hashing, bounded head/tail probe, and bulk literals		blosclz.c	ported (final form, combined in 75f08ad)
+M7	2d04627b	2026-11-22	blosclz	Accelerate BloscLZ match selection and ARM64 decoding		blosclz.c	ported (final form, combined in 75f08ad)
+M7	614a4012	2026-11-22	blosclz	Add BloscLZ low-level exponential skip ramp, hoisted prevhash, and backward match extension		blosclz.c	ported (final form, combined in 75f08ad)
+M7	83ae77d1	2026-11-22	blosclz	Use SSSE3/AVX2 pshufb short-match table and single 32-byte literal copy in BloscLZ		blosclz.c	ported (final form, combined in 75f08ad)
 M7	a42d4267	2026-11-23	n/a	Mark print_error() static inline in blosc2.h (fixes #884)		blosc2.h	open
 M7	f0ce8303	2026-11-23	n/a	Fall back to dup()+FD_CLOEXEC when F_DUPFD_CLOEXEC is unavailable (fixes #885)		frame.c prefetch.c	open
 M7	74917aec	2026-11-23	docs/build	Support PREFER_EXTERNAL_ZFP option (fixes #886)			open
@@ -476,21 +476,21 @@ M7	e05be041	2026-11-24	check	b2nd: deep-copy vlmetalayers in views to prevent do
 M7	01e7b082	2026-11-24	port	ZFP: allow compressed blocks smaller than 8 bytes for ZFP_BIT_STREAM_WORD_SIZE < 64 (fixes #893)		blosc2-zfp.c	open
 M7	0fab8ee6	2026-11-24	port	Propagate frame close errors and add blosc2_schunk_flush/b2nd_flush (fixes #848)		b2nd.c b2nd.h blosc2.h frame.c frame.h schunk.c	open
 M7	f6a89698	2026-11-23	docs/build	Update bundled Zstd to 1.6.0 (fixes CVE-2026-124851)			open
-M7	4f99b7a7	2026-11-23	n/a	Fix label followed by a declaration in BloscLZ		blosclz.c	open
-M7	365a4030	2026-11-24	blosclz	BloscLZ: make HTAB_GET and short-match row lookup branchless; simplify far-distance check		blosclz.c	open
+M7	4f99b7a7	2026-11-23	n/a	Fix label followed by a declaration in BloscLZ		blosclz.c	skipped: only about C syntax
+M7	365a4030	2026-11-24	blosclz	BloscLZ: make HTAB_GET and short-match row lookup branchless; simplify far-distance check		blosclz.c	ported (final form, combined in 75f08ad)
 M7	f272a2c9	2026-11-25	release	Getting ready for release 3.9.0		blosc2.h	skipped: release
 M7	95de35bc	2026-11-25	release	Post 3.9.0 release actions done		blosc2.h	skipped: release
 M7	31b4f94c	2026-11-26	docs/build	Updated roadmap to 4.0			open
 M7	7489677e	2026-11-21	check	reject frame cbytes that cannot be added to header_len		frame.c	open
 M7	34faca6d	2026-11-26	check	validate frame cbytes in get_header_info and widen the test		frame.c	open
-M7	66d08afe	2026-12-06	blosclz	Skip BloscLZ entropy probe at clevel 9 (BloscLZ 2.7.1)		blosclz.c blosclz.h	open
-M7	4c61ec5c	2026-12-06	blosclz	Use 32 KB BloscLZ hash table for clevels 7-8, keeping 64 KB for clevel 9		blosclz.c	open
-M7	2983e1fd	2026-12-06	blosclz	Optimize BloscLZ decompression with fused literal-match fast loop		blosclz.c	open
-M7	7a60bce3	2026-12-07	blosclz	Use 32 KiB 16-bit hash table and load fusion for BloscLZ clevel 9		blosclz.c	open
-M7	a3751c2a	2026-12-08	blosclz	Find the BloscLZ forward match end before extending backward		blosclz.c	open
-M7	ba8f5611	2026-12-08	blosclz	Use a bounded 32-byte literal copy at BloscLZ level 9		blosclz.c	open
-M7	bc231b74	2026-12-08	blosclz	Speed up short BloscLZ matches and entropy probing		blosclz.c	open
-M7	9ac40bd9	2026-12-08	blosclz	Use bounded short literal copies at all BloscLZ levels		blosclz.c	open
+M7	66d08afe	2026-12-06	blosclz	Skip BloscLZ entropy probe at clevel 9 (BloscLZ 2.7.1)		blosclz.c blosclz.h	ported (final form, combined in 75f08ad)
+M7	4c61ec5c	2026-12-06	blosclz	Use 32 KB BloscLZ hash table for clevels 7-8, keeping 64 KB for clevel 9		blosclz.c	ported (final form, combined in 75f08ad)
+M7	2983e1fd	2026-12-06	blosclz	Optimize BloscLZ decompression with fused literal-match fast loop		blosclz.c	ported (final form, combined in 75f08ad)
+M7	7a60bce3	2026-12-07	blosclz	Use 32 KiB 16-bit hash table and load fusion for BloscLZ clevel 9		blosclz.c	ported (final form, combined in 75f08ad)
+M7	a3751c2a	2026-12-08	blosclz	Find the BloscLZ forward match end before extending backward		blosclz.c	ported (final form, combined in 75f08ad)
+M7	ba8f5611	2026-12-08	blosclz	Use a bounded 32-byte literal copy at BloscLZ level 9		blosclz.c	ported (final form, combined in 75f08ad)
+M7	bc231b74	2026-12-08	blosclz	Speed up short BloscLZ matches and entropy probing		blosclz.c	ported (final form, combined in 75f08ad)
+M7	9ac40bd9	2026-12-08	blosclz	Use bounded short literal copies at all BloscLZ levels		blosclz.c	ported (final form, combined in 75f08ad)
 M7	d5b1da68	2026-12-06	n/a	Fix build on Cygwin and inside shared-library parent projects		prefetch.c	open
 M7	c1981945	2026-12-06	docs/build	Do not force BUILD_TESTING off in the cache for fetched zlib-ng			open
 M7	4017ce8c	2026-12-08	docs/build	Add Cygwin GCC build and tests to CI			open
@@ -504,9 +504,9 @@ M7	b6f5b088	2026-12-08	release	Post 3.9.1 release actions done		blosc2.h	skipped
 M7	e1382d14	2026-12-10	tests	Make prefetch cache-efficiency assertions opt-in (fixes #896)			open
 M7	97e5d2cb	2026-12-10	release	Getting ready for release 3.9.2		blosc2.h	skipped: release
 M8	77cfc9d5	2026-12-10	release	Post 3.9.2 release actions done		blosc2.h	skipped: release
-M8	911cf7e9	2026-12-11	blosclz	Speed up BloscLZ decoding of long, short-distance matches		blosclz.c	open
+M8	911cf7e9	2026-12-11	blosclz	Speed up BloscLZ decoding of long, short-distance matches		blosclz.c	ported (final form, combined in 75f08ad)
 M8	e3c893e4	2026-12-12	speed	Schedule compressed blocks dynamically during parallel decompression		blosc2.c	open
-M8	7153e766	2026-12-14	blosclz	Size automatic BloscLZ and LZ4 blocks for parallel compression		blosc2.c context.h stune.c	open
+M8	7153e766	2026-12-14	blosclz	Size automatic BloscLZ and LZ4 blocks for parallel compression		blosc2.c context.h stune.c	skipped: automatic block sizes, comes later
 M8	66b7e663	2026-12-08	docs/build	add start to LZ4 dict example code			open
 M8	4d103f17	2026-12-08	docs/build	add cparams and reopen validation to lz4 dict guide			open
 M8	541bab43	2026-12-15	docs/build	add comparison to lz4 dict guide			open
@@ -517,25 +517,25 @@ M8	8bf3923b	2026-12-13	n/a	Fix build on OpenBSD: no librt and no mincore()		pref
 M8	13db4f7b	2026-12-16	docs/build	Link librt to bench_compact_tail only when BLOSC_HAVE_LIBRT			open
 M8	c5591b6d	2026-12-16	n/a	Make the test suite pass on OpenBSD		blosc2-stdio.c	open
 M8	2025e74c	2026-12-16	tests	Fix flaky test_shared_pool: let a pool thread claim a block			open
-M8	5cd0fd6c	2026-12-15	blizz	Backport Blosc2LZ 1.0.0beta1 as opt-in codec 6		blosc2.c blosc2.h blosc2lz.c blosc2lz.h blosclz.c blosclz.h	open
+M8	5cd0fd6c	2026-12-15	blizz	Backport Blosc2LZ 1.0.0beta1 as opt-in codec 6		blosc2.c blosc2.h blosc2lz.c blosc2lz.h blosclz.c blosclz.h	ported (final form of 9f8723d1, combined in fca9a6c, 5907aa1, e5a3e63)
 M8	1b354516	2026-12-14	tests	Make the pool reuse test independent of dynamic block scheduling			open
-M8	f99a1e09	2026-12-16	blizz	Replace Blosc2LZ rANS with adaptive four-stream Huffman coding		blosc2lz.c	open
-M8	4669cb3a	2026-12-16	blizz	Specialize Blosc2LZ Huffman loops and dispatch BMI2 at runtime		blosc2lz.c shuffle.c shuffle.h	open
-M8	f7f1afc5	2026-12-16	blizz	Rebalance Blosc2LZ levels and guard direct byte-plane encoding		blosc2lz.c	open
-M8	45455ffc	2026-12-16	blizz	Split BMI2 fixed-stride Huffman decoders and guard direct-plane probe		blosc2lz.c	open
+M8	f99a1e09	2026-12-16	blizz	Replace Blosc2LZ rANS with adaptive four-stream Huffman coding		blosc2lz.c	ported (final form of 9f8723d1, combined in fca9a6c, 5907aa1, e5a3e63)
+M8	4669cb3a	2026-12-16	blizz	Specialize Blosc2LZ Huffman loops and dispatch BMI2 at runtime		blosc2lz.c shuffle.c shuffle.h	ported (final form of 9f8723d1, combined in fca9a6c, 5907aa1, e5a3e63)
+M8	f7f1afc5	2026-12-16	blizz	Rebalance Blosc2LZ levels and guard direct byte-plane encoding		blosc2lz.c	ported (final form of 9f8723d1, combined in fca9a6c, 5907aa1, e5a3e63)
+M8	45455ffc	2026-12-16	blizz	Split BMI2 fixed-stride Huffman decoders and guard direct-plane probe		blosc2lz.c	ported (final form of 9f8723d1, combined in fca9a6c, 5907aa1, e5a3e63)
 M8	4ebd30a1	2026-12-16	docs/build	Keep the Blosc2LZ chunk specification focused on header and block requirements			open
 M8	8dabd1cf	2026-12-17	n/a	Move ByteDelta core sources into blosc/ for plugin-free builds		blosc2.c blosc2lz.c bytedelta.c bytedelta.h filters-registry.c shuffle-bytedelta-avx2.c	open
 M8	b55e86f8	2026-12-17	docs/build	Enable Cygwin CI on pull requests and branch pushes			open
-M8	a2e357d7	2026-12-17	blizz	Use buffered writes for Blosc2LZ B2ND slices		b2nd.c	open
-M8	4ebec8ae	2026-12-17	blizz	Pack eligible BF16 weights losslessly in Blosc2LZ at levels 1–5		blosc2lz-nf12.c blosc2lz-nf12.h blosc2lz.c blosc2lz.h	open
-M8	f3bb7bdb	2026-12-18	blizz	Rename the unreleased Blosc2LZ codec to Blizz		b2nd.c blizz-nf12.c blizz-nf12.h blizz.c blizz.h blosc2.c	open
-M8	d51305ed	2026-12-18	blizz	Speed up lossless BF16 packing in Blizz and skip repeated rows		blizz-nf12.c blizz-nf12.h blizz.c	open
+M8	a2e357d7	2026-12-17	blizz	Use buffered writes for Blosc2LZ B2ND slices		b2nd.c	had it: our b2nd writes always go through a buffer; checked by the new tests (1c51c1e)
+M8	4ebec8ae	2026-12-17	blizz	Pack eligible BF16 weights losslessly in Blosc2LZ at levels 1–5		blosc2lz-nf12.c blosc2lz-nf12.h blosc2lz.c blosc2lz.h	ported (final form of 9f8723d1, combined in fca9a6c, 5907aa1, e5a3e63)
+M8	f3bb7bdb	2026-12-18	blizz	Rename the unreleased Blosc2LZ codec to Blizz		b2nd.c blizz-nf12.c blizz-nf12.h blizz.c blizz.h blosc2.c	ported (final form of 9f8723d1, combined in fca9a6c, 5907aa1, e5a3e63)
+M8	d51305ed	2026-12-18	blizz	Speed up lossless BF16 packing in Blizz and skip repeated rows		blizz-nf12.c blizz-nf12.h blizz.c	ported (final form of 9f8723d1, combined in fca9a6c, 5907aa1, e5a3e63)
 M8	0f8f828a	2026-12-18	port	Return an error for unknown compressor library names		blosc2.c	open
 M8	3bc7cf9d	2026-12-18	docs/build	Remove internal Blizz Huffman benchmark results			open
-M8	5b919ff9	2026-12-18	blizz	Avoid writing Blizz scratch data into dest with postfilters		blosc2.c	open
-M8	5e64cc05	2026-12-18	blizz	Reject non-extended chunk headers for Blizz		blosc2.c	open
+M8	5b919ff9	2026-12-18	blizz	Avoid writing Blizz scratch data into dest with postfilters		blosc2.c	ported (b38439a), for all codecs
+M8	5e64cc05	2026-12-18	blizz	Reject non-extended chunk headers for Blizz		blosc2.c	ported (5907aa1)
 M8	693d218a	2026-12-18	docs/build	Fix minor warnings and formatting in lz4_dict example			open
-M8	8bd06721	2026-12-18	blizz	Enable nf12_dense32 NEON path on all little-endian AArch64 targets		blizz-nf12.c blizz-nf12.h	open
+M8	8bd06721	2026-12-18	blizz	Enable nf12_dense32 NEON path on all little-endian AArch64 targets		blizz-nf12.c blizz-nf12.h	skipped: speed only; NF12 is scalar on AArch64 here, with the same bytes
 M8	a6a8cfd7	2026-12-18	port	Fix big-endian support in special chunks, frame offsets, and tests		blosc2.c frame.c	open
 M8	d92503d9	2026-12-18	docs/build	Add Linux s390x big-endian cross-compile CI job			open
 M8	7f527ab1	2026-12-15	check	check metalayer array capacity before appending		b2nd.c schunk.c	open
@@ -543,7 +543,7 @@ M8	382cbcaf	2026-12-18	docs/build	Skip slowest bulk tests in s390x QEMU CI job		
 M8	3ba47816	2026-12-18	release	Getting ready for release 3.10.0		blosc2.h	skipped: release
 M8	b04e42ed	2026-12-18	docs/build	Hey, we are almost 2 decades old!			open
 M8	885400e2	2026-12-18	release	Post 3.10.0 release actions done		blosc2.h	skipped: release
-M8	87a7d126	2026-12-21	blizz	Assemble Blizz blocks in parallel for tiled B2ND writes		b2nd.c blosc2.c context.h	open
+M8	87a7d126	2026-12-21	blizz	Assemble Blizz blocks in parallel for tiled B2ND writes		b2nd.c blosc2.c context.h	skipped: only changes C's parallel gather prefilter, which we do not have; same bytes
 M8	ea18a1bd	2026-12-21	n/a	frame: use `memcpy` for lazychunk trailer `nchunk` and `offset` writes		frame.c	open
 M8	a5b17f54	2026-12-21	n/a	Fix use-after-free in ndcell and ndmean error trace logging		ndcell.c ndmean.c	open
 M8	7dabce74	2026-12-21	docs/build	Populate static dependencies and MSVC static library name in blosc2.pc			open
