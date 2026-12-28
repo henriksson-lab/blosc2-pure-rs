@@ -1053,7 +1053,16 @@ fn bytedelta_context_typesize(ctx: &FilterCallbackContext<'_>) -> Option<usize> 
     }
 }
 
-#[cfg(any(test, feature = "plugin-bytedelta"))]
+/// Store every byte plane of `src` as byte deltas, for Blizz. Both have the same length.
+pub(crate) fn bytedelta_forward(typesize: usize, src: &[u8], dest: &mut [u8]) {
+    bytedelta_forward_core(typesize, src, dest);
+}
+
+/// The other direction of [`bytedelta_forward`].
+pub(crate) fn bytedelta_backward(typesize: usize, src: &[u8], dest: &mut [u8]) {
+    bytedelta_backward_core(typesize, src, dest);
+}
+
 fn bytedelta_forward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     if dest.len() < src.len() || !(1..=BLOSC2_MAXTYPESIZE).contains(&typesize) {
         return 1;
@@ -1062,11 +1071,16 @@ fn bytedelta_forward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     let stream_len = src.len() / typesize;
     for channel in 0..typesize {
         let base = channel * stream_len;
-        let mut previous = 0u8;
-        for i in 0..stream_len {
-            let value = src[base + i];
-            dest[base + i] = value.wrapping_sub(previous);
-            previous = value;
+        let (src, dest) = (
+            &src[base..base + stream_len],
+            &mut dest[base..base + stream_len],
+        );
+        let (Some(&first), Some(dest_first)) = (src.first(), dest.first_mut()) else {
+            break;
+        };
+        *dest_first = first;
+        for ((dest, value), previous) in dest[1..].iter_mut().zip(&src[1..]).zip(src) {
+            *dest = value.wrapping_sub(*previous);
         }
     }
 
@@ -1076,9 +1090,52 @@ fn bytedelta_forward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     0
 }
 
+/// The first part of [`undo_byte_delta`], for AVX2. Returns how many bytes it did.
+///
+/// # Safety
+///
+/// AVX2 must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn undo_byte_delta_avx2(src: &[u8], dest: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    let last_of_low = _mm256_set1_epi64x(0x0707_0707_0707_0707);
+    // Nothing in the low halves, and in the high halves the last byte of the low ones.
+    let spread = _mm256_unpacklo_epi64(_mm256_set1_epi8(-1), last_of_low);
+    let last = _mm256_set1_epi8(15);
+    let mut sum = _mm256_setzero_si256();
+    for (input, output) in src.chunks_exact(32).zip(dest.chunks_exact_mut(32)) {
+        // SAFETY: `input` has 32 bytes, which need not be aligned.
+        let mut x = unsafe { _mm256_loadu_si256(input.as_ptr().cast()) };
+        x = _mm256_add_epi8(x, _mm256_slli_epi64::<8>(x));
+        x = _mm256_add_epi8(x, _mm256_slli_epi64::<16>(x));
+        x = _mm256_add_epi8(x, _mm256_slli_epi64::<32>(x));
+        x = _mm256_add_epi8(x, _mm256_shuffle_epi8(x, spread));
+        // The sum of each half. Only one addition per round depends on the round before.
+        let sums = _mm256_shuffle_epi8(x, last);
+        x = _mm256_add_epi8(x, _mm256_permute2x128_si256::<0x08>(sums, sums));
+        x = _mm256_add_epi8(x, sum);
+        // SAFETY: `output` has 32 bytes, which need not be aligned.
+        unsafe { _mm256_storeu_si256(output.as_mut_ptr().cast(), x) };
+        let total = _mm256_add_epi8(sums, _mm256_permute2x128_si256::<0x01>(sums, sums));
+        sum = _mm256_add_epi8(sum, total);
+    }
+    src.len().min(dest.len()) / 32 * 32
+}
+
 /// Write the running sums of the bytes of `src` to `dest`, which has the same length.
-#[cfg(any(test, feature = "plugin-bytedelta"))]
 fn undo_byte_delta(src: &[u8], dest: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if src.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: just checked.
+        let done = unsafe { undo_byte_delta_avx2(src, dest) };
+        let mut previous = dest[done - 1];
+        for (input, output) in src[done..].iter().zip(&mut dest[done..]) {
+            previous = previous.wrapping_add(*input);
+            *output = previous;
+        }
+        return;
+    }
     #[cfg(all(
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "sse2"
@@ -1121,7 +1178,6 @@ fn undo_byte_delta(src: &[u8], dest: &mut [u8]) {
     }
 }
 
-#[cfg(any(test, feature = "plugin-bytedelta"))]
 fn bytedelta_backward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     if dest.len() < src.len() || !(1..=BLOSC2_MAXTYPESIZE).contains(&typesize) {
         return 1;
@@ -3435,11 +3491,24 @@ mod bitshuffle_simd {
             return false;
         }
 
-        super::shuffle(typesize, &src[..nbyte8], &mut scratch[..nbyte8]);
-        let planes = scratch[..nbyte8].chunks_exact(size8);
+        let planes = if typesize == 1 {
+            &src[..nbyte8]
+        } else {
+            super::shuffle(typesize, &src[..nbyte8], &mut scratch[..nbyte8]);
+            &scratch[..nbyte8]
+        };
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let planes = planes.chunks_exact(size8);
         for (plane, rows) in planes.zip(dest[..nbyte8].chunks_exact_mut(size8)) {
-            // SAFETY: SSE2 is present, and both slices have `size8` bytes, a multiple of 8.
-            unsafe { plane_to_bitrows_sse2(plane, rows) };
+            // SAFETY: the features are present, and both slices have `size8` bytes, a
+            // multiple of 8.
+            unsafe {
+                if has_avx2 {
+                    plane_to_bitrows_avx2(plane, rows);
+                } else {
+                    plane_to_bitrows_sse2(plane, rows);
+                }
+            }
         }
         true
     }
@@ -3461,12 +3530,27 @@ mod bitshuffle_simd {
             return false;
         }
 
-        let planes = scratch[..nbyte8].chunks_exact_mut(size8);
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let planes = if typesize == 1 {
+            &mut dest[..nbyte8]
+        } else {
+            &mut scratch[..nbyte8]
+        };
+        let planes = planes.chunks_exact_mut(size8);
         for (plane, rows) in planes.zip(src[..nbyte8].chunks_exact(size8)) {
-            // SAFETY: SSE2 is present, and both slices have `size8` bytes, a multiple of 8.
-            unsafe { bitrows_to_plane_sse2(rows, plane) };
+            // SAFETY: the features are present, and both slices have `size8` bytes, a
+            // multiple of 8.
+            unsafe {
+                if has_avx2 {
+                    bitrows_to_plane_avx2(rows, plane);
+                } else {
+                    bitrows_to_plane_sse2(rows, plane);
+                }
+            }
         }
-        super::unshuffle(typesize, &scratch[..nbyte8], &mut dest[..nbyte8]);
+        if typesize > 1 {
+            super::unshuffle(typesize, &scratch[..nbyte8], &mut dest[..nbyte8]);
+        }
         true
     }
 
@@ -3495,6 +3579,102 @@ mod bitshuffle_simd {
                 rows[kk * nrow + nrow - 1] = byte;
             }
         }
+    }
+
+    /// [`plane_to_bitrows_sse2`] for AVX2.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available, and both lengths the same multiple of 8.
+    #[target_feature(enable = "avx2")]
+    unsafe fn plane_to_bitrows_avx2(plane: &[u8], rows: &mut [u8]) {
+        let nrow = plane.len() / 8;
+        let mut rest = rows;
+        let mut rows: [&mut [u8]; 8] = std::array::from_fn(|_| {
+            let (row, tail) = std::mem::take(&mut rest).split_at_mut(nrow);
+            rest = tail;
+            row
+        });
+        for (ii, bytes) in plane.chunks_exact(32).enumerate() {
+            // SAFETY: `bytes` has 32 bytes, and the load need not be aligned.
+            let mut x = unsafe { arch::_mm256_loadu_si256(bytes.as_ptr().cast()) };
+            for row in rows.iter_mut().rev() {
+                let bits = arch::_mm256_movemask_epi8(x);
+                row[ii * 4..][..4].copy_from_slice(&bits.to_le_bytes());
+                x = arch::_mm256_add_epi8(x, x);
+            }
+        }
+        for ii in nrow / 4 * 4..nrow {
+            let bytes = std::array::from_fn(|kk| plane[ii * 8 + kk]);
+            let bits = trans_bit_8x8(u64::from_le_bytes(bytes)).to_le_bytes();
+            for (row, byte) in rows.iter_mut().zip(bits) {
+                row[ii] = byte;
+            }
+        }
+    }
+
+    /// [`bitrows_to_plane_sse2`] for AVX2.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available, and both lengths the same multiple of 8.
+    #[target_feature(enable = "avx2")]
+    unsafe fn bitrows_to_plane_avx2(rows: &[u8], plane: &mut [u8]) {
+        let nrow = rows.len() / 8;
+        let vectorizable = nrow - (nrow % 32);
+        let row_at = |kk: usize| &rows[kk * nrow..][..nrow];
+        let row: [&[u8]; 8] = std::array::from_fn(row_at);
+
+        for (ii, dest) in plane.chunks_exact_mut(256).enumerate() {
+            let mut ymm = [arch::_mm256_setzero_si256(); 8];
+            for (reg, row) in ymm.iter_mut().zip(row) {
+                let row = &row[ii * 32..][..32];
+                // SAFETY: `row` has 32 bytes, and the load need not be aligned.
+                *reg = unsafe { arch::_mm256_loadu_si256(row.as_ptr().cast()) };
+            }
+            // As in the SSE2 version, for each half of the registers.
+            for _ in 0..3 {
+                let prev = ymm;
+                for k in 0..4 {
+                    ymm[k * 2] = arch::_mm256_unpacklo_epi8(prev[k], prev[k + 4]);
+                    ymm[k * 2 + 1] = arch::_mm256_unpackhi_epi8(prev[k], prev[k + 4]);
+                }
+            }
+            let (low, high) = dest.split_at_mut(128);
+            let halves = low.chunks_exact_mut(16).zip(high.chunks_exact_mut(16));
+            for ((low, high), reg) in halves.zip(ymm) {
+                let x = trans_bit_8x8_avx2(reg);
+                // SAFETY: both parts have 16 bytes, and the store need not be aligned.
+                unsafe {
+                    arch::_mm256_storeu2_m128i(
+                        high.as_mut_ptr().cast(),
+                        low.as_mut_ptr().cast(),
+                        x,
+                    );
+                }
+            }
+        }
+        for ii in vectorizable..nrow {
+            let bits = std::array::from_fn(|kk| rows[kk * nrow + ii]);
+            let bytes = trans_bit_8x8(u64::from_le_bytes(bits)).to_le_bytes();
+            plane[ii * 8..][..8].copy_from_slice(&bytes);
+        }
+    }
+
+    /// [`trans_bit_8x8`] for four words.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn trans_bit_8x8_avx2(mut x: arch::__m256i) -> arch::__m256i {
+        use arch::*;
+        let mask = _mm256_set1_epi64x(0x00AA00AA00AA00AA);
+        let mut t = _mm256_and_si256(_mm256_xor_si256(x, _mm256_srli_epi64::<7>(x)), mask);
+        x = _mm256_xor_si256(_mm256_xor_si256(x, t), _mm256_slli_epi64::<7>(t));
+        let mask = _mm256_set1_epi64x(0x0000CCCC0000CCCC);
+        t = _mm256_and_si256(_mm256_xor_si256(x, _mm256_srli_epi64::<14>(x)), mask);
+        x = _mm256_xor_si256(_mm256_xor_si256(x, t), _mm256_slli_epi64::<14>(t));
+        let mask = _mm256_set1_epi64x(0x00000000F0F0F0F0);
+        t = _mm256_and_si256(_mm256_xor_si256(x, _mm256_srli_epi64::<28>(x)), mask);
+        _mm256_xor_si256(_mm256_xor_si256(x, t), _mm256_slli_epi64::<28>(t))
     }
 
     /// Inverse of [`plane_to_bitrows_sse2`].
@@ -6677,7 +6857,7 @@ mod tests {
     #[test]
     fn test_bitshuffle_dispatch_matches_scalar_for_typesizes_and_leftovers() {
         for typesize in [1usize, 2, 3, 4, 8, 16] {
-            for extra_elements in 0..8 {
+            for extra_elements in (0..8).chain(230..240).chain([1000]) {
                 let len = (40 + extra_elements) * typesize + (typesize / 2);
                 let data: Vec<u8> = (0..len)
                     .map(|i: usize| (i.wrapping_mul(37) ^ (i >> 3).wrapping_mul(11)) as u8)
