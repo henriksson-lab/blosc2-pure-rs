@@ -3,1145 +3,1016 @@
 //! BloscLZ is derived from FastLZ and is Blosc's default in-house codec.
 //! It targets very high (de)compression bandwidth on the small block sizes
 //! that Blosc uses, accepting a modest compression ratio in exchange.
+//! This is a port of BloscLZ 2.7.2 and gives the same bytes as the C code.
 //!
-//! The wire format encodes a stream of *literal runs* and *back-references*
-//! (LZ77-style copies). A 5-bit control byte selects between the two: low
-//! 5 bits are a literal run length (0–31), the high 3 bits are a match
-//! length (3–9) or an escape into the long-distance / long-length encoding
-//! (16-bit distance, length encoded as a chain of 255-extension bytes).
+//! A stream is a series of tokens. The high 3 bits of the first byte tell the kind:
 //!
-//! The encoder uses a small (≤ 16 KiB) hash table to find matches, performs
-//! a quick *entropy probe* (see `get_cratio_with_htab`) to bail out on
-//! incompressible input, and uses SIMD-accelerated match scanners on x86
-//! when available.
+//! - `0`: a run of 1 to 32 literals; the low 5 bits are the length minus one.
+//! - `1..=6`: a match of 3 to 8 bytes. The low 5 bits and the next byte are the
+//!   distance minus one.
+//! - `7`: a longer match. Extension bytes with the rest of the length stand before
+//!   the low byte of the distance; each 255 says that another one follows.
+//!
+//! If all 13 bits of the distance are set, 2 more bytes with a longer distance follow.
+//! The first token is always a literal run, with a marker in bit 5.
+//!
+//! The encoder first compresses a small part of the data without writing anything (see
+//! [`probe_ratio`]), and gives up if that part does not get smaller.
+//!
+//! The encoder and the decoder are each compiled a second time for AVX2. That changes the
+//! speed only: the results never depend on the CPU.
 
-/// Maximum number of bytes that can be emitted as a single literal run
-/// before the encoder must restart a new run (control byte rolls over).
-const MAX_COPY: u32 = 32;
-/// Maximum back-reference distance encodable in the short (2-byte) match
-/// form. Distances up to `MAX_FARDISTANCE` are encoded via the long form.
+/// Longest literal run of one token.
+const MAX_COPY: usize = 32;
+/// Shortest distance that needs the long form of a match, minus one.
 const MAX_DISTANCE: u32 = 8191;
-/// Maximum back-reference distance encodable at all (long form).
+/// Limit for the distance of any match.
 const MAX_FARDISTANCE: u32 = 65535 + MAX_DISTANCE - 1;
-/// log2 of the hash table size used for match search at the maximum level.
-const HASH_LOG: u8 = 14;
+/// log2 of the number of hash table entries at the highest level.
+const HASH_LOG: u32 = 14;
+const HASH_SIZE: usize = 1 << HASH_LOG;
 
-/// LZ4-style Fibonacci hash: multiply by the golden-ratio constant and
-/// keep the top `32 - hash_shift` bits.
-#[inline(always)]
-fn hash_function_shift_nonzero(seq: u32, hash_shift: u32) -> u32 {
-    debug_assert!(hash_shift < 32);
-    seq.wrapping_mul(2654435761) >> hash_shift
+/// Match lengths are counted from one byte after the first difference minus this,
+/// which makes them the real length minus two.
+const MATCH_SHIFT: usize = 3;
+/// Shortest match that is used, as such a length. It means the 6 bytes that get hashed.
+const MIN_MATCH_LEN: usize = 4;
+/// The bytes of a word that get hashed and must be equal in a match.
+const PREFIX6_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// Parts of the data that the probe looks at.
+const PROBE_HEAD: usize = 2048;
+const PROBE_TAIL: usize = 1024;
+/// The table of the probe is kept small, so that clearing it is cheap.
+const PROBE_HASH_LOG: u32 = 11;
+
+/// What depends on the compression level.
+struct Level {
+    /// log2 of the number of hash table entries.
+    hash_log: u32,
+    /// The more positions without a match, the larger the steps. A higher value delays that.
+    skip_shift: u32,
+    /// Let the steps grow exponentially up to this one, or slowly without a limit if it is 0.
+    max_step: usize,
+    /// Give up if the probe finds a lower compression ratio.
+    min_ratio: f64,
 }
 
-/// Unaligned native-endian load of a 32-bit word from `base + pos`.
-///
-/// # Safety
-///
-/// `base + pos .. base + pos + 4` must be readable.
-#[inline(always)]
-unsafe fn readu32_ptr(base: *const u8, pos: usize) -> u32 {
-    std::ptr::read_unaligned(base.add(pos).cast::<u32>())
+const fn level(hash_log: u32, skip_shift: u32, max_step: usize, min_ratio: f64) -> Level {
+    Level {
+        hash_log,
+        skip_shift,
+        max_step,
+        min_ratio,
+    }
 }
 
-/// Read `htab[idx]` without bounds checking.
+/// For the levels from 1 on.
+static LEVELS: [Level; 9] = [
+    level(11, 4, 256, 1.3),
+    level(11, 5, 256, 1.25),
+    level(11, 5, 128, 1.2),
+    level(11, 6, 0, 1.2),
+    level(12, 6, 0, 1.2),
+    level(13, 6, 0, 1.2),
+    level(13, 6, 0, 1.15),
+    level(13, 6, 0, 1.1),
+    // There is no probe at this level.
+    level(HASH_LOG, 6, 0, 1.0),
+];
+
+/// The hash table of the encoder.
 ///
-/// # Safety
-///
-/// `idx < htab.len()`.
-#[inline(always)]
-unsafe fn htab_get(htab: &[u32], idx: usize) -> u32 {
-    debug_assert!(idx < htab.len());
-    *htab.get_unchecked(idx)
+/// Using one again for many independent blocks avoids clearing it for each of them. The
+/// compressed bytes never depend on what it was used for before.
+pub struct HashState {
+    /// Entries below this are from earlier blocks. They count as position 0, like empty ones.
+    base: u32,
+    /// Raise `base` for the next block instead of clearing the table. This pays only for
+    /// blocks that do not fail the probe, and is a guess based on the last block.
+    tagged: bool,
+    table: Box<[u32; HASH_SIZE]>,
 }
 
-/// Write `htab[idx] = value` without bounds checking.
-///
-/// # Safety
-///
-/// `idx < htab.len()`.
-#[inline(always)]
-unsafe fn htab_set(htab: &mut [u32], idx: usize, value: u32) {
-    debug_assert!(idx < htab.len());
-    *htab.get_unchecked_mut(idx) = value;
+impl HashState {
+    pub fn new() -> Self {
+        // Not on the stack first, and zeroed by the allocator.
+        let table = vec![0; HASH_SIZE].into_boxed_slice();
+        HashState {
+            base: 0,
+            tagged: false,
+            table: table.try_into().expect("has this length"),
+        }
+    }
+
+    /// Forget all entries, for a pass over `span` bytes that uses the first `1 << hash_log`
+    /// entries. Returns what the pass must add to the positions that it stores.
+    #[inline(always)]
+    fn reset<const TAGGED: bool>(&mut self, hash_log: u32, span: usize) -> u32 {
+        // The callers limit it to an `i32`.
+        let span = span as u32;
+        if !TAGGED {
+            self.table[..1 << hash_log].fill(0);
+            // The entries of this pass must look old to the next tagged one.
+            self.base = self.base.max(span);
+            return 0;
+        }
+        if self.base > u32::MAX - span {
+            self.table.fill(0);
+            self.base = 0;
+        }
+        let base = self.base;
+        self.base += span;
+        base
+    }
+
+    /// Give out the first half of the table as 16-bit entries, all zero.
+    #[inline(always)]
+    fn reset_to_u16(&mut self) -> &mut [u16; HASH_SIZE] {
+        // The 16-bit pairs that stay behind mean nothing to other passes, so make the next
+        // tagged one clear everything.
+        self.tagged = false;
+        self.base = u32::MAX;
+        let half: &mut [u32; HASH_SIZE / 2] = self.table.first_chunk_mut().expect("is long enough");
+        half.fill(0);
+        // SAFETY: the same size in bytes, a lower alignment, and any bits are valid.
+        unsafe { &mut *std::ptr::from_mut(half).cast() }
+    }
 }
 
-/// Return the number of equal leading bytes shared by two non-equal
-/// machine words, taking endianness into account.
+impl Default for HashState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The position that a hash table entry stands for.
 #[inline(always)]
-fn matching_prefix_len(a: u64, b: u64) -> usize {
-    let diff = a ^ b;
-    debug_assert_ne!(diff, 0);
-    if cfg!(target_endian = "little") {
-        (diff.trailing_zeros() as usize) / 8
+fn entry_position<const TAGGED: bool>(entry: u32, base: u32) -> usize {
+    if TAGGED {
+        // No branch, as it would be hard to predict.
+        let valid = u32::from(entry >= base).wrapping_neg();
+        (entry.wrapping_sub(base) & valid) as usize
     } else {
-        (diff.leading_zeros() as usize) / 8
+        entry as usize
     }
 }
 
-/// Extend a "run" — a sequence of bytes equal to `data[ip - 1]` — starting
-/// at `ip`, by reading the source via `refp` and stopping at `ip_bound`.
-/// Returns the position of the first byte that breaks the run.
-///
-/// The raw reads need `ip <= ip_bound <= data.len()` and `refp <= ip`.
-#[inline]
-fn get_run(data: &[u8], mut ip: usize, ip_bound: usize, mut refp: usize) -> usize {
-    debug_assert!(ip > 0 && ip <= data.len());
-    let x = data[ip - 1];
-    let x8 = u64::from_ne_bytes([x; 8]);
-    let base = data.as_ptr();
-
-    while ip + 8 < ip_bound && refp + 8 <= data.len() {
-        // SAFETY: `refp + 8 <= data.len()` by the loop condition.
-        let ref_word = unsafe { std::ptr::read_unaligned(base.add(refp).cast::<u64>()) };
-        if ref_word != x8 {
-            let matched = matching_prefix_len(ref_word, x8);
-            return (ip + matched).min(ip_bound);
-        }
-        ip += 8;
-        refp += 8;
-    }
-
-    let end = ip + (ip_bound - ip).min(data.len() - refp);
-    // SAFETY: `end` keeps `refp` below `data.len()`; both advance together.
-    unsafe {
-        while ip < end && *base.add(refp) == x {
-            ip += 1;
-            refp += 1;
-        }
-    }
-    ip
-}
-
-/// Extend a match starting at `(ip, refp)` and return the first `ip`
-/// position whose byte differs from the corresponding reference byte
-/// (one past the mismatch, matching the upstream C convention).
-#[inline(always)]
-#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
-fn get_match(data: &[u8], ip: usize, ip_bound: usize, refp: usize) -> usize {
-    get_match_generic(data, ip, ip_bound, refp)
-}
-
-/// SSE2-accelerated match scanner that compares 16 bytes at a time
-/// (x86_64 variant).
+/// Load the 8 bytes at `pos`, the first one into the lowest bits.
 ///
 /// # Safety
 ///
-/// SSE2 must be available, `ip <= ip_bound <= data.len()` and `refp <= ip`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn get_match_16_x86_64(
-    data: &[u8],
-    mut ip: usize,
-    ip_bound: usize,
-    mut refp: usize,
-) -> usize {
-    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
-    let base = data.as_ptr();
-
-    while ip + 16 < ip_bound && refp + 16 <= data.len() {
-        let lhs = _mm_loadu_si128(base.add(ip) as *const __m128i);
-        let rhs = _mm_loadu_si128(base.add(refp) as *const __m128i);
-        let cmp = _mm_cmpeq_epi8(lhs, rhs);
-        let mask = _mm_movemask_epi8(cmp) as u32;
-        if mask != 0xFFFF {
-            return ip + ((!mask).trailing_zeros() as usize) + 1;
-        }
-        ip += 16;
-        refp += 16;
-    }
-    let end = ip + (ip_bound - ip).min(data.len() - refp);
-    while ip < end {
-        if *base.add(refp) != *base.add(ip) {
-            return ip + 1;
-        }
-        ip += 1;
-        refp += 1;
-    }
-    ip
-}
-
-/// SSE2-accelerated match scanner that compares 16 bytes at a time
-/// (32-bit x86 variant).
-///
-/// # Safety
-///
-/// SSE2 must be available, `ip <= ip_bound <= data.len()` and `refp <= ip`.
-#[cfg(target_arch = "x86")]
-#[target_feature(enable = "sse2")]
-unsafe fn get_match_16_x86(data: &[u8], mut ip: usize, ip_bound: usize, mut refp: usize) -> usize {
-    use std::arch::x86::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
-    let base = data.as_ptr();
-
-    while ip + 16 < ip_bound && refp + 16 <= data.len() {
-        let lhs = _mm_loadu_si128(base.add(ip) as *const __m128i);
-        let rhs = _mm_loadu_si128(base.add(refp) as *const __m128i);
-        let cmp = _mm_cmpeq_epi8(lhs, rhs);
-        let mask = _mm_movemask_epi8(cmp) as u32;
-        if mask != 0xFFFF {
-            return ip + ((!mask).trailing_zeros() as usize) + 1;
-        }
-        ip += 16;
-        refp += 16;
-    }
-    let end = ip + (ip_bound - ip).min(data.len() - refp);
-    while ip < end {
-        if *base.add(refp) != *base.add(ip) {
-            return ip + 1;
-        }
-        ip += 1;
-        refp += 1;
-    }
-    ip
-}
-
-/// Portable match scanner: compare 8 bytes at a time using unaligned
-/// 64-bit loads, then a byte-by-byte tail. Returns one past the first
-/// differing byte.
-///
-/// The raw reads need `ip <= ip_bound <= data.len()` and `refp <= ip`.
-#[inline]
-fn get_match_generic(data: &[u8], mut ip: usize, ip_bound: usize, mut refp: usize) -> usize {
-    let base = data.as_ptr();
-    while ip + 8 < ip_bound && refp + 8 <= data.len() {
-        // SAFETY: `ip + 8 < ip_bound <= data.len()` by the loop condition.
-        let ip_word = unsafe { std::ptr::read_unaligned(base.add(ip).cast::<u64>()) };
-        // SAFETY: `refp + 8 <= data.len()` by the loop condition.
-        let ref_word = unsafe { std::ptr::read_unaligned(base.add(refp).cast::<u64>()) };
-        if ip_word != ref_word {
-            let matched = matching_prefix_len(ip_word, ref_word);
-            return (ip + matched + 1).min(ip_bound);
-        }
-        ip += 8;
-        refp += 8;
-    }
-    let end = ip + (ip_bound - ip).min(data.len() - refp);
-    // SAFETY: `end` keeps `ip` and `refp` below `data.len()`; both advance together.
-    unsafe {
-        while ip < end {
-            if *base.add(refp) != *base.add(ip) {
-                return ip + 1;
-            }
-            ip += 1;
-            refp += 1;
-        }
-    }
-    ip
-}
-
-/// Choose between a run extender and a match extender based on `run`,
-/// and select the best available implementation. A zero biased distance
-/// (`run == true`) means the match overlaps with a single byte and is
-/// most efficiently handled as a run.
+/// `pos + 8 <= data.len()`.
 #[inline(always)]
-fn get_run_or_match<const USE_SSE2_MATCH: bool>(
-    data: &[u8],
-    ip: usize,
-    ip_bound: usize,
-    refp: usize,
-    run: bool,
-) -> usize {
-    if run {
-        get_run(data, ip, ip_bound, refp)
+unsafe fn read_u64(data: &[u8], pos: usize) -> u64 {
+    debug_assert!(pos + 8 <= data.len());
+    // SAFETY: as the caller promises.
+    u64::from_le(unsafe { data.as_ptr().add(pos).cast::<u64>().read_unaligned() })
+}
+
+/// Hash the first 6 bytes of a word to `hash_log` bits.
+#[inline(always)]
+fn hash6(word: u64, hash_log: u32) -> usize {
+    let hash = (word & PREFIX6_MASK).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - hash_log);
+    // Changes nothing, but shows the compiler that the index is good.
+    hash as usize & (HASH_SIZE - 1)
+}
+
+/// Compare the data at `ip` with the data at the earlier position `refp`. Returns the
+/// position after the first different byte, but at most `bound`.
+#[inline(always)]
+fn match_end(data: &[u8], ip: usize, bound: usize, refp: usize) -> usize {
+    assert!(refp <= ip && ip <= bound && bound <= data.len());
+    // Most matches are short.
+    if bound - ip >= 8 {
+        // SAFETY: both words end at `bound` or before.
+        let diff = unsafe { read_u64(data, ip) ^ read_u64(data, refp) };
+        if diff != 0 {
+            return ip + first_difference(diff) + 1;
+        }
+        return match_end_long(&data[..bound], ip + 8, refp + 8);
+    }
+    match_end_long(&data[..bound], ip, refp)
+}
+
+/// Index of the first byte that is not zero.
+#[inline(always)]
+fn first_difference(diff: u64) -> usize {
+    (diff.trailing_zeros() / 8) as usize
+}
+
+/// [`match_end`] up to the end of the data.
+#[inline(always)]
+fn match_end_long(data: &[u8], ip: usize, refp: usize) -> usize {
+    let (left, right) = (&data[ip..], &data[refp..]);
+    let mut done = 0;
+    // The compiler makes vector code of this.
+    for (a, b) in left.chunks_exact(64).zip(right.chunks_exact(64)) {
+        if a != b {
+            break;
+        }
+        done += 64;
+    }
+    for (a, b) in left[done..]
+        .chunks_exact(8)
+        .zip(right[done..].chunks_exact(8))
+    {
+        let a = u64::from_le_bytes(a.try_into().expect("8 bytes"));
+        let b = u64::from_le_bytes(b.try_into().expect("8 bytes"));
+        if a != b {
+            return ip + done + first_difference(a ^ b) + 1;
+        }
+        done += 8;
+    }
+    for (a, b) in left[done..].iter().zip(&right[done..]) {
+        done += 1;
+        if a != b {
+            break;
+        }
+    }
+    ip + done
+}
+
+/// Position after the match of `anchor` with `refp`, by the rule of [`match_end`]. `diff` is
+/// the difference of the words there, which must be 0 in the first 6 bytes.
+#[inline(always)]
+fn extend_match(data: &[u8], anchor: usize, bound: usize, refp: usize, diff: u64) -> usize {
+    if diff != 0 {
+        anchor + first_difference(diff) + 1
     } else {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if USE_SSE2_MATCH {
-            // SAFETY: `USE_SSE2_MATCH` is only set when SSE2 is available, and the
-            // callers pass `refp <= ip <= ip_bound < data.len()`.
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                get_match_16_x86_64(data, ip, ip_bound, refp)
-            }
-            // SAFETY: as above.
-            #[cfg(target_arch = "x86")]
-            unsafe {
-                get_match_16_x86(data, ip, ip_bound, refp)
-            }
-        } else {
-            get_match(data, ip, ip_bound, refp)
-        }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        get_match(data, ip, ip_bound, refp)
+        match_end(data, anchor + 8, bound, refp + 8)
     }
 }
 
-#[inline]
-fn output_has_space(op: usize, len: usize, op_limit: usize) -> bool {
-    match op.checked_add(len) {
-        Some(end) => end <= op_limit,
-        None => false,
-    }
-}
-
-/// Estimate the compression ratio of `data` cheaply, used for entropy
-/// probing before launching a full encode. Mirrors a streamlined version
-/// of [`compress`]: it walks the hash table and accumulates the number of
-/// output bytes that the real encoder would emit (`oc`), then returns
-/// `bytes_read / bytes_written`. Low ratios cause the caller to bail out
-/// and store the block uncompressed. `htab` must be zeroed.
-fn get_cratio_with_htab<const USE_SSE2_MATCH: bool>(
+/// Compress `data` without output, and return the ratio that this would give. It stops
+/// early if the data turns out to be compressible.
+///
+/// `table` must have been reset for this pass, which gave `base`.
+#[inline(always)]
+fn probe_ratio<const TAGGED: bool>(
     data: &[u8],
-    maxlen: usize,
-    minlen: usize,
-    ipshift: usize,
-    hash_shift: u32,
-    htab: &mut [u32],
+    table: &mut [u32; HASH_SIZE],
+    hash_log: u32,
+    base: u32,
 ) -> f64 {
-    // SAFETY of the raw accesses below: table entries are positions already
-    // passed, so `ref_offset <= ip`, and all words are read at `ip <= limit - 5`:
-    // the loops stop at `ip_limit`, and a match ends at `ip_bound` at the latest
-    // and then goes back by `ipshift` (4). A hash has `32 - hash_shift` bits, and
-    // `htab` that many entries.
-    let data_ptr = data.as_ptr();
-    let limit = maxlen.min(htab.len()).min(data.len());
-    if limit < 13 {
+    if data.len() < 16 {
         return 0.0;
     }
-    let ip_bound = limit - 1;
-    let ip_limit = limit - 12;
-    let mut oc: i64 = 0;
-    let mut copy: u8 = 4;
-    oc += 5;
+    let data = &data[..data.len().min(1 << hash_log)];
+    let bound = data.len() - 1;
+    let ip_limit = data.len() - 12;
+    let mut ip = 4;
+    let mut lit_start = 0;
+    let mut out_len = 0;
 
-    let mut ip = 0usize;
-    if hash_shift >= 32 {
-        while ip < ip_limit {
-            let anchor = ip;
+    while ip < ip_limit {
+        let anchor = ip;
+        // Unless a match is found.
+        ip = anchor + 1;
 
-            let seq = unsafe { readu32_ptr(data_ptr, ip) };
-            let ref_offset = unsafe { htab_get(htab, 0) as usize };
-
-            let distance = anchor - ref_offset;
-            unsafe { htab_set(htab, 0, anchor as u32) };
-
-            if distance == 0 || distance >= MAX_FARDISTANCE as usize {
-                oc += 1;
-                ip = anchor + 1;
-                copy += 1;
-                if copy == MAX_COPY as u8 {
-                    copy = 0;
-                    oc += 1;
-                }
-                continue;
-            }
-
-            if unsafe { readu32_ptr(data_ptr, ref_offset) } != seq {
-                oc += 1;
-                ip = anchor + 1;
-                copy += 1;
-                if copy == MAX_COPY as u8 {
-                    copy = 0;
-                    oc += 1;
-                }
-                continue;
-            }
-
-            ip = anchor + 4;
-            let ref_after = ref_offset + 4;
-            let distance_dec = distance - 1;
-            ip = get_run_or_match::<USE_SSE2_MATCH>(
-                data,
-                ip,
-                ip_bound,
-                ref_after,
-                distance_dec == 0,
-            );
-
-            debug_assert!(ip >= ipshift);
-            ip -= ipshift;
-            let len = ip - anchor;
-            if len < minlen {
-                oc += 1;
-                ip = anchor + 1;
-                copy += 1;
-                if copy == MAX_COPY as u8 {
-                    copy = 0;
-                    oc += 1;
-                }
-                continue;
-            }
-
-            if copy == 0 {
-                oc -= 1;
-            }
-            copy = 0;
-
-            if distance < MAX_DISTANCE as usize {
-                if len >= 7 {
-                    oc += ((len - 7) / 255 + 1) as i64;
-                }
-                oc += 2;
-            } else {
-                if len >= 7 {
-                    oc += ((len - 7) / 255 + 1) as i64;
-                }
-                oc += 4;
-            }
-
-            unsafe { htab_set(htab, 0, ip as u32) };
-            ip += 2;
-            oc += 1;
+        // SAFETY: `anchor < ip_limit`.
+        let word = unsafe { read_u64(data, anchor) };
+        let entry = &mut table[hash6(word, hash_log)];
+        let refp = entry_position::<TAGGED>(*entry, base);
+        *entry = anchor as u32 + base;
+        let distance = anchor.wrapping_sub(refp);
+        if distance == 0 || distance >= MAX_FARDISTANCE as usize {
+            continue;
         }
+        // SAFETY: `refp < anchor`, as a wrapped distance would have been too large.
+        let diff = word ^ unsafe { read_u64(data, refp) };
+        if diff & PREFIX6_MASK != 0 {
+            continue;
+        }
+
+        let end = extend_match(data, anchor, bound, refp, diff) - MATCH_SHIFT;
+        let len = end - anchor;
+        if len < MIN_MATCH_LEN {
+            continue;
+        }
+
+        let literals = anchor - lit_start;
+        out_len += literals + literals.div_ceil(MAX_COPY);
+        if len >= 7 {
+            out_len += (len - 7) / 255 + 1;
+        }
+        out_len += if distance <= MAX_DISTANCE as usize {
+            2
+        } else {
+            4
+        };
+
+        if end + 8 <= data.len() {
+            // SAFETY: just checked.
+            let word = unsafe { read_u64(data, end) };
+            table[hash6(word, hash_log)] = end as u32 + base;
+        }
+        ip = end + 2;
+        lit_start = ip;
+        // Clearly better than what any level asks for.
+        if ip >= 256 && ip * 5 >= (out_len + 1) * 8 {
+            break;
+        }
+    }
+
+    // One more control byte, even if the last group of literals is full.
+    let literals = ip - lit_start;
+    out_len += literals + literals / MAX_COPY + 1;
+    ip as f64 / out_len as f64
+}
+
+/// Append bytes to `out` at `*op`. Returns `None` if there is no room for them.
+#[inline(always)]
+fn emit<const N: usize>(out: &mut [u8], op: &mut usize, bytes: [u8; N]) -> Option<()> {
+    *out.get_mut(*op..)?.first_chunk_mut()? = bytes;
+    *op += N;
+    Some(())
+}
+
+/// Append literals. Returns `None` if there is no room for them.
+#[inline(always)]
+fn emit_literals(out: &mut [u8], op: &mut usize, literals: &[u8]) -> Option<()> {
+    let mut runs = literals.chunks_exact(MAX_COPY);
+    for run in &mut runs {
+        let dest = out.get_mut(*op..*op + MAX_COPY + 1)?;
+        dest[0] = MAX_COPY as u8 - 1;
+        dest[1..].copy_from_slice(run);
+        *op += MAX_COPY + 1;
+    }
+    let rest = runs.remainder();
+    if !rest.is_empty() {
+        let dest = out.get_mut(*op..*op + rest.len() + 1)?;
+        dest[0] = rest.len() as u8 - 1;
+        dest[1..].copy_from_slice(rest);
+        *op += rest.len() + 1;
+    }
+    Some(())
+}
+
+/// Append a match. `len` is the length minus two, `distance` the distance minus one.
+/// Returns `None` if there is no room for it.
+#[inline(always)]
+fn emit_match(out: &mut [u8], op: &mut usize, len: usize, distance: u32) -> Option<()> {
+    let is_far = distance >= MAX_DISTANCE;
+    let distance_high = if is_far { 31 } else { (distance >> 8) as u8 };
+    let far = distance.wrapping_sub(MAX_DISTANCE);
+    if len < 7 {
+        let first = ((len as u8) << 5) + distance_high;
+        return if is_far {
+            emit(out, op, [first, 255, (far >> 8) as u8, far as u8])
+        } else {
+            emit(out, op, [first, distance as u8])
+        };
+    }
+    emit(out, op, [(7 << 5) + distance_high])?;
+    let mut rest = len - 7;
+    while rest >= 255 {
+        emit(out, op, [255])?;
+        rest -= 255;
+    }
+    if is_far {
+        emit(out, op, [rest as u8, 255, (far >> 8) as u8, far as u8])
     } else {
-        while ip < ip_limit {
-            let anchor = ip;
+        emit(out, op, [rest as u8, distance as u8])
+    }
+}
 
-            let seq = unsafe { readu32_ptr(data_ptr, ip) };
-            let hval = hash_function_shift_nonzero(seq, hash_shift) as usize;
-            let ref_offset = unsafe { htab_get(htab, hval) as usize };
+/// How the main pass of the encoder looks up earlier positions.
+trait Table {
+    /// Store `pos` at `hash`. Returns the distance from `pos` to the position that was there
+    /// before, or `None` if it is not usable. A distance is never larger than `pos`.
+    fn replace(&mut self, hash: usize, pos: usize) -> Option<u32>;
+}
 
-            let distance = anchor - ref_offset;
-            unsafe { htab_set(htab, hval, anchor as u32) };
+struct Table32<'a, const TAGGED: bool> {
+    entries: &'a mut [u32; HASH_SIZE],
+    base: u32,
+}
 
-            if distance == 0 || distance >= MAX_FARDISTANCE as usize {
-                oc += 1;
+impl<const TAGGED: bool> Table for Table32<'_, TAGGED> {
+    #[inline(always)]
+    fn replace(&mut self, hash: usize, pos: usize) -> Option<u32> {
+        let entry = &mut self.entries[hash];
+        let refp = entry_position::<TAGGED>(*entry, self.base);
+        *entry = pos as u32 + self.base;
+        let distance = pos.wrapping_sub(refp);
+        // A position after `pos` would give a wrapped, large distance.
+        (distance != 0 && distance < MAX_FARDISTANCE as usize).then_some(distance as u32)
+    }
+}
+
+/// Entries are the low 16 bits of positions, so distances above 65535 come out too small.
+/// That does no harm, as the data is compared anyway.
+struct Table16<'a> {
+    entries: &'a mut [u16; HASH_SIZE],
+}
+
+impl Table for Table16<'_> {
+    #[inline(always)]
+    fn replace(&mut self, hash: usize, pos: usize) -> Option<u32> {
+        let entry = &mut self.entries[hash];
+        let distance = (pos as u16).wrapping_sub(*entry);
+        *entry = pos as u16;
+        // Never larger than `pos`, as only positions before it were stored in this pass. The
+        // comparison costs next to nothing, and nobody has to rely on that.
+        (distance != 0 && usize::from(distance) <= pos).then_some(distance.into())
+    }
+}
+
+/// The main pass of the encoder. Returns the length of the output, or `None` if there is
+/// no room for it. `input` has at least 16 bytes, and `table` is empty.
+#[inline(always)]
+fn encode(level: &Level, input: &[u8], out: &mut [u8], mut table: impl Table) -> Option<usize> {
+    let hash_log = level.hash_log;
+    let bound = input.len() - 1;
+    let ip_limit = input.len() - 12;
+    let mut ip = 4;
+    let mut op = 0;
+    let mut lit_start = 0;
+
+    'matches: while ip < ip_limit {
+        // Find the next match: its start, its length minus two and its distance minus one.
+        let (anchor, len, distance) = 'found: {
+            // Right after a match, first try the position after the last one that had the
+            // same data as `ip - 1`.
+            if lit_start > 0 {
+                let anchor = ip;
+                // SAFETY: `anchor < ip_limit`, and there was a match before it.
+                let (word, previous) =
+                    unsafe { (read_u64(input, anchor), read_u64(input, anchor - 1)) };
+                // The same distance as from `anchor` to the position after it.
+                let mut preferred = table.replace(hash6(previous, hash_log), anchor - 1);
+                if let Some(distance) = preferred {
+                    // SAFETY: the distance is not larger than `anchor - 1`.
+                    if unsafe { read_u64(input, anchor - distance as usize) } != word {
+                        preferred = None;
+                    }
+                }
+                let candidate = table.replace(hash6(word, hash_log), anchor);
+                if let Some(distance) = preferred.or(candidate) {
+                    let refp = anchor - distance as usize;
+                    // SAFETY: `refp < anchor < ip_limit`.
+                    let diff = word ^ unsafe { read_u64(input, refp) };
+                    if diff & PREFIX6_MASK == 0 {
+                        // SAFETY: `anchor < ip_limit`, 12 bytes before the end.
+                        let tail =
+                            unsafe { read_u64(input, anchor + 4) ^ read_u64(input, refp + 4) };
+                        let len = if tail != 0 {
+                            4 + first_difference(tail) + 1 - MATCH_SHIFT
+                        } else {
+                            match_end(input, anchor + 12, bound, refp + 12) - MATCH_SHIFT - anchor
+                        };
+                        // A short match at a long distance saves nothing.
+                        if len >= MIN_MATCH_LEN && !(len <= 5 && distance > MAX_DISTANCE) {
+                            break 'found (anchor, len, distance - 1);
+                        }
+                    }
+                }
                 ip = anchor + 1;
-                copy += 1;
-                if copy == MAX_COPY as u8 {
-                    copy = 0;
-                    oc += 1;
-                }
-                continue;
             }
 
-            if unsafe { readu32_ptr(data_ptr, ref_offset) } != seq {
-                oc += 1;
-                ip = anchor + 1;
-                copy += 1;
-                if copy == MAX_COPY as u8 {
-                    copy = 0;
-                    oc += 1;
+            let mut misses = 1usize << level.skip_shift;
+            // The first 4 bytes are always literals.
+            let back_limit = if lit_start > 0 { lit_start } else { 4 };
+            loop {
+                if ip >= ip_limit {
+                    break 'matches;
                 }
-                continue;
-            }
-
-            ip = anchor + 4;
-            let ref_after = ref_offset + 4;
-            let distance_dec = distance - 1;
-            ip = get_run_or_match::<USE_SSE2_MATCH>(
-                data,
-                ip,
-                ip_bound,
-                ref_after,
-                distance_dec == 0,
-            );
-
-            debug_assert!(ip >= ipshift);
-            ip -= ipshift;
-            let len = ip - anchor;
-            if len < minlen {
-                oc += 1;
-                ip = anchor + 1;
-                copy += 1;
-                if copy == MAX_COPY as u8 {
-                    copy = 0;
-                    oc += 1;
+                let anchor = ip;
+                // SAFETY: `anchor < ip_limit`.
+                let word = unsafe { read_u64(input, anchor) };
+                if let Some(distance) = table.replace(hash6(word, hash_log), anchor) {
+                    let mut refp = anchor - distance as usize;
+                    // SAFETY: `refp < anchor`.
+                    let diff = word ^ unsafe { read_u64(input, refp) };
+                    if diff & PREFIX6_MASK == 0 {
+                        let end = extend_match(input, anchor, bound, refp, diff) - MATCH_SHIFT;
+                        // A large step may have landed inside a match.
+                        let mut start = anchor;
+                        while start > back_limit && refp > 0 && input[start - 1] == input[refp - 1]
+                        {
+                            start -= 1;
+                            refp -= 1;
+                        }
+                        let len = end - start;
+                        if len >= MIN_MATCH_LEN && !(len <= 5 && distance > MAX_DISTANCE) {
+                            break 'found (start, len, distance - 1);
+                        }
+                        ip = anchor + 1;
+                        continue;
+                    }
                 }
-                continue;
-            }
 
-            if copy == 0 {
-                oc -= 1;
-            }
-            copy = 0;
-
-            if distance < MAX_DISTANCE as usize {
-                if len >= 7 {
-                    oc += ((len - 7) / 255 + 1) as i64;
+                let mut step = misses >> level.skip_shift;
+                if level.max_step == 0 {
+                    misses += 1;
+                } else if step >= level.max_step {
+                    step = level.max_step;
+                } else {
+                    misses += step;
                 }
-                oc += 2;
-            } else {
-                if len >= 7 {
-                    oc += ((len - 7) / 255 + 1) as i64;
-                }
-                oc += 4;
+                ip = anchor + step;
             }
+        };
 
-            let seq2 = unsafe { readu32_ptr(data_ptr, ip) };
-            let hval2 = hash_function_shift_nonzero(seq2, hash_shift) as usize;
-            unsafe { htab_set(htab, hval2, ip as u32) };
-            ip += 2;
-            oc += 1;
+        if anchor > lit_start {
+            let literals = &input[lit_start..anchor];
+            let source = input[lit_start..].first_chunk::<32>();
+            let dest = out
+                .get_mut(op..)
+                .and_then(|out| out.first_chunk_mut::<33>());
+            match (source, dest) {
+                // Always copying 32 bytes is faster. What follows overwrites the excess.
+                (Some(source), Some(dest)) if literals.len() < 32 => {
+                    dest[0] = literals.len() as u8 - 1;
+                    dest[1..].copy_from_slice(source);
+                    op += literals.len() + 1;
+                }
+                _ => emit_literals(out, &mut op, literals)?,
+            }
+        }
+        emit_match(out, &mut op, len, distance)?;
+
+        ip = anchor + len + 2;
+        lit_start = ip;
+    }
+
+    emit_literals(out, &mut op, &input[lit_start..])?;
+    out[0] |= MAX_COPY as u8;
+    Some(op)
+}
+
+/// Whether the data looks compressible enough for this level.
+#[inline(always)]
+fn probe<const TAGGED: bool>(level: &Level, input: &[u8], state: &mut HashState) -> bool {
+    let mut ratio_of = |part: &[u8]| {
+        let base = state.reset::<TAGGED>(PROBE_HASH_LOG, part.len());
+        probe_ratio::<TAGGED>(part, &mut state.table, PROBE_HASH_LOG, base)
+    };
+    let mut ratio = ratio_of(&input[..input.len().min(PROBE_HEAD)]);
+    if ratio < level.min_ratio && input.len() > 4096 {
+        // With BITSHUFFLE, the end can be compressible even if the start is not.
+        ratio = ratio.max(ratio_of(&input[input.len() - PROBE_TAIL..]));
+    }
+    state.tagged = ratio >= level.min_ratio;
+    state.tagged
+}
+
+#[inline(always)]
+fn compress_impl(
+    clevel: i32,
+    input: &[u8],
+    out: &mut [u8],
+    state: &mut HashState,
+) -> Option<usize> {
+    #[inline(always)]
+    fn probe_and_encode<const TAGGED: bool>(
+        level: &Level,
+        input: &[u8],
+        out: &mut [u8],
+        state: &mut HashState,
+    ) -> Option<usize> {
+        if !probe::<TAGGED>(level, input, state) {
+            return None;
+        }
+        let base = state.reset::<TAGGED>(level.hash_log, input.len());
+        let entries = &mut *state.table;
+        encode(level, input, out, Table32::<TAGGED> { entries, base })
+    }
+
+    if clevel >= 9 {
+        let entries = state.reset_to_u16();
+        encode(&LEVELS[8], input, out, Table16 { entries })
+    } else {
+        let level = &LEVELS[clevel as usize - 1];
+        if state.tagged {
+            probe_and_encode::<true>(level, input, out, state)
+        } else {
+            probe_and_encode::<false>(level, input, out, state)
         }
     }
+}
 
-    let ic = ip as f64;
-    if oc <= 0 {
-        return f64::INFINITY;
-    }
-    ic / oc as f64
+/// Whether the CPU has all that the `_avx2` functions are compiled for.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    use std::arch::is_x86_feature_detected as has;
+    has!("avx2") && has!("bmi1") && has!("bmi2")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+fn compress_avx2(
+    clevel: i32,
+    input: &[u8],
+    out: &mut [u8],
+    state: &mut HashState,
+) -> Option<usize> {
+    compress_impl(clevel, input, out, state)
+}
+
+/// Compress `input` into `output` using the BloscLZ codec, with a new hash table.
+///
+/// See [`compress_with_state`], which is faster for many blocks.
+pub fn compress(clevel: i32, input: &[u8], output: &mut [u8]) -> i32 {
+    compress_with_state(clevel, input, output, &mut HashState::new())
 }
 
 /// Compress `input` into `output` using the BloscLZ codec.
 ///
-/// `clevel` is the Blosc compression level in `0..=9`; higher values
-/// enlarge the search-hash table and disable the entropy-probe early-exit
-/// more aggressively. The input must be at least 16 bytes and the output
-/// buffer at least 66 bytes; the buffers must not overlap.
+/// `clevel` is the Blosc compression level from 1 to 9; higher ones count as 9. The input
+/// must be at least 16 bytes and the output buffer at least 66 bytes.
 ///
-/// Returns the number of bytes written to `output`, or `0` if the input
-/// is incompressible or the output buffer is too small.
-pub fn compress(clevel: i32, input: &[u8], output: &mut [u8]) -> i32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        compress_impl::<true>(clevel, input, output)
-    }
-    #[cfg(target_arch = "x86")]
-    {
-        if std::arch::is_x86_feature_detected!("sse2") {
-            compress_impl::<true>(clevel, input, output)
-        } else {
-            compress_impl::<false>(clevel, input, output)
-        }
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        compress_impl::<false>(clevel, input, output)
-    }
-}
-
-fn compress_impl<const USE_SSE2_MATCH: bool>(clevel: i32, input: &[u8], output: &mut [u8]) -> i32 {
-    let length = input.len();
-    let maxout = output.len().min(i32::MAX as usize);
-
+/// Returns the number of bytes written to `output`, or `0` if the input is
+/// incompressible, the output buffer is too small or the level is not above 0.
+/// `output` may have been changed even then.
+pub fn compress_with_state(
+    clevel: i32,
+    input: &[u8],
+    output: &mut [u8],
+    state: &mut HashState,
+) -> i32 {
     // C takes and returns `int` sizes.
-    if length < 16 || length > i32::MAX as usize || maxout < 66 {
+    const MAX_LEN: usize = i32::MAX as usize;
+    let maxout = output.len().min(MAX_LEN);
+    if clevel < 1 || input.len() < 16 || input.len() > MAX_LEN || maxout < 66 {
         return 0;
     }
-
-    let ipshift: usize = 4;
-    let minlen: usize = 4;
-
-    let hashlog_table: [u8; 10] = [
-        0,
-        HASH_LOG - 2,
-        HASH_LOG - 1,
-        HASH_LOG,
-        HASH_LOG,
-        HASH_LOG,
-        HASH_LOG,
-        HASH_LOG,
-        HASH_LOG,
-        HASH_LOG,
-    ];
-    let clevel = clevel.clamp(0, 9) as usize;
-    let hashlog = hashlog_table[clevel];
-
-    let mut maxlen = length;
-    if clevel < 2 {
-        maxlen /= 8;
-    } else if clevel < 4 {
-        maxlen /= 4;
-    } else if clevel < 7 {
-        maxlen /= 2;
+    let out = &mut output[..maxout];
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: the CPU has the features.
+        return unsafe { compress_avx2(clevel, input, out, state) }.unwrap_or(0) as i32;
     }
-
-    let hashlen = 1usize << hashlog;
-    let hash_shift = 32 - hashlog as u32;
-    let mut htab_storage = std::mem::MaybeUninit::<[u32; 1 << HASH_LOG]>::uninit();
-    // SAFETY: `hashlen <= 1 << HASH_LOG`, so the prefix is inside the storage,
-    // and it is zeroed before the slice is made. The rest is never used.
-    let htab = unsafe {
-        let ptr = htab_storage.as_mut_ptr().cast::<u32>();
-        ptr.write_bytes(0, hashlen);
-        std::slice::from_raw_parts_mut(ptr, hashlen)
-    };
-    let shift = length - maxlen;
-    let cratio = get_cratio_with_htab::<USE_SSE2_MATCH>(
-        &input[shift..],
-        maxlen,
-        minlen,
-        ipshift,
-        hash_shift,
-        htab,
-    );
-
-    let cratio_table: [f64; 10] = [0.0, 2.0, 1.5, 1.2, 1.2, 1.2, 1.2, 1.15, 1.1, 1.0];
-    if cratio < cratio_table[clevel] {
-        return 0;
-    }
-
-    htab.fill(0);
-
-    let ip_bound = length - 1;
-    let ip_limit = length - 12;
-    let mut op: usize = 0;
-    let op_limit = maxout;
-    let mut copy: u8 = 4;
-    if op + 5 > op_limit {
-        return 0;
-    }
-
-    let mut ip = 4usize;
-    output[op] = MAX_COPY as u8 - 1;
-    op += 1;
-    output[op..op + 4].copy_from_slice(&input[..4]);
-    op += 4;
-
-    // SAFETY of the raw accesses below: the reads and the hash table are used as in
-    // `get_cratio_with_htab`. Every write comes after a check of `op_limit` that
-    // covers it (`emit_literal!` checks for both of its bytes). The control byte at
-    // `op - copy - 1` was written before the last `copy` literals.
-    let input_ptr = input.as_ptr();
-    let output_ptr = output.as_mut_ptr();
-
-    macro_rules! write_u8 {
-        ($v:expr) => {{
-            unsafe {
-                *output_ptr.add(op) = $v;
-            }
-            op += 1;
-        }};
-    }
-
-    macro_rules! emit_literal {
-        ($anchor:expr) => {{
-            if op + 2 > op_limit {
-                return 0;
-            }
-            unsafe {
-                *output_ptr.add(op) = *input_ptr.add($anchor);
-            }
-            op += 1;
-            ip = $anchor + 1;
-            copy += 1;
-            if copy == MAX_COPY as u8 {
-                copy = 0;
-                write_u8!(MAX_COPY as u8 - 1);
-            }
-        }};
-    }
-
-    if hash_shift >= 32 {
-        while ip < ip_limit {
-            let anchor = ip;
-
-            let seq = unsafe { readu32_ptr(input_ptr, ip) };
-            let ref_offset = unsafe { htab_get(htab, 0) as usize };
-            let distance = ip - ref_offset;
-
-            unsafe { htab_set(htab, 0, ip as u32) };
-
-            if distance == 0 || distance >= MAX_FARDISTANCE as usize {
-                emit_literal!(anchor);
-                continue;
-            }
-
-            if unsafe { readu32_ptr(input_ptr, ref_offset) } != seq {
-                emit_literal!(anchor);
-                continue;
-            }
-
-            ip = anchor + 4;
-            let ref_after = ref_offset + 4;
-            let distance = distance - 1;
-            ip = get_run_or_match::<USE_SSE2_MATCH>(input, ip, ip_bound, ref_after, distance == 0);
-
-            debug_assert!(ip >= ipshift);
-            ip -= ipshift;
-            let len = ip - anchor;
-
-            if len < minlen || (len <= 5 && distance >= MAX_DISTANCE as usize) {
-                emit_literal!(anchor);
-                continue;
-            }
-
-            if copy > 0 {
-                unsafe {
-                    *output_ptr.add(op - copy as usize - 1) = copy - 1;
-                }
-            } else {
-                op -= 1;
-            }
-            copy = 0;
-
-            if distance < MAX_DISTANCE as usize {
-                if len < 7 {
-                    if op + 2 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(((len << 5) + (distance >> 8)) as u8);
-                    write_u8!((distance & 255) as u8);
-                } else {
-                    if op + 1 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(((7 << 5) + (distance >> 8)) as u8);
-                    let mut remaining = len - 7;
-                    while remaining >= 255 {
-                        if op + 1 > op_limit {
-                            return 0;
-                        }
-                        write_u8!(255);
-                        remaining -= 255;
-                    }
-                    if op + 2 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(remaining as u8);
-                    write_u8!((distance & 255) as u8);
-                }
-            } else {
-                let distance = distance - MAX_DISTANCE as usize;
-                if len < 7 {
-                    if op + 4 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(((len << 5) + 31) as u8);
-                    write_u8!(255);
-                    write_u8!((distance >> 8) as u8);
-                    write_u8!((distance & 255) as u8);
-                } else {
-                    if op + 1 > op_limit {
-                        return 0;
-                    }
-                    write_u8!((7 << 5) + 31);
-                    let mut remaining = len - 7;
-                    while remaining >= 255 {
-                        if op + 1 > op_limit {
-                            return 0;
-                        }
-                        write_u8!(255);
-                        remaining -= 255;
-                    }
-                    if op + 4 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(remaining as u8);
-                    write_u8!(255);
-                    write_u8!((distance >> 8) as u8);
-                    write_u8!((distance & 255) as u8);
-                }
-            }
-
-            unsafe { htab_set(htab, 0, ip as u32) };
-            ip += 2;
-
-            if op + 1 > op_limit {
-                return 0;
-            }
-            write_u8!(MAX_COPY as u8 - 1);
-        }
-    } else if clevel == 9 {
-        while ip < ip_limit {
-            let anchor = ip;
-
-            let seq = unsafe { readu32_ptr(input_ptr, ip) };
-            let hval = hash_function_shift_nonzero(seq, hash_shift) as usize;
-            let ref_offset = unsafe { htab_get(htab, hval) as usize };
-            let distance = ip - ref_offset;
-
-            unsafe { htab_set(htab, hval, ip as u32) };
-
-            if distance == 0 || distance >= MAX_FARDISTANCE as usize {
-                emit_literal!(anchor);
-                continue;
-            }
-
-            if unsafe { readu32_ptr(input_ptr, ref_offset) } != seq {
-                emit_literal!(anchor);
-                continue;
-            }
-
-            ip = anchor + 4;
-            let ref_after = ref_offset + 4;
-            let distance = distance - 1;
-            ip = get_run_or_match::<USE_SSE2_MATCH>(input, ip, ip_bound, ref_after, distance == 0);
-
-            debug_assert!(ip >= ipshift);
-            ip -= ipshift;
-            let len = ip - anchor;
-
-            if len < minlen || (len <= 5 && distance >= MAX_DISTANCE as usize) {
-                emit_literal!(anchor);
-                continue;
-            }
-
-            if copy > 0 {
-                unsafe {
-                    *output_ptr.add(op - copy as usize - 1) = copy - 1;
-                }
-            } else {
-                op -= 1;
-            }
-            copy = 0;
-
-            if distance < MAX_DISTANCE as usize {
-                if len < 7 {
-                    if op + 2 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(((len << 5) + (distance >> 8)) as u8);
-                    write_u8!((distance & 255) as u8);
-                } else {
-                    if op + 1 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(((7 << 5) + (distance >> 8)) as u8);
-                    let mut remaining = len - 7;
-                    while remaining >= 255 {
-                        if op + 1 > op_limit {
-                            return 0;
-                        }
-                        write_u8!(255);
-                        remaining -= 255;
-                    }
-                    if op + 2 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(remaining as u8);
-                    write_u8!((distance & 255) as u8);
-                }
-            } else {
-                let distance = distance - MAX_DISTANCE as usize;
-                if len < 7 {
-                    if op + 4 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(((len << 5) + 31) as u8);
-                    write_u8!(255);
-                    write_u8!((distance >> 8) as u8);
-                    write_u8!((distance & 255) as u8);
-                } else {
-                    if op + 1 > op_limit {
-                        return 0;
-                    }
-                    write_u8!((7 << 5) + 31);
-                    let mut remaining = len - 7;
-                    while remaining >= 255 {
-                        if op + 1 > op_limit {
-                            return 0;
-                        }
-                        write_u8!(255);
-                        remaining -= 255;
-                    }
-                    if op + 4 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(remaining as u8);
-                    write_u8!(255);
-                    write_u8!((distance >> 8) as u8);
-                    write_u8!((distance & 255) as u8);
-                }
-            }
-
-            let mut seq2 = unsafe { readu32_ptr(input_ptr, ip) };
-            let hval2 = hash_function_shift_nonzero(seq2, hash_shift) as usize;
-            unsafe { htab_set(htab, hval2, ip as u32) };
-            ip += 1;
-            seq2 >>= 8;
-            let hval3 = hash_function_shift_nonzero(seq2, hash_shift) as usize;
-            unsafe { htab_set(htab, hval3, ip as u32) };
-            ip += 1;
-
-            if op + 1 > op_limit {
-                return 0;
-            }
-            write_u8!(MAX_COPY as u8 - 1);
-        }
-    } else {
-        while ip < ip_limit {
-            let anchor = ip;
-
-            let seq = unsafe { readu32_ptr(input_ptr, ip) };
-            let hval = hash_function_shift_nonzero(seq, hash_shift) as usize;
-            let ref_offset = unsafe { htab_get(htab, hval) as usize };
-            let distance = ip - ref_offset;
-
-            unsafe { htab_set(htab, hval, ip as u32) };
-
-            if distance == 0 || distance >= MAX_FARDISTANCE as usize {
-                emit_literal!(anchor);
-                continue;
-            }
-
-            if unsafe { readu32_ptr(input_ptr, ref_offset) } != seq {
-                emit_literal!(anchor);
-                continue;
-            }
-
-            ip = anchor + 4;
-            let ref_after = ref_offset + 4;
-            let distance = distance - 1;
-            ip = get_run_or_match::<USE_SSE2_MATCH>(input, ip, ip_bound, ref_after, distance == 0);
-
-            debug_assert!(ip >= ipshift);
-            ip -= ipshift;
-            let len = ip - anchor;
-
-            if len < minlen || (len <= 5 && distance >= MAX_DISTANCE as usize) {
-                emit_literal!(anchor);
-                continue;
-            }
-
-            if copy > 0 {
-                unsafe {
-                    *output_ptr.add(op - copy as usize - 1) = copy - 1;
-                }
-            } else {
-                op -= 1;
-            }
-            copy = 0;
-
-            if distance < MAX_DISTANCE as usize {
-                if len < 7 {
-                    if op + 2 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(((len << 5) + (distance >> 8)) as u8);
-                    write_u8!((distance & 255) as u8);
-                } else {
-                    if op + 1 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(((7 << 5) + (distance >> 8)) as u8);
-                    let mut remaining = len - 7;
-                    while remaining >= 255 {
-                        if op + 1 > op_limit {
-                            return 0;
-                        }
-                        write_u8!(255);
-                        remaining -= 255;
-                    }
-                    if op + 2 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(remaining as u8);
-                    write_u8!((distance & 255) as u8);
-                }
-            } else {
-                let distance = distance - MAX_DISTANCE as usize;
-                if len < 7 {
-                    if op + 4 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(((len << 5) + 31) as u8);
-                    write_u8!(255);
-                    write_u8!((distance >> 8) as u8);
-                    write_u8!((distance & 255) as u8);
-                } else {
-                    if op + 1 > op_limit {
-                        return 0;
-                    }
-                    write_u8!((7 << 5) + 31);
-                    let mut remaining = len - 7;
-                    while remaining >= 255 {
-                        if op + 1 > op_limit {
-                            return 0;
-                        }
-                        write_u8!(255);
-                        remaining -= 255;
-                    }
-                    if op + 4 > op_limit {
-                        return 0;
-                    }
-                    write_u8!(remaining as u8);
-                    write_u8!(255);
-                    write_u8!((distance >> 8) as u8);
-                    write_u8!((distance & 255) as u8);
-                }
-            }
-
-            let seq2 = unsafe { readu32_ptr(input_ptr, ip) };
-            let hval2 = hash_function_shift_nonzero(seq2, hash_shift) as usize;
-            unsafe { htab_set(htab, hval2, ip as u32) };
-            ip += 2;
-
-            if op + 1 > op_limit {
-                return 0;
-            }
-            write_u8!(MAX_COPY as u8 - 1);
-        }
-    }
-
-    while ip <= ip_bound {
-        emit_literal!(ip);
-    }
-
-    if copy > 0 {
-        output[op - copy as usize - 1] = copy - 1;
-    } else {
-        op -= 1;
-    }
-
-    output[0] |= 1 << 5;
-
-    op as i32
+    compress_impl(clevel, input, out, state).unwrap_or(0) as i32
 }
 
-/// Append `len` bytes to the first `op` bytes of `output`, starting with those at `ref_pos`.
-/// If there are fewer than `len` of them, they repeat. Needs `ref_pos < op` and room for
-/// `len` bytes. Like C's `wild_copy`, it can write a few bytes more, if there is room.
+/// Copy `N` bytes at once, through a register if there is one of that size.
+///
+/// # Safety
+///
+/// `src` must be readable and `dest` writable for `N` bytes. They may overlap: everything is
+/// read before anything is written.
 #[inline(always)]
-fn copy_match(output: &mut [u8], op: usize, ref_pos: usize, len: usize) {
-    const WIDTH: usize = 16;
-    let distance = op - ref_pos;
-    if distance == 1 {
-        let byte = output[ref_pos];
-        output[op..op + len].fill(byte);
-        return;
-    }
-    if distance >= WIDTH && output.len() - op >= len + WIDTH {
-        let window = &mut output[ref_pos..op + len + WIDTH];
-        for start in (0..len).step_by(WIDTH) {
-            let bytes: [u8; WIDTH] = window[start..start + WIDTH].try_into().unwrap();
-            window[start + distance..][..WIDTH].copy_from_slice(&bytes);
+unsafe fn copy_block<const N: usize>(src: *const u8, dest: *mut u8) {
+    // SAFETY: as the caller promises, and byte arrays need no alignment.
+    unsafe { dest.cast::<[u8; N]>().write(src.cast::<[u8; N]>().read()) }
+}
+
+/// Row `d` has the indexes that repeat the first `d` bytes of a vector.
+static REPEAT: [[u8; 16]; 16] = {
+    let mut table = [[0; 16]; 16];
+    let mut row = 1;
+    while row < 16 {
+        let mut i = 0;
+        while i < 16 {
+            table[row][i] = (i % row) as u8;
+            i += 1;
         }
-        return;
+        row += 1;
     }
-    // Everything from `ref_pos` on repeats after `distance` bytes, so each step can copy
-    // all that is there already.
-    let mut done = 0;
-    while done < len {
-        let n = (distance + done).min(len - done);
-        output.copy_within(ref_pos..ref_pos + n, op + done);
-        done += n;
+    table
+};
+
+/// Fill 16 bytes with repetitions of the first `distance` bytes of `src`.
+///
+/// `SIMD` says that the CPU has what [`has_avx2`] asks for.
+#[inline(always)]
+fn repeat<const SIMD: bool>(src: [u8; 16], distance: usize) -> [u8; 16] {
+    let indexes = &REPEAT[distance];
+    #[cfg(target_arch = "x86_64")]
+    if SIMD {
+        use std::arch::x86_64::*;
+        // SAFETY: every CPU with AVX2 has SSSE3. The pointers are to arrays of 16 bytes.
+        return unsafe {
+            let mut out = [0; 16];
+            let src = _mm_loadu_si128(src.as_ptr().cast());
+            let indexes = _mm_loadu_si128(indexes.as_ptr().cast());
+            _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_shuffle_epi8(src, indexes));
+            out
+        };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is there at compile time. The pointers are to arrays of 16 bytes.
+        return unsafe {
+            let mut out = [0; 16];
+            let src = vld1q_u8(src.as_ptr());
+            vst1q_u8(
+                out.as_mut_ptr(),
+                vqtbl1q_u8(src, vld1q_u8(indexes.as_ptr())),
+            );
+            out
+        };
+    }
+    #[allow(unreachable_code)]
+    indexes.map(|i| src[usize::from(i & 15)])
+}
+
+/// Copy a match of `len` bytes that starts `distance` bytes before `op`. It may overwrite
+/// up to 32 bytes after the match, but nothing outside of `out`.
+#[inline(always)]
+fn copy_match<const SIMD: bool>(out: &mut [u8], op: usize, distance: usize, len: usize) {
+    assert!(distance != 0 && distance <= op && op <= out.len() && len <= out.len() - op);
+    if out.len() - op < 32 {
+        return copy_match_at_end(out, op, distance, len);
+    }
+    // SAFETY: there are `distance` bytes before `op` and at least 32 after it. Each step
+    // reads only what is before the place that it writes to.
+    unsafe {
+        let dest = out.as_mut_ptr().add(op);
+        let src = dest.sub(distance).cast_const();
+        if distance >= 32 {
+            copy_block::<32>(src, dest);
+        } else if distance >= 16 {
+            copy_block::<16>(src, dest);
+            copy_block::<16>(src.add(16), dest.add(16));
+        } else {
+            let block = repeat::<SIMD>(src.cast::<[u8; 16]>().read(), distance);
+            dest.cast::<[u8; 16]>().write(block);
+            let block = repeat::<SIMD>(src.add(16).cast::<[u8; 16]>().read(), distance);
+            dest.add(16).cast::<[u8; 16]>().write(block);
+        }
+    }
+    if len > 32 {
+        copy_match_rest(out, op, distance, len);
     }
 }
 
-/// Decompress a BloscLZ-encoded block.
-///
-/// Reads tokens from `input` and writes plain bytes into `output`. The
-/// decoder is bounds-safe: it never writes past `output.len()` and bails
-/// out on truncated or malformed input. The buffers must not overlap.
-///
-/// Returns the number of bytes written to `output`, or `0` if the input
-/// is corrupted or the output buffer is too small.
-pub fn decompress(input: &[u8], output: &mut [u8]) -> i32 {
-    let length = input.len();
-    let maxout = output.len();
+/// [`copy_match`] if there may be no room after the match.
+#[cold]
+#[inline(never)]
+fn copy_match_at_end(out: &mut [u8], op: usize, distance: usize, len: usize) {
+    if distance >= len {
+        out.copy_within(op - distance..op - distance + len, op);
+    } else {
+        for i in op..op + len {
+            out[i] = out[i - distance];
+        }
+    }
+}
 
-    if length == 0 {
-        return 0;
+/// Copy all but the first 32 bytes of a match, which are there already.
+#[inline(always)]
+fn copy_match_rest(out: &mut [u8], op: usize, distance: usize, len: usize) {
+    let end = op + len;
+    let mut cur = op + 32;
+    if distance == 1 {
+        let value = out[op];
+        out[cur..end].fill(value);
+        return;
+    }
+    if len > 4096 && distance <= 128 {
+        return copy_match_grow(out, op, op - distance, end);
     }
 
-    let mut ip: usize = 0;
-    let ip_limit = length;
-    let mut op: usize = 0;
-    let op_limit = maxout;
-    let input_ptr = input.as_ptr();
-    // SAFETY: all pointer reads below are guarded by explicit `ip + N >= ip_limit`
-    // bounds checks before the reads, matching the original safe-slice indexing.
-    // `input_ptr` points to `input.as_ptr()`, so `input_ptr.add(k)` is in-bounds
-    // whenever `k < ip_limit`.
-    let read = |ip: usize| -> u8 { unsafe { *input_ptr.add(ip) } };
-
-    // `length > 0` guarantees index 0 is in bounds.
-    let mut ctrl = (read(0) & 31) as u32;
-    ip += 1;
-
-    loop {
-        if ctrl >= 32 {
-            // Match
-            let mut len = (ctrl >> 5) as usize - 1;
-            let ofs = ((ctrl & 31) << 8) as usize;
-
-            if len == 6 {
-                loop {
-                    if ip + 1 >= ip_limit {
-                        return 0;
-                    }
-                    let code = read(ip) as usize;
-                    ip += 1;
-                    len = match len.checked_add(code) {
-                        Some(len) => len,
-                        None => return 0,
-                    };
-                    match len.checked_add(3) {
-                        Some(len_with_base) if output_has_space(op, len_with_base, op_limit) => {}
-                        _ => return 0,
-                    }
-                    if code != 255 {
-                        break;
-                    }
-                }
-            } else if ip + 1 >= ip_limit {
-                return 0;
+    // The match repeats itself after `distance` bytes, so also after a multiple of that. Take
+    // the first one that lets blocks of 32 bytes not overlap. It is below `distance + 32`, so
+    // it does not go back to before the source of the match.
+    let repeats_in_block = distance < 32 && 32 % distance == 0;
+    let distance = if distance < 32 {
+        distance * 32usize.div_ceil(distance)
+    } else {
+        distance
+    };
+    assert!(cur <= end && end <= out.len() && distance <= cur);
+    // SAFETY: the writes end at `end`, or after a check at `out.len()`. The reads end at the
+    // place of the write or before, and start at `cur - distance >= 0`.
+    unsafe {
+        let base = out.as_mut_ptr();
+        if repeats_in_block {
+            // All blocks are the same, so there is no need to load what was just stored.
+            let block = base.add(op).cast::<[u8; 32]>().read();
+            while end - cur >= 32 {
+                base.add(cur).cast::<[u8; 32]>().write(block);
+                cur += 32;
             }
-
-            let code = read(ip) as usize;
-            ip += 1;
-            len = match len.checked_add(3) {
-                Some(len) => len,
-                None => return 0,
-            };
-            let mut distance = match ofs
-                .checked_add(code)
-                .and_then(|distance| distance.checked_add(1))
-            {
-                Some(distance) => distance,
-                None => return 0,
-            };
-
-            // 16-bit distance
-            if code == 255 && ofs == (31 << 8) {
-                if ip + 1 >= ip_limit {
-                    return 0;
-                }
-                let mut long_ofs = (read(ip) as usize) << 8;
-                ip += 1;
-                long_ofs += read(ip) as usize;
-                ip += 1;
-                distance = match long_ofs
-                    .checked_add(MAX_DISTANCE as usize)
-                    .and_then(|distance| distance.checked_add(1))
-                {
-                    Some(distance) => distance,
-                    None => return 0,
-                };
-            }
-
-            if !output_has_space(op, len, op_limit) {
-                return 0;
-            }
-            if distance > op {
-                return 0;
-            }
-
-            if ip >= ip_limit {
-                break;
-            }
-            ctrl = read(ip) as u32;
-            ip += 1;
-
-            let ref_pos = op - distance;
-            let match_len = len;
-
-            copy_match(output, op, ref_pos, match_len);
-            op += match_len;
+        }
+        while end - cur >= 32 {
+            copy_block::<32>(base.add(cur - distance), base.add(cur));
+            cur += 32;
+        }
+        if out.len() - cur >= 32 {
+            copy_block::<32>(base.add(cur - distance), base.add(cur));
         } else {
-            // Literal
-            ctrl += 1;
-            let run_len = ctrl as usize;
-            if op + run_len > op_limit {
-                return 0;
-            }
-            if ip + run_len > ip_limit {
-                return 0;
-            }
+            std::ptr::copy_nonoverlapping(base.add(cur - distance), base.add(cur), end - cur);
+        }
+    }
+}
 
-            // Match C's literal path structure: copy exactly `run_len` bytes.
-            // The source and destination are disjoint (`input` vs `output`).
-            // SAFETY: both ranges were checked just above.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    input_ptr.add(ip),
-                    output.as_mut_ptr().add(op),
-                    run_len,
-                );
-            }
-            op += ctrl as usize;
-            ip += ctrl as usize;
+/// Fill `cur..end` with repetitions of `start..cur`, in larger and larger steps. This does
+/// not load again what was stored just before, which is slow.
+#[cold]
+#[inline(never)]
+fn copy_match_grow(out: &mut [u8], mut cur: usize, mut start: usize, end: usize) {
+    while cur < end {
+        let available = (cur - start).min(end - cur);
+        out.copy_within(start..start + available, cur);
+        cur += available;
+        // Large enough steps, and the source should stay in the cache.
+        if available >= 2048 {
+            start += available;
+        }
+    }
+}
 
-            if ip >= ip_limit {
-                break;
+/// Read the extension bytes of a match length from `input` at `*ip`, and add them to `len`.
+///
+/// Returns `None` if the length gets larger than `max_len`, or if the input ends before the
+/// byte that must follow.
+#[inline(never)]
+fn read_long_len(input: &[u8], ip: &mut usize, mut len: usize, max_len: usize) -> Option<usize> {
+    loop {
+        // No overflow, as `len` is checked after each step.
+        if let Some([255, 255, 255, 255, 255, 255, 255, 255, _]) = input[*ip..].first_chunk() {
+            len += 8 * 255;
+            *ip += 8;
+        } else {
+            let &[code, _] = input[*ip..].first_chunk()?;
+            len += usize::from(code);
+            *ip += 1;
+            if code != 255 {
+                return (len <= max_len).then_some(len);
             }
-            ctrl = read(ip) as u32;
+        }
+        if len > max_len {
+            return None;
+        }
+    }
+}
+
+/// Finish a stream from the token `ctrl` on, whose first byte has been read already.
+/// This does not need any room after the data. Returns the length of the output.
+#[inline(never)]
+fn decode_tail(
+    input: &[u8],
+    mut ip: usize,
+    out: &mut [u8],
+    mut op: usize,
+    mut ctrl: usize,
+) -> Option<usize> {
+    loop {
+        if ctrl >= MAX_COPY {
+            let mut len = (ctrl >> 5) + 2;
+            if ctrl >> 5 == 7 {
+                len = read_long_len(input, &mut ip, len, out.len() - op)?;
+            } else if input.len() - ip < 2 {
+                return None;
+            }
+            let mut distance = ((ctrl & 31) << 8) + usize::from(*input.get(ip)?);
+            ip += 1;
+            if distance == MAX_DISTANCE as usize {
+                let far = input.get(ip..)?.first_chunk()?;
+                distance += usize::from(u16::from_be_bytes(*far));
+                ip += 2;
+            }
+            distance += 1;
+            if len > out.len() - op || distance > op {
+                return None;
+            }
+            // C ends here before the copy too. No encoder ends a stream with a match.
+            let Some(&next) = input.get(ip) else {
+                return Some(op);
+            };
+            ctrl = next.into();
+            ip += 1;
+            copy_match::<false>(out, op, distance, len);
+            op += len;
+        } else {
+            let len = ctrl + 1;
+            let literals = input.get(ip..ip + len)?;
+            out.get_mut(op..op + len)?.copy_from_slice(literals);
+            op += len;
+            ip += len;
+            let Some(&next) = input.get(ip) else {
+                return Some(op);
+            };
+            ctrl = next.into();
             ip += 1;
         }
     }
+}
 
-    op as i32
+/// Input and output that must be left for a round of the fast loop: a token with 32 literals
+/// and the next one, up to the first byte of the one after that.
+const FAST_INPUT: usize = MAX_COPY + 6;
+const FAST_OUTPUT: usize = MAX_COPY + 32;
+
+/// Decode a stream. Returns the length of the output, or `None` if the stream is bad.
+#[inline(always)]
+fn decode<const SIMD: bool>(input: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut ctrl = usize::from(*input.first()?) & (MAX_COPY - 1);
+    let mut ip = 1;
+    let mut op = 0;
+
+    // What is left never gets below these inside of the loop, so it needs few checks.
+    let ip_limit = input.len().saturating_sub(FAST_INPUT);
+    let op_limit = out.len().saturating_sub(FAST_OUTPUT);
+    while ip < ip_limit && op < op_limit {
+        let src = input.as_ptr();
+        let dest = out.as_mut_ptr();
+        if ctrl < MAX_COPY {
+            // SAFETY: more than `FAST_INPUT` and `FAST_OUTPUT` bytes are left, which is enough
+            // for 32 literals and the byte after them.
+            unsafe {
+                copy_block::<MAX_COPY>(src.add(ip), dest.add(op));
+                op += ctrl + 1;
+                ip += ctrl + 1;
+                ctrl = usize::from(*src.add(ip));
+            }
+            ip += 1;
+            if ctrl < MAX_COPY {
+                continue;
+            }
+        }
+
+        // At least 6 bytes of input and 33 of output are left here.
+        if ctrl < 7 << 5 {
+            let len = (ctrl >> 5) + 2;
+            // SAFETY: there are 6 more bytes, and this reads at most 4.
+            let distance = unsafe {
+                let mut distance = ((ctrl & 31) << 8) + usize::from(*src.add(ip));
+                ip += 1;
+                if distance == MAX_DISTANCE as usize {
+                    let far = src.add(ip).cast::<[u8; 2]>().read();
+                    distance += usize::from(u16::from_be_bytes(far));
+                    ip += 2;
+                }
+                ctrl = usize::from(*src.add(ip));
+                ip += 1;
+                distance + 1
+            };
+            if distance > op {
+                return None;
+            }
+            // SAFETY: there are `distance` bytes before `op`, and at least 33 after it. The
+            // match has at most 8.
+            unsafe {
+                let dest = dest.add(op);
+                let src = dest.sub(distance).cast_const();
+                if distance >= 8 {
+                    copy_block::<8>(src, dest);
+                } else {
+                    let block = repeat::<SIMD>(src.cast::<[u8; 16]>().read(), distance);
+                    dest.cast::<[u8; 16]>().write(block);
+                }
+            }
+            op += len;
+            continue;
+        }
+
+        let mut len = usize::from(input[ip]);
+        if len != 255 {
+            len += 9;
+            ip += 1;
+        } else {
+            len = read_long_len(input, &mut ip, 9, out.len() - op)?;
+        }
+        let mut distance = ((ctrl & 31) << 8) + usize::from(*input.get(ip)?);
+        ip += 1;
+        if distance == MAX_DISTANCE as usize {
+            let far = input.get(ip..)?.first_chunk()?;
+            distance += usize::from(u16::from_be_bytes(*far));
+            ip += 2;
+        }
+        distance += 1;
+        if len > out.len() - op || distance > op {
+            return None;
+        }
+        // As in `decode_tail`.
+        let Some(&next) = input.get(ip) else {
+            return Some(op);
+        };
+        ctrl = next.into();
+        ip += 1;
+        copy_match::<SIMD>(out, op, distance, len);
+        op += len;
+    }
+    decode_tail(input, ip, out, op, ctrl)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+fn decompress_avx2(input: &[u8], out: &mut [u8]) -> Option<usize> {
+    decode::<true>(input, out)
+}
+
+/// Decompress a BloscLZ stream into `output`.
+///
+/// Returns the number of decompressed bytes, or `0` if the stream is bad or does not fit.
+/// `output` may have been changed anywhere even then.
+pub fn decompress(input: &[u8], output: &mut [u8]) -> i32 {
+    // C takes and returns `int` sizes.
+    let maxout = output.len().min(i32::MAX as usize);
+    let out = &mut output[..maxout];
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: the CPU has the features.
+        return unsafe { decompress_avx2(input, out) }.unwrap_or(0) as i32;
+    }
+    decode::<false>(input, out).unwrap_or(0) as i32
 }
 
 #[cfg(test)]
@@ -1248,13 +1119,15 @@ mod tests {
     #[test]
     fn copy_match_repeats_bytes_and_stays_in_the_output() {
         let lens: &[usize] = if cfg!(miri) {
-            &[3, 16, 40]
+            &[3, 16, 40, 70, 5000]
         } else {
-            &[0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 40, 64, 100, 300]
+            &[
+                0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 40, 64, 65, 100, 300, 4096, 4097, 20000,
+            ]
         };
         for distance in (1..=40).chain([64, 100]) {
             for &len in lens {
-                for room in [0usize, 1, 15, 16, 17, 40] {
+                for room in [0usize, 1, 31, 32, 70] {
                     for before in [0usize, 5] {
                         let op = before + distance;
                         let mut output: Vec<u8> = (0..op).map(|i| (i * 37 + 1) as u8).collect();
@@ -1263,11 +1136,20 @@ mod tests {
                             expected.push(expected[before + i]);
                         }
                         output.resize(op + len + room, 0xA5);
-                        copy_match(&mut output, op, before, len);
+                        let mut other = output.clone();
+                        copy_match::<false>(&mut output, op, distance, len);
                         assert_eq!(output[..op + len], expected, "{distance} {len} {room}");
-                        // What it writes after the match is a copy of decoded bytes too, and
-                        // not more than one step.
-                        assert!(output[op + len..].iter().skip(16).all(|&byte| byte == 0xA5));
+                        #[cfg(target_arch = "x86_64")]
+                        if has_avx2() {
+                            copy_match::<true>(&mut other, op, distance, len);
+                        } else {
+                            copy_match::<false>(&mut other, op, distance, len);
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        copy_match::<false>(&mut other, op, distance, len);
+                        assert_eq!(other, output, "{distance} {len} {room}");
+                        // It does not write more than 32 bytes after the match.
+                        assert!(output[op + len..].iter().skip(32).all(|&byte| byte == 0xA5));
                     }
                 }
             }
@@ -1365,96 +1247,21 @@ mod tests {
         }
     }
 
-    // Targeted tests that pin down `get_match_generic`'s return convention
-    // against C's `get_match` (c-blosc2/blosc/blosclz.c:148). These exist to
-    // close FINDINGS.md SUSPECT #10 — confirming whether Rust and C agree on
-    // where `ip` lands after a byte-level mismatch inside the 8-byte word loop.
-    //
-    // Important: the encoder does `ip -= ipshift(=4)` after get_match and the
-    // decoder does `len += 3`, so the total number of bytes actually copied on
-    // decode is `(returned_ip - call_site_ip) + 3`. For correctness with a
-    // real match of length L starting at `anchor`, the encoder calls
-    // get_match with `ip = anchor + 4`, so we need
-    // `(returned_ip - (anchor + 4)) + 3 == L`,
-    // i.e. `returned_ip == anchor + 1 + L`. Since anchor + 4 was the call
-    // site, that means get_match must advance ip by `L - 3` from where it was
-    // called — which is `L - 3` extra bytes, i.e. advance past the mismatch by
-    // one (to eat the first differing byte too). That's the C "one past
-    // mismatch" convention.
-    //
-    // Rust must therefore return the C-compatible one-past-mismatch position.
-
     #[test]
-    fn get_match_generic_stops_at_first_differing_byte_in_word() {
-        // Lay out two regions 32 bytes apart. Bytes 0..=3 match, byte 4 differs.
-        let mut data = vec![0u8; 128];
-        let ref_pos = 0usize;
-        let ip_pos = 32usize;
-        for i in 0..4 {
-            data[ref_pos + i] = 0xA0 + i as u8;
-            data[ip_pos + i] = 0xA0 + i as u8;
+    fn match_end_is_after_the_first_difference_or_at_the_bound() {
+        for (ip, refp) in [(40, 0), (40, 39), (140, 7)] {
+            for bound in ip..ip + 210 {
+                let mut data = vec![7u8; bound + 9];
+                assert_eq!(match_end(&data, ip, bound, refp), bound);
+                for pos in ip..bound {
+                    data[pos] = 8;
+                    assert_eq!(match_end(&data, ip, bound, refp), pos + 1);
+                    data[pos] = 7;
+                }
+            }
         }
-        // Byte 4 differs.
-        data[ref_pos + 4] = 0xEE;
-        data[ip_pos + 4] = 0xFF;
-        // Bytes 5..=7 arbitrary.
-        for i in 5..8 {
-            data[ref_pos + i] = 0x11;
-            data[ip_pos + i] = 0x22;
-        }
-
-        // ip_bound must allow the 8-byte word read at ip_pos (ip + 8 <= ip_bound).
-        let returned = get_match_generic(&data, ip_pos, ip_pos + 16, ref_pos);
-
-        assert_eq!(
-            returned - ip_pos,
-            5,
-            "Rust get_match_generic follows C's one-past-mismatch convention"
-        );
     }
 
-    #[test]
-    fn get_match_generic_matches_full_word_when_equal() {
-        // Two identical 16-byte regions: should advance by 16 and then stop at
-        // the remainder-loop boundary.
-        let mut data = vec![0u8; 64];
-        for i in 0..16 {
-            data[i] = 0x20 + i as u8;
-            data[32 + i] = 0x20 + i as u8;
-        }
-        // Byte 16 onwards differs so the remainder loop immediately stops.
-        data[16] = 0x55;
-        data[48] = 0xAA;
-
-        let returned = get_match_generic(&data, 32, 48, 0);
-        assert_eq!(
-            returned - 32,
-            16,
-            "Full-word matches advance ip by 8 per word; here 16 across two words"
-        );
-    }
-
-    #[test]
-    fn get_match_generic_handles_mismatch_at_byte_zero_of_word() {
-        // Bytes 0..=7 match. Bytes 8 differs (start of second word).
-        let mut data = vec![0u8; 64];
-        for i in 0..8 {
-            data[i] = 0xC0 + i as u8;
-            data[32 + i] = 0xC0 + i as u8;
-        }
-        data[8] = 0x00;
-        data[32 + 8] = 0xFF;
-
-        let returned = get_match_generic(&data, 32, 48, 0);
-        assert_eq!(
-            returned - 32,
-            9,
-            "First word all match, second word byte 0 differs, so advance one past the mismatch"
-        );
-    }
-
-    // End-to-end closure of SUSPECT #10: get_match_generic must match C's
-    // post-increment convention while still producing round-trippable output.
     #[test]
     fn rust_blosclz_output_roundtrips_with_nontrivial_match_lengths() {
         // Build data with a known long match at a near distance so the
@@ -1478,5 +1285,108 @@ mod tests {
         let dsize = decompress(&compressed[..csize as usize], &mut decompressed);
         assert_eq!(dsize as usize, data.len());
         assert_eq!(data, decompressed);
+    }
+
+    /// The kinds of data of upstream's test_blosclz_state.c.
+    fn pattern(kind: usize, len: usize) -> Vec<u8> {
+        let mut random = 42 + len as u32;
+        (0..len)
+            .map(|i| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                match kind {
+                    0 => (i % 7) as u8,
+                    1 => random as u8,
+                    2 if i < 27 => i as u8,
+                    2 if i < 335 => 0,
+                    2 => 129,
+                    3 => (random & 3) as u8,
+                    _ => (i / 257) as u8,
+                }
+            })
+            .collect()
+    }
+
+    fn check_state(state: &mut HashState, clevel: i32, input: &[u8], room: usize) {
+        let mut expected = vec![0; room];
+        let mut output = vec![0; room];
+        let len = compress(clevel, input, &mut expected);
+        assert_eq!(
+            compress_with_state(clevel, input, &mut output, state),
+            len,
+            "level {clevel}, {} bytes, room for {room}",
+            input.len()
+        );
+        let len = len as usize;
+        assert_eq!(output[..len], expected[..len]);
+        if len > 0 {
+            let mut back = vec![0; input.len()];
+            assert_eq!(decompress(&output[..len], &mut back), input.len() as i32);
+            assert_eq!(back, input);
+        }
+    }
+
+    // Upstream: test_blosclz_state.c
+    #[test]
+    fn output_does_not_depend_on_what_the_state_was_used_for() {
+        let mut state = HashState::new();
+        let sizes: &[usize] = if cfg!(miri) {
+            &[16, 65, 1024]
+        } else {
+            &[16, 31, 63, 64, 65, 127, 1024, 16000, 65536, 131073]
+        };
+        for kind in 0..5 {
+            for &size in sizes {
+                let input = pattern(kind, size);
+                for clevel in [1, 4, 2, 9, 3, 7, 5, 6, 8] {
+                    check_state(&mut state, clevel, &input, size + size / 20 + 66);
+                    check_state(&mut state, clevel, &input, 66);
+                }
+            }
+        }
+    }
+
+    // Upstream: test_blosclz_state.c
+    #[test]
+    fn old_hash_entries_are_forgotten_when_the_base_wraps() {
+        let input = [37; 16000];
+        let mut state = HashState::new();
+        // In the main pass, after the probe.
+        state.base = u32::MAX - 8000;
+        state.tagged = true;
+        state.table[HASH_SIZE - 1] = state.base - 1;
+        check_state(&mut state, 4, &input, input.len());
+        assert_eq!(state.base, 16000);
+        assert_eq!(state.table[HASH_SIZE - 1], 0);
+        // In the probe.
+        state.base = u32::MAX - 1;
+        state.tagged = true;
+        check_state(&mut state, 8, &input, input.len());
+        assert_eq!(state.base, 2048 + 16000);
+        // After a pass with plain positions, and after one with 16-bit entries.
+        for first in [1, 9] {
+            state = HashState::new();
+            check_state(&mut state, first, &input, input.len());
+            assert_eq!(state.tagged, first == 1);
+            check_state(&mut state, 8, &input, input.len());
+            assert!(state.tagged);
+            check_state(&mut state, 8, &input, input.len());
+        }
+        check_state(&mut state, 5, &pattern(1, 16000), 16000);
+        assert!(!state.tagged);
+    }
+
+    // Upstream: test_blosclz_bounds.c
+    #[test]
+    fn decompress_rejects_tokens_larger_than_the_output() {
+        let mut input = vec![0xff; 100_000];
+        input[..3].copy_from_slice(&[0, b'A', 0xe0]);
+        input[99_998..].copy_from_slice(&[1, 0]);
+        assert_eq!(decompress(&input, &mut vec![0; 65536]), 0);
+
+        let mut input = [b'X'; 33];
+        input[0] = 31;
+        assert_eq!(decompress(&input, &mut [0; 10]), 0);
     }
 }
