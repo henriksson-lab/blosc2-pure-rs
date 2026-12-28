@@ -157,7 +157,7 @@ fn emit_rerun_if_changed(path: &std::path::Path) {
                 entry.unwrap_or_else(|err| panic!("failed to read C-Blosc2 path entry: {err}"));
             emit_rerun_if_changed(&entry.path());
         }
-    } else if is_c_blosc2_build_input(path) {
+    } else if path.exists() && is_c_blosc2_build_input(path) {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 }
