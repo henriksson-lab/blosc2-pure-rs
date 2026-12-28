@@ -555,6 +555,7 @@ impl Drop for Lz4hcStream {
 }
 
 thread_local! {
+    static BLOSCLZ_STATE: RefCell<blosclz::HashState> = RefCell::new(blosclz::HashState::new());
     static LZ4_STREAM: RefCell<Option<Lz4Stream>> = const { RefCell::new(None) };
     static LZ4HC_STREAM: RefCell<Option<Lz4hcStream>> = const { RefCell::new(None) };
     static ZSTD_CCTX: RefCell<Option<Box<ZSTD_CCtx>>> = const { RefCell::new(None) };
@@ -1267,7 +1268,8 @@ pub fn compress_block_with_context(
     context: Option<CodecCallbackContext<'_>>,
 ) -> i32 {
     match compcode {
-        BLOSC_BLOSCLZ => blosclz::compress(clevel as i32, src, dest),
+        BLOSC_BLOSCLZ => BLOSCLZ_STATE
+            .with_borrow_mut(|state| blosclz::compress_with_state(clevel.into(), src, dest, state)),
         BLOSC_LZ4 => lz4_compress(clevel, src, dest),
         BLOSC_LZ4HC => lz4hc_compress(clevel, src, dest),
         BLOSC_ZLIB => zlib_compress(src, dest, clevel),
