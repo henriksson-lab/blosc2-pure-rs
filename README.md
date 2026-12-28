@@ -42,7 +42,8 @@ filter if C-Blosc2 before 3.4.1 has to read your files**: it can return wrong da
 - **Files of any size can be edited**: chunks stay on disk, and a change writes only what is new
 - **File locking** like C-Blosc2, for several programs that use a file at the same time
 - **Less reading**: slices read only the blocks they need, and threads can read ahead
-- New functions: `Schunk::insert_buffer`, `flush`, `refresh`, `chunk_range`, `get_sparse_items`, `B2ndArray::select_sparse` and `read_slice_into`, single blocks of
+- **One error type**, `Error`, with variants and the error code of C
+- New functions: `Schunk::create`, `begin_updates` and `end_updates`, `compact`, `lock`, `insert_buffer`, `flush`, `refresh`, `chunk_range`, `get_sparse_items`, `B2ndArray::select_sparse` and `read_slice_into`, single blocks of
   variable-length chunks, and chunks that C-Blosc 1.x can read
 - BloscLZ 2.7.2, and automatic block sizes like in current C-Blosc2
 
@@ -88,8 +89,7 @@ loader.
   - Files mapped into memory (`BLOSC2_IO_FILESYSTEM_MMAP`, `blosc2_stdio_mmap`, `BLOSC_PREFETCH_POPULATE`). If another process cuts a mapped file, the kernel
     kills the reader, and memory that others can change is no valid `&[u8]`. C-Blosc2 has mapping off by default too; there it made slices of cached files 1.0 to
     1.5 times faster than its default. For slow storage there is `blosc2_set_prefetch`.
-  - Putting many changes into one (`blosc2_schunk_begin_updates`, `blosc2_schunk_end_updates`), and `blosc2_schunk_compact`. Each call is one change.
-  - `blosc2_decompress_ctx` for a lazy chunk. Use the functions of `LazySchunk`.
+  - `blosc2_decompress_ctx`, `blosc2_getitem_ctx` and `blosc2_vlblock_get_nbytes_ctx` for a lazy chunk. Use the functions of `Schunk` or `LazySchunk`.
   - The environment variables `BLOSC_TRACE`, `BLOSC_INFO`, `BTUNE_TRADEOFF` and `BLOSC_MAX_CACHED_READERS`.
 - B2ND does not currently model C's internal `chunk_cache_s`; this is treated as a performance gap rather than a correctness requirement until profiling shows otherwise.
 - Rust-generated frames target format compatibility with C-Blosc2, not byte-for-byte identical output for every offsets chunk or special-value encoding strategy.
@@ -101,18 +101,17 @@ Changes are written at once and in place: only the new chunks, the index and the
 
 ```rust
 use blosc2_pure_rs::compress::{CParams, DParams};
-use blosc2_pure_rs::schunk::{Schunk, StdioParams};
+use blosc2_pure_rs::schunk::{Schunk, StdioParams, Storage};
 
 let dir = tempfile::tempdir().unwrap();
 let path = dir.path().join("data.b2frame");
-let mut schunk = Schunk::new(CParams::default(), DParams::default());
-schunk.append_buffer(&[1; 1000]).unwrap();
-schunk.append_buffer(&[2; 1000]).unwrap();
-schunk.to_file(path.to_str().unwrap()).unwrap();
-
-// Two handles of the file, as if they were in two programs
 let params = StdioParams { locking: true };
-let mut writer = Schunk::open_with(&path, 0, params).unwrap();
+let storage = Storage { contiguous: true, params };
+let mut writer = Schunk::create(&path, CParams::default(), DParams::default(), storage).unwrap();
+writer.append_buffer(&[1; 1000]).unwrap();
+writer.append_buffer(&[2; 1000]).unwrap();
+
+// Another handle of the file, as if it was in another program
 let mut reader = Schunk::open_with(&path, 0, params).unwrap();
 
 writer.set_slice(500, &[3; 1000]).unwrap();
@@ -123,14 +122,21 @@ assert_eq!(reader.get_slice(499, 2).unwrap(), [1, 3]);
 assert_eq!(reader.nchunks(), 2); // totals and metalayers need refresh()
 assert!(reader.refresh().unwrap());
 assert_eq!(reader.nchunks(), 3);
+
+// Many small changes are written together
+writer.begin_updates().unwrap();
+for nchunk in 0..3 {
+    writer.update_buffer(nchunk, &[nchunk as u8; 1000]).unwrap();
+}
+writer.end_updates().unwrap();
 ```
 
-**What is atomic.** If the program is killed or a write fails, the file has the old or the new version.
+**Many small changes.** Each change writes the index of all chunks, which has megabytes for a million chunks. Between `begin_updates()` and `end_updates()`,
+changes are collected and the index is written once. The changes stay in memory until then, or until there are about 48 MB of new chunks. If writing fails, those
+that were not written yet are undone. With locking, others wait until the end.
 
-- A change with more than 48 MB of new compressed chunks is done in parts. Each part is complete in the file, but the whole change is not atomic, and other
-  programs can see the parts.
-- C-Blosc2 has no such protection: a file can be damaged if C-Blosc2 is killed while it changes it.
-- A power failure can damage the file, unless `flush()` was called after the last change.
+**If the program is killed** during a change, the file has the old or the new version; changes with more than 48 MB of new compressed chunks are done in parts,
+each of which is complete. There is no such promise after a power failure, unless `flush()` was called after the last change.
 
 **Several programs.** Turn on locking if one program changes a file that others have open, in all of them: with `StdioParams { locking: true }`, or for all
 files with the environment variable `BLOSC_LOCKING=1`. C-Blosc2 since 3.2.0 uses the same lock files, called `data.b2frame.b2lock`, or `.b2lock` in a sparse directory.
@@ -138,6 +144,7 @@ files with the environment variable `BLOSC_LOCKING=1`. C-Blosc2 since 3.2.0 uses
 - Locking is off by default, as in C-Blosc2, and only protects from programs that use it too.
 - Without it, a handle shows the version that it knows until `refresh()` or its next change. If a chunk was overwritten, reading it is an error.
   If one of the programs uses C-Blosc2, it can also give wrong data without an error.
+- `lock()` gives a guard that keeps others out, to do several things as one.
 - There is no time limit for waiting. If a program needs the locks of several files, it should always take them in the same order.
 - Use the same path everywhere: programs that open a file through different links do not lock each other out.
 - C-Blosc2 does not support locking on NFS. On Linux it may work there; it was not tested.
@@ -146,7 +153,8 @@ files with the environment variable `BLOSC_LOCKING=1`. C-Blosc2 since 3.2.0 uses
 **After `fork()`**, a child process can go on using this crate. It gets new threads, and has none of the locks of its parent.
 
 **Free space.** Space of replaced and deleted chunks is used again by later changes. With long random editing, 2 to 10% of the file stayed unused, and
-more if it has few chunks (17 to 19% with 300 chunks). `cbytes` and `frame_len` include this space. `save` writes a new file without it. C-Blosc2 reads
+more if it has few chunks (17 to 19% with 300 chunks). `cbytes` and `frame_len` include this space. `compact(max_bytes)` closes the gaps
+and makes the file shorter, in as many steps as you like, which helps after deleting a lot. C-Blosc2 reads
 and changes such files, but does not use the space again. If it replaces a chunk by one of another size, it moves everything behind it.
 
 **When a file cannot be changed in place.** Some changes need a new file for the whole frame, for example if metalayers are added, or if other data
@@ -434,11 +442,10 @@ for chunk_start in (0..data.len()).step_by(100_000) {
 // Save to file, here in a temporary directory (`tempfile` crate)
 let dir = tempfile::tempdir().unwrap();
 let path = dir.path().join("data.b2frame");
-let path = path.to_str().unwrap();
-schunk.to_file(path).unwrap();
+schunk.to_file(&path).unwrap();
 
 // Read back
-let schunk2 = Schunk::open(path).unwrap();
+let schunk2 = Schunk::open(&path).unwrap();
 let restored = schunk2.decompress_chunk(0).unwrap();
 
 let mut restored_into = vec![0u8; 100_000];
@@ -453,7 +460,7 @@ assert_eq!(nbytes, 100_000);
 assert_eq!(cbytes, chunk.len());
 
 // Or keep chunks on disk and read only what is needed
-let lazy = Schunk::open_lazy_frame(path).unwrap();
+let lazy = Schunk::open_lazy_frame(&path).unwrap();
 let part = lazy.get_slice(1024, 256).unwrap();
 assert_eq!(part, data[1024..1024 + 256]);
 ```

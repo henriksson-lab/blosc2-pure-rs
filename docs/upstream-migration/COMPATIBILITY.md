@@ -116,6 +116,10 @@ Versions since `680ccb7` use LZ4 1.11.1 instead of 1.10.0. That changes the byte
 - More wrong arguments are errors: a number of threads that is not valid (it changes nothing now), a negative number of items, chunks of
   variable-length blocks that say they are stored raw, cells of NDCELL and NDMEAN beyond their limits.
 - Many error codes of the C-style functions are now those of C. A chunk number out of range is `BLOSC2_ERROR_INVALID_PARAM` everywhere.
+  `b2nd_open_c` for a file that is missing or damaged gives `BLOSC2_ERROR_FAILURE`, a lock that fails `BLOSC2_ERROR_LOCK`, a frame that cannot be opened
+  for its metalayers `BLOSC2_ERROR_FILE_OPEN`, and an array whose chunk or block shape changed `BLOSC2_ERROR_DATA`.
+  B2ND functions pass on the code for chunks that cannot be compressed, instead of `BLOSC2_ERROR_INVALID_PARAM`.
+- The texts of errors changed in places. Look at the variant of `Error` or at `code()`.
 - After an error, the destination of a compression can have any content.
 
 **Other**
@@ -127,7 +131,8 @@ Versions since `680ccb7` use LZ4 1.11.1 instead of 1.10.0. That changes the byte
 ### Different from C on purpose
 - **Without locking, a handle shows changes by others only after `refresh()` or its own next change.** C looks at the file before most reads. This holds for `chunk_range()`
   and VL-metalayers too, and for VL-metalayers also with locking.
-- A kill during a change leaves the old or the new version. C can leave a damaged file.
+- A kill during a single change leaves the old or the new version, or whole parts of a large change.
+- `end_updates` writes all changes at once; before that they are only known to the handle that makes them. C writes each of them.
 - `flush()` also works for sparse frames.
 - `b2nd_refresh` follows a new shape. If the chunk or block shape changed, it is an error.
 - Read-ahead threads read the data themselves, only when reads turn out to be slow. They also work on Windows and for sparse frames.
@@ -139,8 +144,22 @@ What is missing is in the [README](../../README.md#current-limitations).
 
 Compared with `372328d`. There is no compatibility layer.
 
+**`update_chunk` has a new meaning with nearly the same arguments.** Replace all calls by `update_buffer` first, then
+`replace_compressed_chunk` by `update_chunk`. A call that was forgotten still compiles, and gives an error when it runs, unless the data look like a chunk.
+
 | Before | Now |
 |---|---|
+| `Schunk::update_chunk(n, data)` | `update_buffer(n, data)`, as in C |
+| `Schunk::replace_compressed_chunk(n, chunk)` | `update_chunk(n, chunk)`, as in C |
+| `Schunk::replace_compressed_chunk_owned` | `update_compressed_chunk_owned` |
+| `Schunk::update_compressed_chunk_c` | `update_chunk_c` |
+| `Schunk::write_contiguous_frame_file_len(path)` | `write_contiguous_frame_path(path)` |
+| errors `&'static str`, `String` and `std::io::Error` of `Schunk`, `LazySchunk`, `B2ndArray` and the functions with C names for them | `Error`. It has variants, `code()`, and `source()` for errors of the system, and turns into `std::io::Error` with `?`. Functions for single chunks still have `&'static str` |
+| `blosc2_schunk_open`, `_open_c`, `_open_offset`, `_open_offset_c` give a `LazySchunk` | a `Schunk`, as in C. `blosc2_schunk_open_lazy` gives a `LazySchunk` |
+| `blosc2_schunk_new(cparams, dparams)` with a status code | the same with `storage: Option<&B2ndStorage>`, and a `Result`. `blosc2_schunk_new_c` has the status code |
+| `blosc2_schunk_copy(schunk, cparams, dparams)`, and `_copy_c` | the same with `storage: Option<&B2ndStorage>` |
+| `B2ndStorage` | new field `params: StdioParams`. Use `..Default::default()` |
+| paths as `&str` in `Schunk::open`, `to_file`, `blosc2_schunk_open`, `blosc2_schunk_to_file` | any `AsRef<Path>` |
 | field `Schunk::chunks` | `chunk(n)`, `chunks()`, `chunk_header(n)`. To change chunks, use the methods of `Schunk` |
 | `compressed_chunk_bytes(n)`, `compressed_chunk_bytes_owned(n)`, `compressed_chunk_view(n)` of `Schunk` | `chunk(n)`. It gives `ChunkBytes`, which can be used like `&[u8]` and shares the memory |
 | `blosc2_schunk_get_chunk_ref` | `blosc2_schunk_get_chunk`, which gives `ChunkBytes` |

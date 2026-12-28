@@ -4,7 +4,7 @@ Written 2026-12-28, before the work. What became of each commit is in the `statu
 `COMPATIBILITY.md`. The text below is the plan as it was; where it says "now" or "ours", it means `372328d`.
 
 **State:** M0 to M8 and S are done. Open is `1aae9481` (slices of arrays without a buffer of one chunk), which is only about speed.
-M9: the public functions were compared, and the API is being changed to what follows from that.
+M9 is done: the public functions were compared with those of C, and the API changed where that was better or closer to C.
 
 - From: `22e744e0` (2026-04-10, "3.0.0.dev"). Our `c-blosc2/` matches it exactly.
 - To: `9f8723d1` (2026-12-21, after v3.10.1). Fixed target; anything newer is a separate, small step at the end.
@@ -102,7 +102,7 @@ A `Schunk` opened from disk keeps the index and metadata in memory and reads chu
   chunk sizes vary; to be measured.
 - Unused space is found from the index when opening. This needs the length of every stored chunk; reading a million
   chunk headers may be too slow, so gaps may have to be worked out from the offsets alone. To be tested first.
-- Compacting only happens on request (`compact()`), never by itself.
+- Compacting only happens on request (`compact()`), and at the end of collected updates if they wrote a large part of the file.
 - The index of a 1 TB file with 1 MB chunks is about 8 MB before compression, and is written at every change, as in C.
   Many changes at once go through begin/end updates (M6), which writes it once.
 - To be proven first: that C reads such files, can change them, and that the index can move without leaving a gap
