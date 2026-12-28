@@ -3595,24 +3595,6 @@ fn delta_filter_slot(filters: &[u8; BLOSC2_MAX_FILTERS]) -> Option<usize> {
     filters.iter().position(|&filter| filter == BLOSC_DELTA)
 }
 
-fn active_filter_count(filters: &[u8; BLOSC2_MAX_FILTERS]) -> usize {
-    filters
-        .iter()
-        .filter(|&&filter| filter != BLOSC_NOFILTER)
-        .count()
-}
-
-fn c_raw_stream_decode_needs_memcpy_fallback(cparams: &CParams) -> bool {
-    let Some(delta_slot) = delta_filter_slot(&cparams.filters) else {
-        return false;
-    };
-    let active = active_filter_count(&cparams.filters);
-    active > 1
-        && cparams.filters[delta_slot + 1..]
-            .iter()
-            .all(|&filter| filter == BLOSC_NOFILTER)
-}
-
 /// Whether all filters are Blosc2's own, so that none of them is a user callback.
 fn only_builtin_filters(cparams: &CParams) -> bool {
     cparams.filters.iter().all(|&filter| {
@@ -4911,16 +4893,6 @@ fn compress_chunk_impl(
     all_zero_runs = all_zero_runs && filtered_zeros_decode_to_zeros(src, cparams);
 
     let memcpyed_len = BLOSC_EXTENDED_HEADER_LENGTH + src.len();
-    if any_literal_stream
-        && c_raw_stream_decode_needs_memcpy_fallback(cparams)
-        && check_output_budget(memcpyed_len, output_limit).is_ok()
-    {
-        return Ok(CompressedChunk::Raw {
-            flags: flags | BLOSC_MEMCPYED,
-            blocksize,
-        });
-    }
-
     // cbytes and the block offsets are i32. C never gets here because destsize is an i32
     // too, so it falls back to memcpy; without an output limit do the same.
     if output_pos > i32::MAX as usize && !all_zero_runs {
@@ -13779,7 +13751,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_delta_last_memcpy_fallback_keeps_prefilter_output() {
+    fn test_delta_last_with_raw_blocks_keeps_prefilter_output() {
         let data = noisy_bytes(1 << 16);
         let mut cparams = CParams {
             typesize: 4,

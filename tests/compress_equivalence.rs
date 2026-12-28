@@ -11,8 +11,9 @@ use blosc2_pure_rs::compress::{
     blosc2_vldecompress_block_ctx as rust_vldecompress_block_ctx,
     blosc2_vldecompress_block_ctx_c as rust_vldecompress_block_ctx_c,
     blosc2_vldecompress_ctx_c as rust_vldecompress_ctx_c, chunk_metainfo, chunk_sizes, compress,
-    decompress, decompress_into_with_dparams, validate_chunk, vlchunk_get_nblocks, vlcompress,
-    vldecompress, vldecompress_block, CParams, DParams, PostfilterParams,
+    decompress, decompress_into_with_dparams, decompress_with_dparams, get_items, validate_chunk,
+    vlchunk_get_nblocks, vlcompress, vldecompress, vldecompress_block, CContext, CParams, DParams,
+    PostfilterParams,
 };
 use blosc2_pure_rs::constants::*;
 use blosc2_pure_rs::header::ChunkHeader;
@@ -3848,4 +3849,158 @@ fn cbuffer_sizes_clamps_blocksize_like_c() {
             assert_eq!(rust, c, "nbytes {nbytes} blocksize {blocksize}");
         }
     }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+}
+
+fn c_version_is_at_least(major: u32, minor: u32, release: u32) -> bool {
+    let version = (
+        ffi::BLOSC2_VERSION_MAJOR,
+        ffi::BLOSC2_VERSION_MINOR,
+        ffi::BLOSC2_VERSION_RELEASE,
+    );
+    version >= (major, minor, release)
+}
+
+/// DELTA at any place among other filters: the bytes of C, and both read them.
+#[test]
+fn test_delta_pipelines_match_c() {
+    let _b = init_blosc2();
+    // Older ones overwrite the reference block after two filters, and threads use it too
+    // early if DELTA is not the first filter (fixed by 6f83c66f).
+    let c_is_right = c_version_is_at_least(3, 4, 1);
+    let max_filters = if c_is_right { 6 } else { 2 };
+    // Newer ones have other block sizes and codecs, but both read what the other wrote.
+    let same_bytes = !c_version_is_at_least(3, 4, 0);
+    let choices = [BLOSC_DELTA, BLOSC_SHUFFLE, BLOSC_BITSHUFFLE];
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut compressed = 0;
+    for round in 0..300 {
+        let typesize = [1usize, 2, 4, 8, 16, 3, 12][rng.below(7)];
+        let active = rng.below(max_filters) + 1;
+        let mut filters = [0u8; BLOSC2_MAX_FILTERS];
+        for filter in &mut filters[..active] {
+            *filter = choices[rng.below(3)];
+        }
+        filters[rng.below(active)] = BLOSC_DELTA;
+        // Holes between the filters.
+        for idx in (0..active).rev() {
+            let free = filters[idx + 1..].iter().take_while(|&&f| f == 0).count();
+            filters.swap(idx, idx + rng.below(free + 1));
+        }
+        let blocksize = typesize * 8 * (rng.below(200) + 5);
+        // C does not write the rest of a last item that is not complete.
+        let len = blocksize * rng.below(6) + typesize * (rng.below(300) + 1);
+        let noise = rng.below(3);
+        let data: Vec<u8> = (0..len)
+            .map(|i| match noise {
+                0 => (i / typesize / 7) as u8,
+                1 => (i / 50 + rng.below(4)) as u8,
+                _ => rng.below(256) as u8,
+            })
+            .collect();
+        let cparams = CParams {
+            compcode: [BLOSC_BLOSCLZ, BLOSC_LZ4, BLOSC_LZ4HC][rng.below(3)],
+            clevel: rng.below(9) as u8 + 1,
+            typesize: typesize as i32,
+            blocksize: blocksize as i32,
+            filters,
+            nthreads: 1,
+            ..Default::default()
+        };
+        let context = format!("round {round}, {len} bytes, noise {noise}: {cparams:?}");
+        let mut rust = vec![0u8; len + BLOSC2_MAX_OVERHEAD];
+        let rust_len = CContext::new(cparams.clone())
+            .compress_into(&data, &mut rust)
+            .unwrap();
+        rust.truncate(rust_len);
+        let c = c_compress_all(&data, &cparams);
+        assert!(!same_bytes || rust == c, "{context}");
+        let is_raw = rust[BLOSC2_CHUNK_FLAGS] & BLOSC_MEMCPYED != 0;
+        compressed += usize::from(!is_raw);
+        for nthreads in [1, 4] {
+            let threaded = CParams {
+                nthreads,
+                ..cparams.clone()
+            };
+            let chunk = compress(&data, &threaded).unwrap();
+            let dparams = DParams {
+                nthreads,
+                ..Default::default()
+            };
+            assert!(decompress_with_dparams(&chunk, &dparams).unwrap() == data);
+            assert!(decompress_with_dparams(&c, &dparams).unwrap() == data);
+            let used: Vec<u8> = filters.iter().copied().filter(|&f| f != 0).collect();
+            let only_first_is_delta = used[0] == BLOSC_DELTA && !used[1..].contains(&BLOSC_DELTA);
+            if nthreads > 1 && !only_first_is_delta && !c_is_right {
+                continue;
+            }
+            assert!(
+                c_decompress_threads(&chunk, len, nthreads) == data,
+                "C, {nthreads} threads: {context}"
+            );
+        }
+        let nitems = len / typesize;
+        let start = rng.below(nitems);
+        let count = rng.below(nitems - start) + 1;
+        let items = get_items(&rust, start, count).unwrap();
+        assert!(items == data[start * typesize..][..count * typesize]);
+    }
+    assert!(compressed > 100, "{compressed}");
+}
+
+fn c_compress_all(data: &[u8], cparams: &CParams) -> Vec<u8> {
+    let mut chunk = vec![0u8; data.len() + BLOSC2_MAX_OVERHEAD];
+    unsafe {
+        let mut c_cparams = ffi::blosc2_get_blosc2_cparams_defaults();
+        c_cparams.compcode = cparams.compcode;
+        c_cparams.clevel = cparams.clevel;
+        c_cparams.typesize = cparams.typesize;
+        c_cparams.blocksize = cparams.blocksize;
+        c_cparams.splitmode = cparams.splitmode;
+        c_cparams.filters = cparams.filters;
+        c_cparams.nthreads = 1;
+        let ctx = ffi::blosc2_create_cctx(c_cparams);
+        // C may write to its input.
+        let mut src = data.to_vec();
+        let len = ffi::blosc2_compress_ctx(
+            ctx,
+            src.as_mut_ptr().cast(),
+            src.len() as i32,
+            chunk.as_mut_ptr().cast(),
+            chunk.len() as i32,
+        );
+        ffi::blosc2_free_ctx(ctx);
+        assert!(len > 0, "{len}");
+        chunk.truncate(len as usize);
+    }
+    chunk
+}
+
+fn c_decompress_threads(chunk: &[u8], nbytes: usize, nthreads: i16) -> Vec<u8> {
+    let mut data = vec![0xA5u8; nbytes];
+    unsafe {
+        let mut dparams = ffi::blosc2_get_blosc2_dparams_defaults();
+        dparams.nthreads = nthreads;
+        let ctx = ffi::blosc2_create_dctx(dparams);
+        let len = ffi::blosc2_decompress_ctx(
+            ctx,
+            chunk.as_ptr().cast(),
+            chunk.len() as i32,
+            data.as_mut_ptr().cast(),
+            nbytes as i32,
+        );
+        ffi::blosc2_free_ctx(ctx);
+        assert_eq!(len, nbytes as i32);
+    }
+    data
 }

@@ -4020,8 +4020,7 @@ pub(crate) fn apply_filter_pipeline_for_compression_with_schunk_typesize(
             }
             BLOSC_DELTA => {
                 // The decoder undoes the reference block in place, so its reference
-                // is the input of this filter. C uses the original source here, which
-                // is the same thing only when DELTA is the first active filter.
+                // is the input of this filter.
                 let actual_dref = if block_offset == 0 {
                     inp
                 } else {
