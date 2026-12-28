@@ -178,11 +178,149 @@ fn hash6(word: u64, hash_log: u32) -> usize {
     hash as usize & (HASH_SIZE - 1)
 }
 
+/// What the encoder and the decoder do differently for some CPUs. The results are the same.
+trait Simd: Copy {
+    /// [`match_end`] for long matches. It is not inlined, to leave the registers to the
+    /// caller.
+    ///
+    /// # Safety
+    ///
+    /// `refp <= ip <= bound <= data.len()`.
+    unsafe fn match_end_long(self, data: &[u8], ip: usize, bound: usize, refp: usize) -> usize;
+
+    /// A set of bits, one per byte. The lowest one that is set is the first byte that differs.
+    fn differences(self, a: &[u8; 32], b: &[u8; 32]) -> u32;
+
+    /// Fill 16 bytes with repetitions of the first `distance` bytes of `src`.
+    fn repeat(self, src: [u8; 16], distance: usize) -> [u8; 16];
+}
+
+/// For any CPU that the crate was compiled for.
+#[derive(Clone, Copy)]
+struct Baseline;
+
+impl Simd for Baseline {
+    #[inline(never)]
+    unsafe fn match_end_long(self, data: &[u8], ip: usize, bound: usize, refp: usize) -> usize {
+        // SAFETY: as the caller promises.
+        unsafe { match_end_long_impl(self, data, ip, bound, refp) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn differences(self, a: &[u8; 32], b: &[u8; 32]) -> u32 {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is there on every x86-64 CPU. Both halves are 16 bytes.
+        unsafe {
+            let (a, b) = (a.as_ptr().cast::<__m128i>(), b.as_ptr().cast::<__m128i>());
+            let low = _mm_cmpeq_epi8(_mm_loadu_si128(a), _mm_loadu_si128(b));
+            let high = _mm_cmpeq_epi8(_mm_loadu_si128(a.add(1)), _mm_loadu_si128(b.add(1)));
+            !(_mm_movemask_epi8(low) as u32 | (_mm_movemask_epi8(high) as u32) << 16)
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn differences(self, a: &[u8; 32], b: &[u8; 32]) -> u32 {
+        for (i, (a, b)) in a.chunks_exact(8).zip(b.chunks_exact(8)).enumerate() {
+            let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+            let diff = word(a) ^ word(b);
+            if diff != 0 {
+                return 1 << (i * 8 + first_difference(diff));
+            }
+        }
+        0
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[inline(always)]
+    fn repeat(self, src: [u8; 16], distance: usize) -> [u8; 16] {
+        use std::arch::aarch64::*;
+        let mut out = [0; 16];
+        // SAFETY: NEON is there at compile time. The pointers are to arrays of 16 bytes.
+        unsafe {
+            let src = vld1q_u8(src.as_ptr());
+            let indexes = vld1q_u8(REPEAT[distance].as_ptr());
+            vst1q_u8(out.as_mut_ptr(), vqtbl1q_u8(src, indexes));
+        }
+        out
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[inline(always)]
+    fn repeat(self, src: [u8; 16], distance: usize) -> [u8; 16] {
+        REPEAT[distance].map(|i| src[usize::from(i & 15)])
+    }
+}
+
+/// Exists only if the CPU has AVX2, so all code that gets one may use that.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct Avx2(());
+
+#[cfg(target_arch = "x86_64")]
+impl Avx2 {
+    #[inline]
+    fn detect() -> Option<Self> {
+        use std::arch::is_x86_feature_detected as has;
+        has!("avx2").then_some(Avx2(()))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Simd for Avx2 {
+    #[inline(always)]
+    unsafe fn match_end_long(self, data: &[u8], ip: usize, bound: usize, refp: usize) -> usize {
+        #[target_feature(enable = "avx2")]
+        #[inline(never)]
+        unsafe fn with_avx2(
+            simd: Avx2,
+            data: &[u8],
+            ip: usize,
+            bound: usize,
+            refp: usize,
+        ) -> usize {
+            // SAFETY: as the caller promises.
+            unsafe { match_end_long_impl(simd, data, ip, bound, refp) }
+        }
+        // SAFETY: the CPU has the features. The rest is as the caller promises.
+        unsafe { with_avx2(self, data, ip, bound, refp) }
+    }
+
+    #[inline(always)]
+    fn differences(self, a: &[u8; 32], b: &[u8; 32]) -> u32 {
+        use std::arch::x86_64::*;
+        // SAFETY: the CPU has AVX2. The pointers are to arrays of 32 bytes.
+        unsafe {
+            let a = _mm256_loadu_si256(a.as_ptr().cast());
+            let b = _mm256_loadu_si256(b.as_ptr().cast());
+            !_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+        }
+    }
+
+    #[inline(always)]
+    fn repeat(self, src: [u8; 16], distance: usize) -> [u8; 16] {
+        use std::arch::x86_64::*;
+        let mut out = [0; 16];
+        // SAFETY: every CPU with AVX2 has SSSE3. The pointers are to arrays of 16 bytes.
+        unsafe {
+            let src = _mm_loadu_si128(src.as_ptr().cast());
+            let indexes = _mm_loadu_si128(REPEAT[distance].as_ptr().cast());
+            _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_shuffle_epi8(src, indexes));
+        }
+        out
+    }
+}
+
 /// Compare the data at `ip` with the data at the earlier position `refp`. Returns the
 /// position after the first different byte, but at most `bound`.
+///
+/// # Safety
+///
+/// `refp <= ip <= bound <= data.len()`.
 #[inline(always)]
-fn match_end(data: &[u8], ip: usize, bound: usize, refp: usize) -> usize {
-    assert!(refp <= ip && ip <= bound && bound <= data.len());
+unsafe fn match_end(simd: impl Simd, data: &[u8], ip: usize, bound: usize, refp: usize) -> usize {
+    debug_assert!(refp <= ip && ip <= bound && bound <= data.len());
     // Most matches are short.
     if bound - ip >= 8 {
         // SAFETY: both words end at `bound` or before.
@@ -190,9 +328,9 @@ fn match_end(data: &[u8], ip: usize, bound: usize, refp: usize) -> usize {
         if diff != 0 {
             return ip + first_difference(diff) + 1;
         }
-        return match_end_long(&data[..bound], ip + 8, refp + 8);
     }
-    match_end_long(&data[..bound], ip, refp)
+    // SAFETY: as the caller promises.
+    unsafe { simd.match_end_long(data, ip, bound, refp) }
 }
 
 /// Index of the first byte that is not zero.
@@ -201,46 +339,70 @@ fn first_difference(diff: u64) -> usize {
     (diff.trailing_zeros() / 8) as usize
 }
 
-/// [`match_end`] up to the end of the data.
+/// The code of [`Simd::match_end_long`].
+///
+/// # Safety
+///
+/// `refp <= ip <= bound <= data.len()`.
 #[inline(always)]
-fn match_end_long(data: &[u8], ip: usize, refp: usize) -> usize {
-    let (left, right) = (&data[ip..], &data[refp..]);
-    let mut done = 0;
-    // The compiler makes vector code of this.
-    for (a, b) in left.chunks_exact(64).zip(right.chunks_exact(64)) {
-        if a != b {
+unsafe fn match_end_long_impl(
+    simd: impl Simd,
+    data: &[u8],
+    mut ip: usize,
+    bound: usize,
+    mut refp: usize,
+) -> usize {
+    debug_assert!(refp <= ip && ip <= bound && bound <= data.len());
+    // SAFETY of all reads: they end at `bound` or before, and those from `refp` end earlier.
+    while bound - ip >= 32 {
+        let mask = unsafe {
+            let base = data.as_ptr();
+            simd.differences(&*base.add(ip).cast(), &*base.add(refp).cast())
+        };
+        if mask != 0 {
+            return ip + mask.trailing_zeros() as usize + 1;
+        }
+        ip += 32;
+        refp += 32;
+    }
+    while bound - ip >= 8 {
+        let diff = unsafe { read_u64(data, ip) ^ read_u64(data, refp) };
+        if diff != 0 {
+            return ip + first_difference(diff) + 1;
+        }
+        ip += 8;
+        refp += 8;
+    }
+    while ip < bound {
+        ip += 1;
+        if data[ip - 1] != data[refp] {
             break;
         }
-        done += 64;
+        refp += 1;
     }
-    for (a, b) in left[done..]
-        .chunks_exact(8)
-        .zip(right[done..].chunks_exact(8))
-    {
-        let a = u64::from_le_bytes(a.try_into().expect("8 bytes"));
-        let b = u64::from_le_bytes(b.try_into().expect("8 bytes"));
-        if a != b {
-            return ip + done + first_difference(a ^ b) + 1;
-        }
-        done += 8;
-    }
-    for (a, b) in left[done..].iter().zip(&right[done..]) {
-        done += 1;
-        if a != b {
-            break;
-        }
-    }
-    ip + done
+    ip
 }
 
 /// Position after the match of `anchor` with `refp`, by the rule of [`match_end`]. `diff` is
 /// the difference of the words there, which must be 0 in the first 6 bytes.
+///
+/// # Safety
+///
+/// `refp < anchor` and `anchor + 8 <= bound <= data.len()`.
 #[inline(always)]
-fn extend_match(data: &[u8], anchor: usize, bound: usize, refp: usize, diff: u64) -> usize {
+unsafe fn extend_match(
+    simd: impl Simd,
+    data: &[u8],
+    anchor: usize,
+    bound: usize,
+    refp: usize,
+    diff: u64,
+) -> usize {
     if diff != 0 {
         anchor + first_difference(diff) + 1
     } else {
-        match_end(data, anchor + 8, bound, refp + 8)
+        // SAFETY: as the caller promises.
+        unsafe { match_end(simd, data, anchor + 8, bound, refp + 8) }
     }
 }
 
@@ -250,6 +412,7 @@ fn extend_match(data: &[u8], anchor: usize, bound: usize, refp: usize, diff: u64
 /// `table` must have been reset for this pass, which gave `base`.
 #[inline(always)]
 fn probe_ratio<const TAGGED: bool>(
+    simd: impl Simd,
     data: &[u8],
     table: &mut [u32; HASH_SIZE],
     hash_log: u32,
@@ -285,7 +448,8 @@ fn probe_ratio<const TAGGED: bool>(
             continue;
         }
 
-        let end = extend_match(data, anchor, bound, refp, diff) - MATCH_SHIFT;
+        // SAFETY: `refp < anchor < ip_limit`.
+        let end = unsafe { extend_match(simd, data, anchor, bound, refp, diff) } - MATCH_SHIFT;
         let len = end - anchor;
         if len < MIN_MATCH_LEN {
             continue;
@@ -381,7 +545,11 @@ fn emit_match(out: &mut [u8], op: &mut usize, len: usize, distance: u32) -> Opti
 trait Table {
     /// Store `pos` at `hash`. Returns the distance from `pos` to the position that was there
     /// before, or `None` if it is not usable. A distance is never larger than `pos`.
-    fn replace(&mut self, hash: usize, pos: usize) -> Option<u32>;
+    ///
+    /// # Safety
+    ///
+    /// `pos` must not be smaller than in any call before.
+    unsafe fn replace(&mut self, hash: usize, pos: usize) -> Option<u32>;
 }
 
 struct Table32<'a, const TAGGED: bool> {
@@ -391,7 +559,7 @@ struct Table32<'a, const TAGGED: bool> {
 
 impl<const TAGGED: bool> Table for Table32<'_, TAGGED> {
     #[inline(always)]
-    fn replace(&mut self, hash: usize, pos: usize) -> Option<u32> {
+    unsafe fn replace(&mut self, hash: usize, pos: usize) -> Option<u32> {
         let entry = &mut self.entries[hash];
         let refp = entry_position::<TAGGED>(*entry, self.base);
         *entry = pos as u32 + self.base;
@@ -409,20 +577,26 @@ struct Table16<'a> {
 
 impl Table for Table16<'_> {
     #[inline(always)]
-    fn replace(&mut self, hash: usize, pos: usize) -> Option<u32> {
+    unsafe fn replace(&mut self, hash: usize, pos: usize) -> Option<u32> {
         let entry = &mut self.entries[hash];
-        let distance = (pos as u16).wrapping_sub(*entry);
+        let distance = (pos as u32).wrapping_sub((*entry).into()) & 0xffff;
         *entry = pos as u16;
-        // Never larger than `pos`, as only positions before it were stored in this pass. The
-        // comparison costs next to nothing, and nobody has to rely on that.
-        (distance != 0 && usize::from(distance) <= pos).then_some(distance.into())
+        // Only positions up to `pos` were stored. A check of this would slow down level 9.
+        debug_assert!(distance as usize <= pos);
+        (distance != 0).then_some(distance)
     }
 }
 
 /// The main pass of the encoder. Returns the length of the output, or `None` if there is
 /// no room for it. `input` has at least 16 bytes, and `table` is empty.
 #[inline(always)]
-fn encode(level: &Level, input: &[u8], out: &mut [u8], mut table: impl Table) -> Option<usize> {
+fn encode(
+    simd: impl Simd,
+    level: &Level,
+    input: &[u8],
+    out: &mut [u8],
+    mut table: impl Table,
+) -> Option<usize> {
     let hash_log = level.hash_log;
     let bound = input.len() - 1;
     let ip_limit = input.len() - 12;
@@ -441,14 +615,16 @@ fn encode(level: &Level, input: &[u8], out: &mut [u8], mut table: impl Table) ->
                 let (word, previous) =
                     unsafe { (read_u64(input, anchor), read_u64(input, anchor - 1)) };
                 // The same distance as from `anchor` to the position after it.
-                let mut preferred = table.replace(hash6(previous, hash_log), anchor - 1);
+                // SAFETY: positions before the end of the match were stored so far.
+                let mut preferred = unsafe { table.replace(hash6(previous, hash_log), anchor - 1) };
                 if let Some(distance) = preferred {
                     // SAFETY: the distance is not larger than `anchor - 1`.
                     if unsafe { read_u64(input, anchor - distance as usize) } != word {
                         preferred = None;
                     }
                 }
-                let candidate = table.replace(hash6(word, hash_log), anchor);
+                // SAFETY: now `anchor - 1` is the last one.
+                let candidate = unsafe { table.replace(hash6(word, hash_log), anchor) };
                 if let Some(distance) = preferred.or(candidate) {
                     let refp = anchor - distance as usize;
                     // SAFETY: `refp < anchor < ip_limit`.
@@ -457,11 +633,13 @@ fn encode(level: &Level, input: &[u8], out: &mut [u8], mut table: impl Table) ->
                         // SAFETY: `anchor < ip_limit`, 12 bytes before the end.
                         let tail =
                             unsafe { read_u64(input, anchor + 4) ^ read_u64(input, refp + 4) };
-                        let len = if tail != 0 {
-                            4 + first_difference(tail) + 1 - MATCH_SHIFT
+                        let end = if tail != 0 {
+                            anchor + 4 + first_difference(tail) + 1
                         } else {
-                            match_end(input, anchor + 12, bound, refp + 12) - MATCH_SHIFT - anchor
+                            // SAFETY: `refp < anchor < ip_limit`, 12 bytes before the end.
+                            unsafe { match_end(simd, input, anchor + 12, bound, refp + 12) }
                         };
+                        let len = end - MATCH_SHIFT - anchor;
                         // A short match at a long distance saves nothing.
                         if len >= MIN_MATCH_LEN && !(len <= 5 && distance > MAX_DISTANCE) {
                             break 'found (anchor, len, distance - 1);
@@ -481,12 +659,16 @@ fn encode(level: &Level, input: &[u8], out: &mut [u8], mut table: impl Table) ->
                 let anchor = ip;
                 // SAFETY: `anchor < ip_limit`.
                 let word = unsafe { read_u64(input, anchor) };
-                if let Some(distance) = table.replace(hash6(word, hash_log), anchor) {
+                // SAFETY: `ip` only grows.
+                let distance = unsafe { table.replace(hash6(word, hash_log), anchor) };
+                if let Some(distance) = distance {
                     let mut refp = anchor - distance as usize;
                     // SAFETY: `refp < anchor`.
                     let diff = word ^ unsafe { read_u64(input, refp) };
                     if diff & PREFIX6_MASK == 0 {
-                        let end = extend_match(input, anchor, bound, refp, diff) - MATCH_SHIFT;
+                        // SAFETY: `refp < anchor < ip_limit`.
+                        let end = unsafe { extend_match(simd, input, anchor, bound, refp, diff) }
+                            - MATCH_SHIFT;
                         // A large step may have landed inside a match.
                         let mut start = anchor;
                         while start > back_limit && refp > 0 && input[start - 1] == input[refp - 1]
@@ -544,10 +726,15 @@ fn encode(level: &Level, input: &[u8], out: &mut [u8], mut table: impl Table) ->
 
 /// Whether the data looks compressible enough for this level.
 #[inline(always)]
-fn probe<const TAGGED: bool>(level: &Level, input: &[u8], state: &mut HashState) -> bool {
+fn probe<const TAGGED: bool>(
+    simd: impl Simd,
+    level: &Level,
+    input: &[u8],
+    state: &mut HashState,
+) -> bool {
     let mut ratio_of = |part: &[u8]| {
         let base = state.reset::<TAGGED>(PROBE_HASH_LOG, part.len());
-        probe_ratio::<TAGGED>(part, &mut state.table, PROBE_HASH_LOG, base)
+        probe_ratio::<TAGGED>(simd, part, &mut state.table, PROBE_HASH_LOG, base)
     };
     let mut ratio = ratio_of(&input[..input.len().min(PROBE_HEAD)]);
     if ratio < level.min_ratio && input.len() > 4096 {
@@ -558,58 +745,50 @@ fn probe<const TAGGED: bool>(level: &Level, input: &[u8], state: &mut HashState)
     state.tagged
 }
 
+/// The encoder for one of the two states of [`HashState`], or for level 9 with any state.
 #[inline(always)]
-fn compress_impl(
-    clevel: i32,
+fn compress_impl<const TAGGED: bool, const LEVEL_9: bool>(
+    simd: impl Simd,
+    level: &Level,
     input: &[u8],
     out: &mut [u8],
     state: &mut HashState,
 ) -> Option<usize> {
-    #[inline(always)]
-    fn probe_and_encode<const TAGGED: bool>(
-        level: &Level,
-        input: &[u8],
-        out: &mut [u8],
-        state: &mut HashState,
-    ) -> Option<usize> {
-        if !probe::<TAGGED>(level, input, state) {
-            return None;
-        }
-        let base = state.reset::<TAGGED>(level.hash_log, input.len());
-        let entries = &mut *state.table;
-        encode(level, input, out, Table32::<TAGGED> { entries, base })
-    }
-
-    if clevel >= 9 {
+    if LEVEL_9 {
+        // Any data that gets smaller is welcome here, so there is no probe.
         let entries = state.reset_to_u16();
-        encode(&LEVELS[8], input, out, Table16 { entries })
-    } else {
-        let level = &LEVELS[clevel as usize - 1];
-        if state.tagged {
-            probe_and_encode::<true>(level, input, out, state)
-        } else {
-            probe_and_encode::<false>(level, input, out, state)
-        }
+        return encode(simd, &LEVELS[8], input, out, Table16 { entries });
     }
+    if !probe::<TAGGED>(simd, level, input, state) {
+        return None;
+    }
+    let base = state.reset::<TAGGED>(level.hash_log, input.len());
+    let entries = &mut *state.table;
+    encode(simd, level, input, out, Table32::<TAGGED> { entries, base })
 }
 
-/// Whether the CPU has all that the `_avx2` functions are compiled for.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_avx2() -> bool {
-    use std::arch::is_x86_feature_detected as has;
-    has!("avx2") && has!("bmi1") && has!("bmi2")
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2")]
-fn compress_avx2(
-    clevel: i32,
+/// Not inlined, as the compiler makes better code for one variant at a time.
+#[inline(never)]
+fn compress_baseline<const TAGGED: bool, const LEVEL_9: bool>(
+    level: &Level,
     input: &[u8],
     out: &mut [u8],
     state: &mut HashState,
 ) -> Option<usize> {
-    compress_impl(clevel, input, out, state)
+    compress_impl::<TAGGED, LEVEL_9>(Baseline, level, input, out, state)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn compress_avx2<const TAGGED: bool, const LEVEL_9: bool>(
+    simd: Avx2,
+    level: &Level,
+    input: &[u8],
+    out: &mut [u8],
+    state: &mut HashState,
+) -> Option<usize> {
+    compress_impl::<TAGGED, LEVEL_9>(simd, level, input, out, state)
 }
 
 /// Compress `input` into `output` using the BloscLZ codec, with a new hash table.
@@ -640,12 +819,25 @@ pub fn compress_with_state(
         return 0;
     }
     let out = &mut output[..maxout];
+    let level = &LEVELS[clevel.min(9) as usize - 1];
     #[cfg(target_arch = "x86_64")]
-    if has_avx2() {
+    if let Some(simd) = Avx2::detect() {
         // SAFETY: the CPU has the features.
-        return unsafe { compress_avx2(clevel, input, out, state) }.unwrap_or(0) as i32;
+        let len = unsafe {
+            match (clevel, state.tagged) {
+                (9.., _) => compress_avx2::<false, true>(simd, level, input, out, state),
+                (_, true) => compress_avx2::<true, false>(simd, level, input, out, state),
+                (_, false) => compress_avx2::<false, false>(simd, level, input, out, state),
+            }
+        };
+        return len.unwrap_or(0) as i32;
     }
-    compress_impl(clevel, input, out, state).unwrap_or(0) as i32
+    let len = match (clevel, state.tagged) {
+        (9.., _) => compress_baseline::<false, true>(level, input, out, state),
+        (_, true) => compress_baseline::<true, false>(level, input, out, state),
+        (_, false) => compress_baseline::<false, false>(level, input, out, state),
+    };
+    len.unwrap_or(0) as i32
 }
 
 /// Copy `N` bytes at once, through a register if there is one of that size.
@@ -675,46 +867,10 @@ static REPEAT: [[u8; 16]; 16] = {
     table
 };
 
-/// Fill 16 bytes with repetitions of the first `distance` bytes of `src`.
-///
-/// `SIMD` says that the CPU has what [`has_avx2`] asks for.
-#[inline(always)]
-fn repeat<const SIMD: bool>(src: [u8; 16], distance: usize) -> [u8; 16] {
-    let indexes = &REPEAT[distance];
-    #[cfg(target_arch = "x86_64")]
-    if SIMD {
-        use std::arch::x86_64::*;
-        // SAFETY: every CPU with AVX2 has SSSE3. The pointers are to arrays of 16 bytes.
-        return unsafe {
-            let mut out = [0; 16];
-            let src = _mm_loadu_si128(src.as_ptr().cast());
-            let indexes = _mm_loadu_si128(indexes.as_ptr().cast());
-            _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_shuffle_epi8(src, indexes));
-            out
-        };
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        use std::arch::aarch64::*;
-        // SAFETY: NEON is there at compile time. The pointers are to arrays of 16 bytes.
-        return unsafe {
-            let mut out = [0; 16];
-            let src = vld1q_u8(src.as_ptr());
-            vst1q_u8(
-                out.as_mut_ptr(),
-                vqtbl1q_u8(src, vld1q_u8(indexes.as_ptr())),
-            );
-            out
-        };
-    }
-    #[allow(unreachable_code)]
-    indexes.map(|i| src[usize::from(i & 15)])
-}
-
 /// Copy a match of `len` bytes that starts `distance` bytes before `op`. It may overwrite
 /// up to 32 bytes after the match, but nothing outside of `out`.
 #[inline(always)]
-fn copy_match<const SIMD: bool>(out: &mut [u8], op: usize, distance: usize, len: usize) {
+fn copy_match(simd: impl Simd, out: &mut [u8], op: usize, distance: usize, len: usize) {
     assert!(distance != 0 && distance <= op && op <= out.len() && len <= out.len() - op);
     if out.len() - op < 32 {
         return copy_match_at_end(out, op, distance, len);
@@ -730,9 +886,9 @@ fn copy_match<const SIMD: bool>(out: &mut [u8], op: usize, distance: usize, len:
             copy_block::<16>(src, dest);
             copy_block::<16>(src.add(16), dest.add(16));
         } else {
-            let block = repeat::<SIMD>(src.cast::<[u8; 16]>().read(), distance);
+            let block = simd.repeat(src.cast::<[u8; 16]>().read(), distance);
             dest.cast::<[u8; 16]>().write(block);
-            let block = repeat::<SIMD>(src.add(16).cast::<[u8; 16]>().read(), distance);
+            let block = simd.repeat(src.add(16).cast::<[u8; 16]>().read(), distance);
             dest.add(16).cast::<[u8; 16]>().write(block);
         }
     }
@@ -878,7 +1034,7 @@ fn decode_tail(
             };
             ctrl = next.into();
             ip += 1;
-            copy_match::<false>(out, op, distance, len);
+            copy_match(Baseline, out, op, distance, len);
             op += len;
         } else {
             let len = ctrl + 1;
@@ -902,7 +1058,7 @@ const FAST_OUTPUT: usize = MAX_COPY + 32;
 
 /// Decode a stream. Returns the length of the output, or `None` if the stream is bad.
 #[inline(always)]
-fn decode<const SIMD: bool>(input: &[u8], out: &mut [u8]) -> Option<usize> {
+fn decode(simd: impl Simd, input: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut ctrl = usize::from(*input.first()?) & (MAX_COPY - 1);
     let mut ip = 1;
     let mut op = 0;
@@ -955,7 +1111,7 @@ fn decode<const SIMD: bool>(input: &[u8], out: &mut [u8]) -> Option<usize> {
                 if distance >= 8 {
                     copy_block::<8>(src, dest);
                 } else {
-                    let block = repeat::<SIMD>(src.cast::<[u8; 16]>().read(), distance);
+                    let block = simd.repeat(src.cast::<[u8; 16]>().read(), distance);
                     dest.cast::<[u8; 16]>().write(block);
                 }
             }
@@ -987,16 +1143,16 @@ fn decode<const SIMD: bool>(input: &[u8], out: &mut [u8]) -> Option<usize> {
         };
         ctrl = next.into();
         ip += 1;
-        copy_match::<SIMD>(out, op, distance, len);
+        copy_match(simd, out, op, distance, len);
         op += len;
     }
     decode_tail(input, ip, out, op, ctrl)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2")]
-fn decompress_avx2(input: &[u8], out: &mut [u8]) -> Option<usize> {
-    decode::<true>(input, out)
+#[target_feature(enable = "avx2")]
+fn decompress_avx2(simd: Avx2, input: &[u8], out: &mut [u8]) -> Option<usize> {
+    decode(simd, input, out)
 }
 
 /// Decompress a BloscLZ stream into `output`.
@@ -1008,11 +1164,11 @@ pub fn decompress(input: &[u8], output: &mut [u8]) -> i32 {
     let maxout = output.len().min(i32::MAX as usize);
     let out = &mut output[..maxout];
     #[cfg(target_arch = "x86_64")]
-    if has_avx2() {
+    if let Some(simd) = Avx2::detect() {
         // SAFETY: the CPU has the features.
-        return unsafe { decompress_avx2(input, out) }.unwrap_or(0) as i32;
+        return unsafe { decompress_avx2(simd, input, out) }.unwrap_or(0) as i32;
     }
-    decode::<false>(input, out).unwrap_or(0) as i32
+    decode(Baseline, input, out).unwrap_or(0) as i32
 }
 
 #[cfg(test)]
@@ -1136,18 +1292,14 @@ mod tests {
                             expected.push(expected[before + i]);
                         }
                         output.resize(op + len + room, 0xA5);
-                        let mut other = output.clone();
-                        copy_match::<false>(&mut output, op, distance, len);
-                        assert_eq!(output[..op + len], expected, "{distance} {len} {room}");
                         #[cfg(target_arch = "x86_64")]
-                        if has_avx2() {
-                            copy_match::<true>(&mut other, op, distance, len);
-                        } else {
-                            copy_match::<false>(&mut other, op, distance, len);
+                        if let Some(simd) = Avx2::detect() {
+                            let mut output = output.clone();
+                            copy_match(simd, &mut output, op, distance, len);
+                            assert_eq!(output[..op + len], expected, "{distance} {len} {room}");
                         }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        copy_match::<false>(&mut other, op, distance, len);
-                        assert_eq!(other, output, "{distance} {len} {room}");
+                        copy_match(Baseline, &mut output, op, distance, len);
+                        assert_eq!(output[..op + len], expected, "{distance} {len} {room}");
                         // It does not write more than 32 bytes after the match.
                         assert!(output[op + len..].iter().skip(32).all(|&byte| byte == 0xA5));
                     }
@@ -1247,15 +1399,27 @@ mod tests {
         }
     }
 
+    fn checked_match_end(data: &[u8], ip: usize, bound: usize, refp: usize) -> usize {
+        assert!(refp <= ip && ip <= bound && bound <= data.len());
+        // SAFETY: just checked.
+        let end = unsafe { match_end(Baseline, data, ip, bound, refp) };
+        #[cfg(target_arch = "x86_64")]
+        if let Some(simd) = Avx2::detect() {
+            // SAFETY: as above.
+            assert_eq!(unsafe { match_end(simd, data, ip, bound, refp) }, end);
+        }
+        end
+    }
+
     #[test]
     fn match_end_is_after_the_first_difference_or_at_the_bound() {
         for (ip, refp) in [(40, 0), (40, 39), (140, 7)] {
             for bound in ip..ip + 210 {
                 let mut data = vec![7u8; bound + 9];
-                assert_eq!(match_end(&data, ip, bound, refp), bound);
+                assert_eq!(checked_match_end(&data, ip, bound, refp), bound);
                 for pos in ip..bound {
                     data[pos] = 8;
-                    assert_eq!(match_end(&data, ip, bound, refp), pos + 1);
+                    assert_eq!(checked_match_end(&data, ip, bound, refp), pos + 1);
                     data[pos] = 7;
                 }
             }
