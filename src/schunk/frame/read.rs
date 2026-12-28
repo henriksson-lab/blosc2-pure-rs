@@ -82,7 +82,13 @@ fn validate_chunk_codec_support(ch: &ChunkHeader) -> Result<(), String> {
     };
     if !matches!(
         ch.compcode(),
-        BLOSC_BLOSCLZ | BLOSC_LZ4 | BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD | BLOSC_CODEC_NDLZ
+        BLOSC_BLOSCLZ
+            | BLOSC_LZ4
+            | BLOSC_LZ4HC
+            | BLOSC_ZLIB
+            | BLOSC_ZSTD
+            | BLOSC_BLIZZ
+            | BLOSC_CODEC_NDLZ
     ) && !codecs::is_registered_codec(ch.compcode())
     {
         return unsupported("codec");
@@ -182,6 +188,7 @@ pub(super) fn validate_embedded_chunk_header(
                 | BLOSC_LZ4_FORMAT
                 | BLOSC_ZLIB_FORMAT
                 | BLOSC_ZSTD_FORMAT
+                | BLOSC_BLIZZ_FORMAT
                 | BLOSC_UDCODEC_FORMAT
         ) {
             return Err("Invalid frame: unsupported chunk codec format".into());
