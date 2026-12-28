@@ -168,7 +168,7 @@ fn single_changes_only_write_what_changed() {
     let changes: [(&str, usize, Change); 10] = [
         ("update", 2, |schunk, chunks, step| {
             chunks[7] = data(step, CHUNK);
-            schunk.update_chunk(7, &chunks[7]).unwrap();
+            schunk.update_buffer(7, &chunks[7]).unwrap();
         }),
         ("insert", 2, |schunk, chunks, step| {
             chunks.insert(7, data(step, CHUNK));
@@ -197,11 +197,11 @@ fn single_changes_only_write_what_changed() {
         ("zeros", 1, |schunk, chunks, step| {
             let idx = step as usize % 20;
             chunks[idx] = vec![0; CHUNK];
-            schunk.update_chunk(idx as i64, &chunks[idx]).unwrap();
+            schunk.update_buffer(idx as i64, &chunks[idx]).unwrap();
         }),
         ("other size", 2, |schunk, chunks, step| {
             chunks[5] = data(step, CHUNK + 4 * step as usize);
-            schunk.update_chunk(5, &chunks[5]).unwrap();
+            schunk.update_buffer(5, &chunks[5]).unwrap();
         }),
         ("metalayer", 1, |schunk, _, step| {
             schunk
@@ -307,7 +307,7 @@ fn small_frames_seldom_start_ids_again() {
             #[cfg(unix)]
             let _old = std::fs::File::open(&path).unwrap();
             let before = directory(&path);
-            schunk.update_chunk(idx as i64, &chunks[idx]).unwrap();
+            schunk.update_buffer(idx as i64, &chunks[idx]).unwrap();
             let is_new = directory(&path) != before;
             rewritten += usize::from(is_new);
             for (lazy, chunks) in &opened {
@@ -357,11 +357,11 @@ fn chunk_ids_are_not_used_again() {
                 }
                 4 => {
                     chunks[1] = vec![0; CHUNK];
-                    schunk.update_chunk(1, &chunks[1]).unwrap();
+                    schunk.update_buffer(1, &chunks[1]).unwrap();
                 }
                 5 => {
                     chunks[1] = data(500 + step, CHUNK);
-                    schunk.update_chunk(1, &chunks[1]).unwrap();
+                    schunk.update_buffer(1, &chunks[1]).unwrap();
                 }
                 _ => {
                     // As large as the one that was deleted before.
@@ -400,7 +400,7 @@ fn small_frames_changed_often_stay_readable_by_c() {
                 }
                 59..160 => {
                     chunks[0] = data(100 + step, 8);
-                    schunk.update_chunk(0, &chunks[0]).unwrap();
+                    schunk.update_buffer(0, &chunks[0]).unwrap();
                 }
                 _ => {
                     chunks.push(data(100 + step, 8));
@@ -475,7 +475,7 @@ fn random_changes_agree_in_memory_on_disk_and_with_c() {
             let directory = inode(&path);
             for schunk in [&mut memory, &mut handles[0]] {
                 match op {
-                    0 | 1 if count > 0 => schunk.update_chunk(idx as i64, &new).map(|_| ()),
+                    0 | 1 if count > 0 => schunk.update_buffer(idx as i64, &new).map(|_| ()),
                     2 => schunk.insert_buffer(idx as i64, &new).map(|_| ()),
                     3 if count > 0 => schunk.delete_chunk(idx as i64).map(|_| ()),
                     4 if count > 0 => schunk.reorder_chunks(&order),
@@ -615,7 +615,7 @@ fn files_in_the_way_do_no_harm() {
                 assert!(file(next).is_dir());
                 assert!(chunks_of(&schunk) == chunks);
                 chunks[idx] = data(200 + step, CHUNK);
-                schunk.update_chunk(idx as i64, &chunks[idx]).unwrap();
+                schunk.update_buffer(idx as i64, &chunks[idx]).unwrap();
                 assert!(chunks_of(&open(&path)) == chunks);
                 std::fs::remove_dir(file(next)).unwrap();
             }
@@ -624,7 +624,7 @@ fn files_in_the_way_do_no_harm() {
                 let old = schunk_ids(&path).nth(idx).unwrap();
                 let content = std::fs::read(file(old)).unwrap();
                 chunks[idx] = data(200 + step, CHUNK);
-                schunk.update_chunk(idx as i64, &chunks[idx]).unwrap();
+                schunk.update_buffer(idx as i64, &chunks[idx]).unwrap();
                 std::fs::write(file(old), content).unwrap();
             }
         }
@@ -633,7 +633,7 @@ fn files_in_the_way_do_no_harm() {
         }
         for _ in 0..2 {
             chunks[idx] = data(100 + step, CHUNK);
-            schunk.update_chunk(idx as i64, &chunks[idx]).unwrap();
+            schunk.update_buffer(idx as i64, &chunks[idx]).unwrap();
             assert!(chunks_of(&open(&path)) == chunks, "step {step}");
             chunks.push(data(300 + step, CHUNK));
             schunk.append_buffer(chunks.last().unwrap()).unwrap();
@@ -674,7 +674,7 @@ fn unwritable_frames_are_left_alone() {
     let before = files(&path);
     let mut is_refused = || {
         const REFUSED: Error = Error::CannotWrite("No permission to change the frame");
-        assert_eq!(schunk.update_chunk(3, &data(101, CHUNK)), Err(REFUSED));
+        assert_eq!(schunk.update_buffer(3, &data(101, CHUNK)), Err(REFUSED));
         assert_eq!(schunk.delete_chunk(3), Err(REFUSED));
         assert_eq!(schunk.reorder_chunks(&[1, 0, 2, 3, 4, 5]), Err(REFUSED));
         assert_eq!(files(&path), before);
@@ -689,7 +689,7 @@ fn unwritable_frames_are_left_alone() {
     is_refused();
     set_mode(&index, 0o600);
     chunks[3] = data(102, CHUNK);
-    schunk.update_chunk(3, &chunks[3]).unwrap();
+    schunk.update_buffer(3, &chunks[3]).unwrap();
     assert!(chunks_of(&open(&path)) == chunks);
 }
 
@@ -747,7 +747,7 @@ fn frames_can_be_read_while_threads_change_them() {
                             let count = schunk.nchunks() as usize;
                             let idx = rng.below(count) as i64;
                             let result = match rng.below(4) {
-                                0 | 1 => schunk.update_chunk(idx, &new),
+                                0 | 1 => schunk.update_buffer(idx, &new),
                                 2 if count > 20 => schunk.delete_chunk(idx),
                                 _ => schunk.insert_buffer(idx, &new),
                             };
@@ -806,7 +806,7 @@ fn child_changes_a_shared_frame() {
                     let order: Vec<_> = (0..count as i64).rev().collect();
                     schunk.reorder_chunks(&order).is_ok()
                 }
-                _ => schunk.update_chunk(idx, &new).is_ok(),
+                _ => schunk.update_buffer(idx, &new).is_ok(),
             };
             done += usize::from(changed);
         }
@@ -886,7 +886,7 @@ fn updates_of_a_few_bits_are_saved() {
         flip(&mut chunks[step % 3], &bits);
         let new = &chunks[step % 3];
         match step % 4 {
-            0 | 1 => assert!(schunk.update_chunk(step as i64 % 3, new).is_ok()),
+            0 | 1 => assert!(schunk.update_buffer(step as i64 % 3, new).is_ok()),
             2 => schunk.set_slice(step % 3 * LEN, new).unwrap(),
             _ => {
                 let chunk = stored(std::slice::from_ref(new)).chunk(0).unwrap();
@@ -915,7 +915,7 @@ fn old_handles_keep_their_chunks() {
             let idx = rng.below(chunks.len());
             match rng.below(3) {
                 0 => {
-                    writer.update_chunk(idx as i64, &new).unwrap();
+                    writer.update_buffer(idx as i64, &new).unwrap();
                     chunks[idx] = new;
                 }
                 1 if chunks.len() > 1 => {
@@ -949,7 +949,7 @@ fn old_handles_of_a_replaced_directory_keep_their_chunks() {
     let first = (open(&path), chunks.clone());
     let mut old = open(&path);
     chunks[4] = data(50, CHUNK);
-    old.update_chunk(4, &chunks[4]).unwrap();
+    old.update_buffer(4, &chunks[4]).unwrap();
     let new: Vec<_> = (0..3).map(|idx| data(200 + idx, CHUNK)).collect();
     schunk_of(&new).write_sparse_frame_dir(&path).unwrap();
     check(&path, &new);
@@ -1021,7 +1021,7 @@ fn large_frames_are_only_changed_in_place() {
     let mut schunk = open(&path);
     let directory = inode(&path);
     let changes: [fn(&mut Schunk, &[u8]); 6] = [
-        |schunk, new| _ = schunk.update_chunk(3, new).unwrap(),
+        |schunk, new| _ = schunk.update_buffer(3, new).unwrap(),
         |schunk, new| _ = schunk.insert_buffer(3, new).unwrap(),
         |schunk, _| _ = schunk.delete_chunk(70).unwrap(),
         |schunk, _| _ = schunk.delete_chunk(3).unwrap(),

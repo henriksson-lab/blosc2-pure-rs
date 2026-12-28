@@ -156,7 +156,7 @@ fn run_seed(seed: u64, dir: &Path) {
                 model[idx] = rng.data(len);
                 let data = &model[idx];
                 match rng.below(2) {
-                    0 => schunk.update_chunk(idx as i64, data).unwrap(),
+                    0 => schunk.update_buffer(idx as i64, data).unwrap(),
                     _ => schunk
                         .replace_compressed_chunk(idx as i64, &compressed(data))
                         .unwrap(),
@@ -182,7 +182,7 @@ fn run_seed(seed: u64, dir: &Path) {
                 schunk.cparams.prefilter = Some(callbacks[rng.below(2)]);
                 let (what, data) = (rng.below(3), rng.data(CHUNKSIZE - 4));
                 let result = catch_unwind(AssertUnwindSafe(|| match what {
-                    0 => schunk.update_chunk(idx as i64, &data),
+                    0 => schunk.update_buffer(idx as i64, &data),
                     1 => schunk.append_buffer(&data),
                     _ => schunk.insert_buffer(idx as i64, &data),
                 }));
@@ -261,7 +261,7 @@ fn run_seed(seed: u64, dir: &Path) {
         if layout_changed {
             for mut outdated in handles.drain(1..) {
                 assert!(outdated.schunk.decompress_chunk(0).is_err());
-                assert!(outdated.schunk.update_chunk(0, &[1; CHUNKSIZE]).is_err());
+                assert!(outdated.schunk.update_buffer(0, &[1; CHUNKSIZE]).is_err());
             }
         }
         if let Some(changed) = changed {
@@ -312,14 +312,14 @@ fn threads_with_failing_writes_and_short_lived_views_lose_nothing() {
                 let what = rng.below(5);
                 if what < 2 {
                     handle.schunk.cparams.prefilter = Some([failing, panicking][what]);
-                    let write = || handle.schunk.update_chunk(nchunk, &data);
+                    let write = || handle.schunk.update_buffer(nchunk, &data);
                     let result = catch_unwind(AssertUnwindSafe(write));
                     assert!(!matches!(result, Ok(Ok(_))));
                     handle.schunk.cparams.prefilter = None;
                 } else {
                     let mut short_lived = (what == 2).then(|| view(&handle));
                     let writer = short_lived.as_mut().unwrap_or(&mut handle);
-                    writer.schunk.update_chunk(nchunk, &data).unwrap();
+                    writer.schunk.update_buffer(nchunk, &data).unwrap();
                     stored = data;
                 }
                 assert_eq!(handle.schunk.decompress_chunk(nchunk).unwrap(), stored);
@@ -424,7 +424,9 @@ fn changed_chunks_from_an_owned_frame_are_kept() {
         assert!(!is_same_frame(&schunk));
         let other = (idx + 1) % model.len();
         expected[other] = noise(8);
-        schunk.update_chunk(other as i64, &expected[other]).unwrap();
+        schunk
+            .update_buffer(other as i64, &expected[other])
+            .unwrap();
         assert_eq!(chunks_of(&schunk), expected);
 
         let mut expected = model.clone();
@@ -448,7 +450,7 @@ fn slices_and_totals_follow_changed_chunk_sizes() {
         let (mut array, mut model, _) = open(0, Path::new(""), &mut rng);
         let mut view = view(&array);
         model[1] = rng.data(len);
-        view.schunk.update_chunk(1, &model[1]).unwrap();
+        view.schunk.update_buffer(1, &model[1]).unwrap();
         check_chunks(&array.schunk, &model);
         let nbytes = model.concat().len();
         let chunks = array.schunk.chunk_range_for_byte_slice(nbytes - 1, 1);
@@ -492,7 +494,7 @@ fn metalayers_on_an_owned_frame_drop_the_bytes_of_deleted_chunks() {
         let data = noise(9);
         match vl {
             true => schunk.update_vlblocks(0, &[&data]).unwrap(),
-            false => schunk.update_chunk(0, &data).unwrap(),
+            false => schunk.update_buffer(0, &data).unwrap(),
         };
         schunk.delete_chunk(2).unwrap();
         assert_eq!(schunk.cbytes, stored(&schunk), "vl {vl}");

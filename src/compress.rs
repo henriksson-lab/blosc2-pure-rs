@@ -13422,7 +13422,7 @@ pub(crate) mod tests {
 
                 // Writing noise over a chunk that compresses.
                 if prefilter.is_none() {
-                    schunk.update_chunk(1, &vec![7; noise.len()]).unwrap();
+                    schunk.update_buffer(1, &vec![7; noise.len()]).unwrap();
                     assert!(schunk.chunk(1).unwrap().len() < max_len);
                     schunk.set_slice(noise.len() + 8, &noise[8..]).unwrap();
                     assert_eq!(schunk.chunk(1).unwrap().len(), max_len);
@@ -13838,7 +13838,7 @@ pub(crate) mod tests {
                 schunk.decompress_chunk(1).unwrap() == changed,
                 "{filters:?}"
             );
-            schunk.update_chunk(1, &data).unwrap();
+            schunk.update_buffer(1, &data).unwrap();
             assert!(schunk.decompress_chunk(1).unwrap() == data, "{filters:?}");
             let copy = schunk.copy_schunk_with_params(cparams.clone(), dparams.clone());
             assert!(copy.unwrap().decompress_all().unwrap() == [&changed[..], &data].concat());

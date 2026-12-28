@@ -72,13 +72,13 @@ fn child_does_not_remove_chunk_files_of_its_parent() {
     let open = || Schunk::open(path.to_str().unwrap()).unwrap();
     let mut old = Some(open());
     let mut writer = open();
-    writer.update_chunk(1, &data(9)).unwrap();
+    writer.update_buffer(1, &data(9)).unwrap();
     let files = || std::fs::read_dir(&path).unwrap().count();
     assert_eq!(files(), 5);
     assert_child(|| {
         drop(old.take());
         // This one can change the frame, too.
-        writer.update_chunk(0, &data(8)).unwrap();
+        writer.update_buffer(0, &data(8)).unwrap();
         writer.decompress_chunk(0) == Ok(data(8)) && writer.decompress_chunk(1) == Ok(data(9))
     });
     assert_eq!(old.as_ref().unwrap().decompress_chunk(1).unwrap(), data(2));

@@ -276,7 +276,7 @@ fn super_chunks_follow_with_locks() {
         let mut two = Schunk::open_with(path, 0, LOCKING).unwrap();
         let data = |tag| frame_lock_util::data(tag, 0);
         let nchunks = one.nchunks();
-        one.update_chunk(0, &data(5)).unwrap();
+        one.update_buffer(0, &data(5)).unwrap();
         one.append_buffer(&data(6)).unwrap();
         let len = data(5).len();
         assert!(two.get_slice(0, len).unwrap() == data(5));

@@ -590,7 +590,7 @@ pub(crate) struct ChunkWriter {
 }
 
 impl ChunkWriter {
-    /// Compress `data` like [`Schunk::update_chunk`] would for chunk `nchunk`.
+    /// Compress `data` like [`Schunk::update_buffer`] would for chunk `nchunk`.
     pub(crate) fn compress(&mut self, nchunk: usize, data: &[u8]) -> Result<Vec<u8>, Error> {
         self.cparams.nchunk = nchunk as i64;
         Ok(compress::compress_schunk_chunk(
@@ -1001,7 +1001,7 @@ mod tests {
         assert_eq!(LAST_PREFILTER_NCHUNK.load(AtomicOrdering::SeqCst), 0);
         schunk.append_buffer(&second).unwrap();
         assert_eq!(LAST_PREFILTER_NCHUNK.load(AtomicOrdering::SeqCst), 1);
-        schunk.update_chunk(1, &updated).unwrap();
+        schunk.update_buffer(1, &updated).unwrap();
         assert_eq!(LAST_PREFILTER_NCHUNK.load(AtomicOrdering::SeqCst), 1);
 
         assert_eq!(schunk.decompress_chunk(1).unwrap(), updated);
@@ -1511,7 +1511,7 @@ mod tests {
         schunk.write_contiguous_frame_path(&path).unwrap();
 
         let mut opened = Schunk::open(path.to_str().unwrap()).unwrap();
-        opened.update_chunk(1, b"cccc").unwrap();
+        opened.update_buffer(1, b"cccc").unwrap();
 
         let (code, offsets) = blosc2_frame_get_offsets(&opened);
         assert_eq!(code, BLOSC2_ERROR_SUCCESS);

@@ -265,7 +265,7 @@ fn run(mode: Mode, seed: u64) {
                     let chunk = compressed(&schunk.cparams, &data);
                     schunk.replace_compressed_chunk(idx as i64, &chunk)
                 } else {
-                    schunk.update_chunk(idx as i64, &data)
+                    schunk.update_buffer(idx as i64, &data)
                 };
                 result.map(|_| ())
             }
@@ -528,7 +528,7 @@ fn run_in_memory(vl: bool, seed: u64) {
                 chunks[idx] = data.clone();
                 match (op, vl) {
                     (5, true) => schunk.update_vlblocks(idx as i64, &vl_blocks(&data)),
-                    (5, false) => schunk.update_chunk(idx as i64, &data),
+                    (5, false) => schunk.update_buffer(idx as i64, &data),
                     _ => schunk.replace_compressed_chunk(idx as i64, &new_chunk(&data)),
                 }
             }

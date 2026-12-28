@@ -1121,7 +1121,7 @@ mod tests {
 
     /// Changes of a sparse frame of four chunks.
     const SFRAME_CHANGES: [fn(&mut Schunk); 7] = [
-        |schunk| assert!(schunk.update_chunk(1, &mixed_data(400)).is_ok()),
+        |schunk| assert!(schunk.update_buffer(1, &mixed_data(400)).is_ok()),
         |schunk| assert!(schunk.insert_buffer(1, &mixed_data(400)).is_ok()),
         |schunk| assert!(schunk.delete_chunk(1).is_ok()),
         |schunk| assert!(schunk.delete_chunk(3).is_ok()),
@@ -1354,7 +1354,7 @@ mod tests {
         use crate::b2nd::{B2ndArray, B2ndMeta};
         type Change = fn(&mut Schunk);
         let changes: [Change; 10] = [
-            |schunk| assert!(schunk.update_chunk(1, &mixed_data(400)).is_ok()),
+            |schunk| assert!(schunk.update_buffer(1, &mixed_data(400)).is_ok()),
             |schunk| {
                 let mut other = schunk_with_typesize(1);
                 other.append_buffer(&mixed_data(400)).unwrap();
@@ -1460,7 +1460,7 @@ mod tests {
         while fits_again(&schunk) {
             value = value.wrapping_add(1);
             let data: Vec<u8> = mixed_data(40).iter().map(|byte| byte ^ value).collect();
-            schunk.update_chunk(i64::from(value % 3), &data).unwrap();
+            schunk.update_buffer(i64::from(value % 3), &data).unwrap();
         }
         let old = schunk.decompress_all().unwrap();
         let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -1475,7 +1475,7 @@ mod tests {
             }
             seen.push(step.to_string());
         })));
-        schunk.update_chunk(1, &mixed_data(40)).unwrap();
+        schunk.update_buffer(1, &mixed_data(40)).unwrap();
         AFTER_SFRAME_STEP.set(None);
         assert_eq!(schunk.known_offsets().unwrap(), [0, 1, 2]);
         let new = schunk.decompress_all().unwrap();
@@ -1502,7 +1502,7 @@ mod tests {
             assert_eq!(&lazy.decompress_all().unwrap(), expected, "{what}");
             // Leftover files and directories are not in the way.
             for value in 0..3 {
-                found.update_chunk(0, &[9 + value; 40]).unwrap();
+                found.update_buffer(0, &[9 + value; 40]).unwrap();
                 found.append_buffer(&mixed_data(40)).unwrap();
                 let chunks = chunks_on_disk(&copy);
                 assert_eq!(chunks.concat(), found.decompress_all().unwrap(), "{what}");
@@ -1551,7 +1551,7 @@ mod tests {
                 assert_eq!(lazy.decompress_all().unwrap(), expected.0, "{what}");
                 // Leftover files are not in the way.
                 for step in 0..3 {
-                    found.update_chunk(0, &[9 + step; 400]).unwrap();
+                    found.update_buffer(0, &[9 + step; 400]).unwrap();
                     found.append_buffer(&mixed_data(400)).unwrap();
                     let reopened = Schunk::open_sparse_frame(&copy).unwrap();
                     assert_eq!(content(&reopened), content(&found), "{what}");

@@ -12574,11 +12574,11 @@ mod tests {
 
         std::fs::remove_dir(&path).unwrap();
         // A file that is gone is not made again.
-        assert!(opened.schunk.update_chunk(0, &[7, 8]).is_err());
+        assert!(opened.schunk.update_buffer(0, &[7, 8]).is_err());
         assert!(!path.exists());
 
         std::fs::rename(&moved, &path).unwrap();
-        opened.schunk.update_chunk(0, &[7, 8]).unwrap();
+        opened.schunk.update_buffer(0, &[7, 8]).unwrap();
         let reopened = B2ndArray::open(&path).unwrap();
         assert_eq!(reopened.to_dense_buffer().unwrap(), vec![7, 8]);
         opened.append(0, &[2], &[3, 4]).unwrap();

@@ -127,7 +127,7 @@ pub fn rewrite(path: &Path, frame: &mut Option<FrameFile>, tag: u32) {
         schunk.refresh().unwrap();
         for idx in 0..NCHUNKS {
             schunk
-                .update_chunk(idx as i64, &data(tag, idx as u32))
+                .update_buffer(idx as i64, &data(tag, idx as u32))
                 .unwrap();
         }
         return;

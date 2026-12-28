@@ -88,7 +88,7 @@ fn change(rng: &mut Rng, schunk: &mut Schunk, chunks: &mut Vec<Vec<u8>>) {
     let idx = rng.below(chunks.len().max(1));
     match rng.below(12) {
         0..=4 if !chunks.is_empty() => {
-            schunk.update_chunk(idx as i64, &new).unwrap();
+            schunk.update_buffer(idx as i64, &new).unwrap();
             chunks[idx] = new;
         }
         5 | 6 => {
@@ -194,7 +194,7 @@ fn the_file_only_changes_at_the_end() {
         schunk.begin_updates().unwrap();
         let new = rng.chunk();
         for idx in 0..20 {
-            schunk.update_chunk(idx, &new).unwrap();
+            schunk.update_buffer(idx, &new).unwrap();
             schunk.append_buffer(&new).unwrap();
         }
         schunk.delete_chunk(3).unwrap();
@@ -249,10 +249,10 @@ fn changes_that_cannot_be_written_are_undone() {
         schunk.begin_updates().unwrap();
         schunk.append_buffer(&rng.chunk()).unwrap();
         schunk.add_vlmetalayer("vl", b"lost").unwrap();
-        schunk.update_chunk(0, &rng.chunk()).unwrap();
+        schunk.update_buffer(0, &rng.chunk()).unwrap();
         let mut other = open();
         chunks[1] = rng.chunk();
-        other.update_chunk(1, &chunks[1]).unwrap();
+        other.update_buffer(1, &chunks[1]).unwrap();
         let err = schunk.end_updates().unwrap_err();
         assert!(err.to_string().contains("changed the frame"), "{err}");
         assert!(chunks_of(&schunk) == chunks);
@@ -335,7 +335,7 @@ fn others_that_lock_wait_for_the_end() {
     let other = Schunk::open_with(&path, 0, params).unwrap();
     let new = rng.chunk();
     schunk.begin_updates().unwrap();
-    schunk.update_chunk(0, &new).unwrap();
+    schunk.update_buffer(0, &new).unwrap();
     let is_done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
@@ -344,7 +344,7 @@ fn others_that_lock_wait_for_the_end() {
             found
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
-        schunk.update_chunk(1, &new).unwrap();
+        schunk.update_buffer(1, &new).unwrap();
         is_done.store(true, std::sync::atomic::Ordering::SeqCst);
         schunk.end_updates().unwrap();
         assert!(reader.join().unwrap() == new);
@@ -415,7 +415,7 @@ fn large_updates_leave_no_gaps() {
     let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
     schunk.begin_updates().unwrap();
     for (idx, chunk) in noise(1300).into_iter().skip(1000).enumerate() {
-        schunk.update_chunk((idx * 3) as i64, &chunk).unwrap();
+        schunk.update_buffer((idx * 3) as i64, &chunk).unwrap();
         chunks[idx * 3] = chunk;
     }
     schunk.end_updates().unwrap();

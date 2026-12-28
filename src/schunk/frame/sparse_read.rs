@@ -857,7 +857,7 @@ mod tests {
             [chunk.as_slice(), chunk.as_slice()].concat()
         );
 
-        opened.update_chunk(0, &left).unwrap();
+        opened.update_buffer(0, &left).unwrap();
         opened.insert_buffer(1, &middle).unwrap();
         opened.delete_chunk(2).unwrap();
         opened.reorder_chunks(&[1, 0]).unwrap();
@@ -1400,7 +1400,7 @@ mod tests {
             copy_dir(&path, &new);
             let mut schunk = Schunk::open_sparse_frame(&new).unwrap();
             for idx in 0..3 {
-                schunk.update_chunk(idx, &[2; 400]).unwrap();
+                schunk.update_buffer(idx, &[2; 400]).unwrap();
             }
             let target = path.clone();
             let change = move |call| {
@@ -1469,7 +1469,7 @@ mod tests {
                 for value in 2..5 {
                     opened.append_buffer(&[value; 400]).unwrap();
                 }
-                opened.update_chunk(0, &[9; 400]).unwrap();
+                opened.update_buffer(0, &[9; 400]).unwrap();
                 opened.add_vlmetalayer("vl", b"abc").unwrap();
                 opened.delete_chunk(1).unwrap();
                 let lazy = Schunk::open_lazy_frame(path).unwrap();

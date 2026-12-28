@@ -164,7 +164,7 @@ fn no_change_is_lost_if_index_files_look_the_same() {
         let path = dir.path().join(format!("frame{is_sparse}"));
         create(&path, is_sparse);
         let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
-        schunk.update_chunk(0, &data(0, 0)).unwrap();
+        schunk.update_buffer(0, &data(0, 0)).unwrap();
         let counters = [(); 3].map(|()| ("counter", spawn("counter", &path, CHANGES, true)));
         finish(counters.into());
         let schunk = Schunk::open(path.to_str().unwrap()).unwrap();
@@ -180,7 +180,7 @@ fn count_up(path: &Path, changes: u32) {
         let _guard = lock.exclusive().unwrap();
         schunk.refresh().unwrap();
         let (count, _) = tag_of(&schunk.decompress_chunk(0).unwrap());
-        schunk.update_chunk(0, &data(count + 1, 0)).unwrap();
+        schunk.update_buffer(0, &data(count + 1, 0)).unwrap();
     }
 }
 

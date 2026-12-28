@@ -603,7 +603,7 @@ fn a_schunk_of_1_tb_is_edited_with_little_memory() {
         time(what, &mut |schunk| edit(schunk.as_mut().unwrap()));
     };
     edit("update", &mut |schunk| {
-        schunk.update_chunk(500_000, &new).unwrap();
+        schunk.update_buffer(500_000, &new).unwrap();
     });
     edit("set_slice", &mut |schunk| {
         schunk.set_slice(700_000 * CHUNK + 5, &[1; 10]).unwrap()

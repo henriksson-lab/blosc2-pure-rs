@@ -516,14 +516,14 @@ pub fn blosc2_schunk_insert_buffer_c(
     blosc2_schunk_insert_buffer(schunk, nchunk, data)
 }
 
-/// C-name adapter for [`Schunk::update_chunk`].
+/// C-name adapter for [`Schunk::update_buffer`].
 pub fn blosc2_schunk_update_buffer(schunk: &mut Schunk, nchunk: i64, data: &[u8]) -> i64 {
     schunk
-        .update_chunk(nchunk, data)
+        .update_buffer(nchunk, data)
         .unwrap_or_else(|err| i64::from(schunk_error_code(err)))
 }
 
-/// C-style explicit-length adapter for [`Schunk::update_chunk`].
+/// C-style explicit-length adapter for [`Schunk::update_buffer`].
 pub fn blosc2_schunk_update_buffer_c(
     schunk: &mut Schunk,
     nchunk: i64,

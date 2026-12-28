@@ -152,7 +152,7 @@ fn old_handles_keep_their_chunks_while_the_file_changes() {
                     };
                 }
                 _ => {
-                    schunk.update_chunk(idx as i64, &new).unwrap();
+                    schunk.update_buffer(idx as i64, &new).unwrap();
                     chunks[idx] = new;
                 }
             }
@@ -195,7 +195,7 @@ fn changes_by_others_are_noticed() {
     let mut schunk = open(&path);
     for round in 0..3 {
         chunks[1] = data(20 + round, CHUNK);
-        schunk.update_chunk(1, &chunks[1]).unwrap();
+        schunk.update_buffer(1, &chunks[1]).unwrap();
         let lazy = Schunk::open_lazy_frame(&path).unwrap();
         assert!(lazy.decompress_all().unwrap() == chunks.concat());
 
@@ -212,7 +212,7 @@ fn changes_by_others_are_noticed() {
             .contains("rewritten"));
         // Also once this process knows the new content.
         let mut other = open(&path);
-        other.update_chunk(0, &others[0]).unwrap();
+        other.update_buffer(0, &others[0]).unwrap();
         assert!(lazy
             .decompress_chunk(1)
             .unwrap_err()
@@ -222,7 +222,7 @@ fn changes_by_others_are_noticed() {
         // Changes are made to what the file has now, not to what this handle has read.
         chunks = others.clone();
         chunks[2] = data(30 + round, CHUNK);
-        schunk.update_chunk(2, &chunks[2]).unwrap();
+        schunk.update_buffer(2, &chunks[2]).unwrap();
         check(&schunk, &path, &chunks);
     }
 }
@@ -255,7 +255,7 @@ fn two_handles_of_one_file_keep_the_changes_of_each_other() {
                 schunk.add_vlmetalayer("vl", &new[..round]).unwrap();
             }
             _ => {
-                schunk.update_chunk(idx as i64, &new).unwrap();
+                schunk.update_buffer(idx as i64, &new).unwrap();
                 chunks[idx] = new;
             }
         }
@@ -264,7 +264,7 @@ fn two_handles_of_one_file_keep_the_changes_of_each_other() {
     // Reading alone does not look for a new version.
     let [first, second] = &mut handles;
     let old = first.decompress_all().unwrap();
-    second.update_chunk(0, &data(200, CHUNK)).unwrap();
+    second.update_buffer(0, &data(200, CHUNK)).unwrap();
     assert!(first.decompress_all().unwrap() == old);
     assert!(first.refresh().unwrap());
     assert!(!first.refresh().unwrap());
@@ -308,7 +308,7 @@ fn a_damaged_chunk_is_an_error_when_it_is_used() {
     assert!(schunk.decompress_chunk(3).unwrap() == chunks[3]);
     // Nobody knows which space is free if a header is damaged.
     let content = std::fs::read(&path).unwrap();
-    assert!(schunk.update_chunk(3, &chunks[0]).is_err());
+    assert!(schunk.update_buffer(3, &chunks[0]).is_err());
     assert!(std::fs::read(&path).unwrap() == content);
     assert!(schunk.decompress_chunk(3).unwrap() == chunks[3]);
 }
@@ -334,7 +334,7 @@ fn no_room_before_other_data_is_an_error() {
 
     let mut schunk = open(&path);
     for _ in 0..2 {
-        let err = schunk.update_chunk(1, &data(9, CHUNK)).unwrap_err();
+        let err = schunk.update_buffer(1, &data(9, CHUNK)).unwrap_err();
         assert!(err.to_string().contains("no room"), "{err}");
         check(&schunk, &path, &chunks);
     }
@@ -348,7 +348,7 @@ fn no_room_before_other_data_is_an_error() {
     drop(file);
     let mut schunk = open(&path);
     chunks[1] = data(9, CHUNK);
-    schunk.update_chunk(1, &chunks[1]).unwrap();
+    schunk.update_buffer(1, &chunks[1]).unwrap();
     check(&schunk, &path, &chunks);
     let content = std::fs::read(&path).unwrap();
     let behind = schunk.frame_len().unwrap() as usize;

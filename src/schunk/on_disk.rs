@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(synced(&schunk), (0..10).collect::<Vec<_>>());
         assert!(synced(&schunk).is_empty());
         schunk.append_buffer(&data(10)).unwrap();
-        schunk.update_chunk(3, &data(77)).unwrap();
+        schunk.update_buffer(3, &data(77)).unwrap();
         assert_eq!(synced(&schunk), [10, 11]);
         // The largest ID goes, and is not used again.
         schunk.delete_chunk(3).unwrap();

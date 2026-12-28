@@ -410,7 +410,7 @@ impl Schunk {
     }
 
     /// Replace a chunk with newly compressed data.
-    pub fn update_chunk(&mut self, nchunk: i64, data: &[u8]) -> Result<i64, Error> {
+    pub fn update_buffer(&mut self, nchunk: i64, data: &[u8]) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         if self.has_vlblocks() {
             return Err(Error::NotAllowed(
@@ -1017,7 +1017,7 @@ mod tests {
         );
         assert!(blosc2_schunk_update_buffer(&mut wrapped, 10, b"bad") < 0);
 
-        schunk.update_chunk(1, b"BBBB").unwrap();
+        schunk.update_buffer(1, b"BBBB").unwrap();
         assert_eq!(schunk.decompress_all().unwrap(), b"aaaaBBBBcccc");
 
         let removed = schunk.delete_chunk_data(0).unwrap();
@@ -1032,7 +1032,7 @@ mod tests {
         assert!(schunk.set_slice(7, b"zz").is_err());
 
         let copied = schunk.copy_schunk().unwrap();
-        schunk.update_chunk(0, b"1111").unwrap();
+        schunk.update_buffer(0, b"1111").unwrap();
         assert_eq!(copied.decompress_all().unwrap(), b"BBxyzzcc");
         assert_eq!(schunk.decompress_all().unwrap(), b"1111zzcc");
     }
@@ -1105,7 +1105,7 @@ mod tests {
         assert_eq!(copied_header.blocksize, 32);
 
         let mut changed = copied.clone();
-        changed.update_chunk(0, &[7u8; 64]).unwrap();
+        changed.update_buffer(0, &[7u8; 64]).unwrap();
         assert_eq!(schunk.decompress_chunk(0).unwrap(), first);
     }
 
@@ -1715,7 +1715,7 @@ mod tests {
 
             let mut expected = vec![[1u8, 2, 3, 4].repeat(1000); 4];
             let mut opened = Schunk::open(path.to_str().unwrap()).unwrap();
-            opened.update_chunk(updated, &mixed_data(4000)).unwrap();
+            opened.update_buffer(updated, &mixed_data(4000)).unwrap();
             expected[updated as usize] = mixed_data(4000);
             assert_eq!(chunks_on_disk(&path), expected);
 
@@ -1901,7 +1901,7 @@ mod tests {
                 "delete last" => schunk.delete_chunk(last as i64),
                 "append" => schunk.append_chunk(chunk),
                 "update" if vl => schunk.update_vlblocks(20, blocks),
-                "update" => schunk.update_chunk(20, &data),
+                "update" => schunk.update_buffer(20, &data),
                 "insert buffer" if vl => schunk.insert_vlblocks(20, blocks),
                 "insert buffer" => schunk.insert_buffer(20, &data),
                 "set_slice" => schunk.set_slice(20 * CHUNKSIZE + 5, &data[..9]).map(|()| 0),
@@ -2021,7 +2021,7 @@ mod tests {
         assert!(schunk.delete_chunk_data(2).is_err());
         schunk.cparams.prefilter = Some(|_| -1);
         assert!(schunk.insert_buffer(1, &mixed_data(CHUNKSIZE)).is_err());
-        assert!(schunk.update_chunk(1, &mixed_data(CHUNKSIZE)).is_err());
+        assert!(schunk.update_buffer(1, &mixed_data(CHUNKSIZE)).is_err());
         assert_eq!(state(&schunk), before);
     }
 }

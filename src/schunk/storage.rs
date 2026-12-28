@@ -1776,7 +1776,7 @@ mod tests {
             assert_unchanged_after_failure(&schunk, &expected);
 
             let (mut schunk, expected) = make_schunk();
-            assert!(schunk.update_chunk(0, b"updated").is_err());
+            assert!(schunk.update_buffer(0, b"updated").is_err());
             assert_unchanged_after_failure(&schunk, &expected);
 
             let (mut schunk, expected) = make_schunk();
@@ -1991,7 +1991,7 @@ mod tests {
         let mutations: [Mutation; 6] = [
             |s| s.append_buffer(&mixed_data(4000)).map(|_| ()),
             |s| s.insert_buffer(0, &mixed_data(4000)).map(|_| ()),
-            |s| s.update_chunk(0, &[7; 4000]).map(|_| ()),
+            |s| s.update_buffer(0, &[7; 4000]).map(|_| ()),
             |s| s.delete_chunk(0).map(|_| ()),
             |s| s.set_slice(3, &[9; 8]),
             |s| s.add_vlmetalayer("vl", b"content"),

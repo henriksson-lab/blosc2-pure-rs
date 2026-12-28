@@ -111,7 +111,7 @@ pub(super) fn frame_mutation_seed() -> Schunk {
 pub(super) fn mutate_opened_frame_schunk(schunk: &mut Schunk) {
     schunk.append_buffer(b"delta").unwrap();
     schunk.insert_buffer(1, b"insert").unwrap();
-    schunk.update_chunk(2, b"BRAVO").unwrap();
+    schunk.update_buffer(2, b"BRAVO").unwrap();
     schunk.delete_chunk(0).unwrap();
     schunk.reorder_chunks(&[2, 0, 1, 3]).unwrap();
     schunk.update_metalayer("fixed", b"newmeta").unwrap();

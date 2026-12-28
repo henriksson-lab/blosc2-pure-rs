@@ -557,11 +557,11 @@ fn a_frame_is_edited_without_reading_it() {
         array.get_slice(&[start], &[start + 10]).unwrap();
     });
     check("update", &mut |array| {
-        array.schunk.update_chunk(30, &chunk).unwrap();
+        array.schunk.update_buffer(30, &chunk).unwrap();
     });
     check("view", &mut |array| {
         let mut view = array.expand_dims_view(&[true, false]).unwrap();
-        view.schunk.update_chunk(31, &chunk).unwrap();
+        view.schunk.update_buffer(31, &chunk).unwrap();
     });
     check("append", &mut |array| {
         array.append(0, &[ITEMS], &chunk).unwrap()
@@ -579,7 +579,7 @@ fn a_frame_is_edited_without_reading_it() {
         schunk.set_slice(12_345_678, &ten).unwrap();
         // The copy keeps the chunks that it had.
         let copy = schunk.clone();
-        schunk.update_chunk(7, &chunk).unwrap();
+        schunk.update_buffer(7, &chunk).unwrap();
         assert!(copy.decompress_chunk(7).unwrap() != chunk);
     })
     .1;

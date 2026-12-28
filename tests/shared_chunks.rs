@@ -275,7 +275,7 @@ fn callback_gets_an_error_when_it_writes_to_the_array_being_changed() {
         let view = view.as_mut().unwrap();
         for result in [
             set_item(view, 2, 222),
-            view.schunk.update_chunk(0, &[0; 4]).map(|_| ()),
+            view.schunk.update_buffer(0, &[0; 4]).map(|_| ()),
             view.schunk.delete_chunk(0).map(|_| ()),
         ] {
             assert!(result
@@ -299,7 +299,7 @@ fn callback_gets_an_error_when_it_writes_to_the_array_being_changed() {
                 array.schunk.cparams.prefilter = Some(prefilter);
                 array.schunk.cparams.nthreads = nthreads;
                 CALLS.store(0, Ordering::SeqCst);
-                array.schunk.update_chunk(0, &chunk_data(1)).unwrap();
+                array.schunk.update_buffer(0, &chunk_data(1)).unwrap();
                 // Once for each block: the write is never repeated.
                 assert_eq!(CALLS.load(Ordering::SeqCst), CHUNK_ITEMS / 1024);
                 file.assert_matches(&array);
@@ -340,7 +340,7 @@ fn callbacks_that_write_to_each_others_arrays_do_not_deadlock() {
                     });
                     *VIEWS[idx].lock().unwrap() = Some(column_view(&array));
                     scope.spawn(move || {
-                        array.schunk.update_chunk(3, &chunk_data(1)).unwrap();
+                        array.schunk.update_buffer(3, &chunk_data(1)).unwrap();
                     });
                 }
             });
@@ -419,7 +419,7 @@ fn concurrent_changes_of_a_file_are_all_kept() {
                             set_item(view, 10 + writer, round * 10 + i).unwrap();
                             let chunk = chunk_data(round as usize + writer + i as usize);
                             let idx = 3 + writer as i64;
-                            view.schunk.update_chunk(idx, &chunk).unwrap();
+                            view.schunk.update_buffer(idx, &chunk).unwrap();
                         }
                     });
                 }
@@ -427,7 +427,7 @@ fn concurrent_changes_of_a_file_are_all_kept() {
                 let name = format!("round{round}");
                 array.schunk.add_vlmetalayer(&name, b"new").unwrap();
                 let new_chunk = chunk_data(round as usize);
-                array.schunk.update_chunk(1, &new_chunk).unwrap();
+                array.schunk.update_buffer(1, &new_chunk).unwrap();
                 array.schunk.update_vlmetalayer(&name, b"newer").unwrap();
                 let value = round.to_le_bytes();
                 array.set_slice(&[12], &[13], &value).unwrap();
@@ -607,7 +607,7 @@ fn failing_write_leaves_the_file_and_other_writes_alone() {
                 let set_slice = || array.set_slice(&[0], &[end], &zeros);
                 let result = catch_unwind(AssertUnwindSafe(set_slice));
                 assert!(!matches!(result, Ok(Ok(()))));
-                let update = || array.schunk.update_chunk(1, &chunk_data(1));
+                let update = || array.schunk.update_buffer(1, &chunk_data(1));
                 let result = catch_unwind(AssertUnwindSafe(update));
                 assert!(!matches!(result, Ok(Ok(_))));
             });
@@ -634,7 +634,7 @@ fn arrays_opened_separately_from_one_file_keep_foreign_data() {
                         start.wait();
                         for i in 0..4 {
                             let chunk = chunk_data(round + writer + i);
-                            array.schunk.update_chunk(writer as i64, &chunk).unwrap();
+                            array.schunk.update_buffer(writer as i64, &chunk).unwrap();
                         }
                     });
                 }
@@ -714,7 +714,7 @@ fn views_are_outdated_once_the_array_changes_its_chunk_layout() {
             view.schunk.decompress_chunk(0),
             view.set_slice(&[0, 0, 0], &[1, 1, 1], &[99])
                 .map(|_| vec![]),
-            view.schunk.update_chunk(0, &[0; 4]).map(|_| vec![]),
+            view.schunk.update_buffer(0, &[0; 4]).map(|_| vec![]),
             view.squeeze_view().map(|_| vec![]),
         ] {
             assert!(

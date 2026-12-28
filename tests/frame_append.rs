@@ -298,7 +298,7 @@ fn stale_handles_do_not_damage_the_frame() {
             if step % 5 == 4 {
                 // The compressed size stays the same.
                 chunks[0] = noise(step, CHUNK);
-                schunk.update_chunk(0, &chunks[0]).unwrap();
+                schunk.update_buffer(0, &chunks[0]).unwrap();
             } else {
                 chunks.push(noise(step, CHUNK));
                 schunk.append_buffer(chunks.last().unwrap()).unwrap();
@@ -599,7 +599,7 @@ fn rewritten_frame_is_not_taken_for_the_old_one() {
             let mut two = Schunk::open(path.to_str().unwrap()).unwrap();
             for update in 0..10 {
                 let data = noise(1000 + step * 10 + update, CHUNK);
-                two.update_chunk(0, &data).unwrap();
+                two.update_buffer(0, &data).unwrap();
                 if inode(&file) == before.0 {
                     break;
                 }
@@ -634,7 +634,7 @@ fn frames_added_while_others_are_written_are_kept() {
             scope.spawn(|| {
                 let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    schunk.update_chunk(0, &noise(20, 1 << 17)).unwrap();
+                    schunk.update_buffer(0, &noise(20, 1 << 17)).unwrap();
                 }
             });
         }
@@ -663,7 +663,7 @@ fn other_links_show_all_changes() {
         chunks.push(noise(seed, CHUNK));
         schunk.append_buffer(chunks.last().unwrap()).unwrap();
         chunks[1] = noise(seed + 10, CHUNK);
-        schunk.update_chunk(1, &chunks[1]).unwrap();
+        schunk.update_buffer(1, &chunks[1]).unwrap();
         chunks.remove(0);
         schunk.delete_chunk(0).unwrap();
         match seed {
@@ -712,7 +712,7 @@ fn files_without_permission_to_write_are_not_changed() {
     const REFUSED: blosc2_pure_rs::Error =
         blosc2_pure_rs::Error::CannotWrite("No permission to change the frame");
     assert_eq!(schunk.append_buffer(&noise(1, CHUNK)), Err(REFUSED));
-    assert_eq!(schunk.update_chunk(0, &noise(1, CHUNK)), Err(REFUSED));
+    assert_eq!(schunk.update_buffer(0, &noise(1, CHUNK)), Err(REFUSED));
     assert_eq!(schunk.add_vlmetalayer("vl", b"1"), Err(REFUSED));
     assert!(std::fs::read(&path).unwrap() == old);
     assert!(chunks_of(&schunk) == chunks);
@@ -734,7 +734,7 @@ fn frame_length_follows_changes_in_memory() {
         |schunk| schunk.add_vlmetalayer("vl", &noise(1, 900)).unwrap(),
         |schunk| assert!(schunk.delete_chunk(0).unwrap() > 0),
         |schunk| assert!(schunk.append_buffer(&noise(7, CHUNK)).unwrap() > 0),
-        |schunk| assert!(schunk.update_chunk(0, &[0; CHUNK]).unwrap() > 0),
+        |schunk| assert!(schunk.update_buffer(0, &[0; CHUNK]).unwrap() > 0),
     ];
     for change in changes {
         let mut schunk = Schunk::from_contiguous_frame(&frame).unwrap();
@@ -871,7 +871,7 @@ fn lazy_frames_notice_that_they_were_rewritten() {
     let changes: [fn(&mut Schunk); 4] = [
         |schunk| assert!(schunk.insert_buffer(0, &noise(9, CHUNK)).unwrap() > 0),
         |schunk| schunk.reorder_chunks(&[2, 1, 0]).unwrap(),
-        |schunk| assert!(schunk.update_chunk(0, &noise(8, 2 * CHUNK)).unwrap() > 0),
+        |schunk| assert!(schunk.update_buffer(0, &noise(8, 2 * CHUNK)).unwrap() > 0),
         |schunk| schunk.add_vlmetalayer("vl", b"content").unwrap(),
     ];
     let dir = tempfile::tempdir().unwrap();
@@ -1029,7 +1029,7 @@ fn replaced_frames_keep_their_permissions() {
         assert_eq!(mode(&path), mode(expected));
         for wanted in [0o700, 0o755, 0o777] {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(wanted)).unwrap();
-            schunk.update_chunk(0, &noise(2, CHUNK)).unwrap();
+            schunk.update_buffer(0, &noise(2, CHUNK)).unwrap();
             assert_eq!(mode(&path), wanted);
         }
     }
@@ -1072,7 +1072,7 @@ fn sparse_frames_can_be_opened_during_endless_appends() {
         (false, |schunk, step| {
             for seed in [50, 51] {
                 let data = noise(seed + 2 * step as u64, CHUNK);
-                schunk.update_chunk(0, &data).unwrap();
+                schunk.update_buffer(0, &data).unwrap();
             }
         }),
         (false, |schunk, _| {
@@ -1163,7 +1163,7 @@ fn files_of_sparse_frames_keep_their_permissions() {
         for (file, _) in files(&path) {
             set_mode(&file, wanted);
         }
-        schunk.update_chunk(0, &noise(2, CHUNK)).unwrap();
+        schunk.update_buffer(0, &noise(2, CHUNK)).unwrap();
         // The second one is written in place.
         for seed in 3..5 {
             schunk.append_buffer(&noise(seed, CHUNK)).unwrap();

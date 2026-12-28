@@ -779,7 +779,7 @@ mod tests {
         let mut schunk = reopened(expected);
         schunk.add_vlmetalayer("vl", b"value").unwrap();
         schunk.delete_chunk(0).unwrap();
-        schunk.update_chunk(0, b"SHORT").unwrap();
+        schunk.update_buffer(0, b"SHORT").unwrap();
         let schunk = reopened(b"SHORTsecondchunk");
         assert_eq!(schunk.vlmetalayer("vl"), Some(&b"value"[..]));
     }

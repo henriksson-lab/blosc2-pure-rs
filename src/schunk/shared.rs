@@ -665,13 +665,13 @@ mod tests {
         schunk.append_buffer(&[2, 2]).unwrap();
         let mut sibling = schunk.clone_with_shared_chunks().unwrap();
 
-        sibling.update_chunk(0, &[9, 9]).unwrap();
+        sibling.update_buffer(0, &[9, 9]).unwrap();
         assert_eq!(schunk.decompress_chunk(0).unwrap(), vec![9, 9]);
 
         let chunk = compress::compress_chunk(&[7, 7], &cparams).unwrap();
         schunk.replace_compressed_chunk(1, &chunk).unwrap();
         assert_eq!(sibling.decompress_chunk(1).unwrap(), vec![7, 7]);
-        sibling.update_chunk(1, &[6, 6]).unwrap();
+        sibling.update_buffer(1, &[6, 6]).unwrap();
         assert_eq!(schunk.decompress_chunk(1).unwrap(), vec![6, 6]);
         assert!(schunk.has_siblings());
         drop(sibling);
@@ -689,12 +689,12 @@ mod tests {
         let table = |schunk: &Schunk| schunk.last_contents().table_ptr();
         let before = table(&schunk);
         let mut view = schunk.clone_with_shared_chunks().unwrap();
-        view.update_chunk(5, &[55; 40]).unwrap();
+        view.update_buffer(5, &[55; 40]).unwrap();
         schunk.set_slice(10, &[1; 100]).unwrap();
         assert_eq!(table(&view), before);
 
         let kept = schunk.chunk_snapshot().unwrap();
-        view.update_chunk(6, &[66; 40]).unwrap();
+        view.update_buffer(6, &[66; 40]).unwrap();
         assert_ne!(table(&view), before);
         assert_eq!(kept.contents.table_ptr(), before);
         assert_eq!(kept.unmasked_reader().read(6).unwrap()[..], [6; 40]);
@@ -715,7 +715,7 @@ mod tests {
                     start.wait();
                     for value in 0..round % 3 + 1 {
                         let mut view = schunk.clone_with_shared_chunks().unwrap();
-                        view.update_chunk(1, &[value; 40]).unwrap();
+                        view.update_buffer(1, &[value; 40]).unwrap();
                         drop(view);
                         assert_eq!(schunk.decompress_chunk(1).unwrap(), [value; 40]);
                     }
@@ -754,7 +754,7 @@ mod tests {
         schunk.append_buffer(&[1, 1]).unwrap();
         let mut sibling = schunk.clone_with_shared_chunks().unwrap();
 
-        sibling.update_chunk(0, &[4, 4]).unwrap();
+        sibling.update_buffer(0, &[4, 4]).unwrap();
 
         assert_eq!(
             compress::decompress_chunk(&schunk.chunk(0).unwrap()).unwrap(),
@@ -772,13 +772,13 @@ mod tests {
 
         let detached = schunk.clone();
         assert_eq!(detached.nbytes, 2);
-        sibling.update_chunk(0, &[6, 6]).unwrap();
+        sibling.update_buffer(0, &[6, 6]).unwrap();
         assert_eq!(detached.decompress_all().unwrap(), [4, 4]);
 
         // Slices follow chunk sizes that a sibling changed.
         for len in [5usize, 1] {
             let data: Vec<u8> = (1..=len as u8).collect();
-            sibling.update_chunk(0, &data).unwrap();
+            sibling.update_buffer(0, &data).unwrap();
             assert_eq!(schunk.get_slice(len - 1, 1).unwrap(), [len as u8]);
             assert!(schunk.get_slice(len - 1, 2).is_err());
             assert_eq!(schunk.chunk_range_for_byte_slice(0, len), Ok(0..1));

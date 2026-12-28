@@ -636,7 +636,7 @@ mod tests {
         type Change = fn(&mut Schunk);
         let changes: [(Change, &[u8]); 7] = [
             (|s| _ = s.delete_chunk(1).unwrap(), &[7, 7, 7]),
-            (|s| _ = s.update_chunk(1, &[8; 64]).unwrap(), &[7, 8, 7, 7]),
+            (|s| _ = s.update_buffer(1, &[8; 64]).unwrap(), &[7, 8, 7, 7]),
             (|s| _ = s.append_buffer(&[8; 64]).unwrap(), &[7, 7, 7, 7, 8]),
             (
                 |s| _ = s.insert_buffer(0, &[8; 64]).unwrap(),
@@ -757,7 +757,7 @@ mod tests {
         rust_update.append_buffer(b"aaaa").unwrap();
         rust_update.append_buffer(b"bb").unwrap();
         assert_eq!(rust_update.chunksize, 4);
-        rust_update.update_chunk(0, b"cc").unwrap();
+        rust_update.update_buffer(0, b"cc").unwrap();
         assert_eq!(rust_update.chunksize, 0);
 
         let mut last_oversized_update = Schunk::new(cparams, DParams::default());

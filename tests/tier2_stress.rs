@@ -395,8 +395,8 @@ fn test_variable_last_chunk() {
         assert_eq!(schunk.decompress_chunk(idx as i64).unwrap(), *expected);
     }
 
-    assert_eq!(schunk.update_chunk(1, updated_values[1]).unwrap(), 3);
-    assert_eq!(schunk.update_chunk(2, updated_values[2]).unwrap(), 3);
+    assert_eq!(schunk.update_buffer(1, updated_values[1]).unwrap(), 3);
+    assert_eq!(schunk.update_buffer(2, updated_values[2]).unwrap(), 3);
     assert_eq!(schunk.chunksize, 0);
 
     let updated_frame = schunk.to_contiguous_frame().unwrap();

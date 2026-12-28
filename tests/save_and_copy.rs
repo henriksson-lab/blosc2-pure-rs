@@ -54,7 +54,7 @@ fn whatever_is_saved_is_what_reading_shows() {
         create(&path, is_sparse);
         let one = Schunk::open_with(&path, 0, LOCKING).unwrap();
         let mut two = Schunk::open_with(&path, 0, LOCKING).unwrap();
-        two.update_chunk(0, &chunk(9)).unwrap();
+        two.update_buffer(0, &chunk(9)).unwrap();
         two.append_buffer(&chunk(10)).unwrap();
         two.add_vlmetalayer("vl", b"new").unwrap();
         let expected = [chunk(9), chunk(2), chunk(3), chunk(10)].concat();
@@ -201,9 +201,9 @@ fn older_handles_survive_what_does_not_change_the_frame() {
     let path_name = path.to_str().unwrap();
     create(&path, false);
     let mut one = Schunk::open(path_name).unwrap();
-    one.update_chunk(0, &chunk(7)).unwrap();
+    one.update_buffer(0, &chunk(7)).unwrap();
     let old = one.clone();
-    one.update_chunk(0, &chunk(8)).unwrap();
+    one.update_buffer(0, &chunk(8)).unwrap();
     let expected = [chunk(7), chunk(2), chunk(3)].concat();
     let locked = Schunk::open_with(&path, 0, LOCKING).unwrap();
     assert!(all(&old) == expected);
