@@ -45,7 +45,8 @@ impl Schunk {
     /// return errors that the system only finds then, for example a full quota on a network
     /// file system. Nothing happens for schunks in memory.
     ///
-    /// For a sparse frame this goes through the files of all chunks.
+    /// For a sparse frame the first call goes through the files of all chunks, later ones
+    /// only through those that are new since the last one.
     pub fn flush(&self) -> std::io::Result<()> {
         let Some(frame) = &self.attached_frame else {
             return Ok(());
@@ -54,20 +55,46 @@ impl Schunk {
         if frame.storage == FrameStorage::Contiguous {
             sync_file(&path)?;
         } else {
-            for entry in std::fs::read_dir(&path)? {
-                let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    match sync_file(&entry.path()) {
-                        // Somebody else changed the frame meanwhile.
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-                        synced => synced?,
-                    }
-                }
-            }
-            sync_dir(&path)?;
+            self.flush_sparse_frame(&path)?;
         }
         // The name of a new file.
         path.parent().map_or(Ok(()), sync_dir)
+    }
+
+    fn flush_sparse_frame(&self, path: &Path) -> std::io::Result<()> {
+        let metadata = std::fs::metadata(path)?;
+        let dir = (inode_of(&metadata), CreationTime::of(&metadata));
+        let stored = self.stored_frame();
+        let offsets = stored.as_ref().map(|stored| &stored.offsets);
+        let ids = offsets.map(|offsets| {
+            let ids = offsets.iter().copied();
+            ids.filter(|&offset| frame::special_type_from_offset(offset).is_none())
+        });
+        let mut last = lock_recovering(&self.flushed);
+        let flushed = last.take();
+        // A new chunk gets a larger ID than all others, as long as the directory exists.
+        let known = flushed.filter(|flushed| cfg!(unix) && flushed.dir == dir);
+        let max_id = ids.clone().and_then(|ids| ids.max());
+        match (known, ids) {
+            (Some(known), Some(ids)) => {
+                for id in ids.filter(|&id| known.max_id.is_none_or(|max| id > max)) {
+                    let name = sframe_chunk_path_for_id(path, id);
+                    sync_if_there(&name.map_err(std::io::Error::other)?)?;
+                }
+                sync_if_there(&path.join("chunks.b2frame"))?;
+            }
+            _ => {
+                for entry in std::fs::read_dir(path)? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_file() {
+                        sync_if_there(&entry.path())?;
+                    }
+                }
+            }
+        }
+        sync_dir(path)?;
+        *last = offsets.map(|_| FlushedFrame { dir, max_id });
+        Ok(())
     }
 
     /// [`Self::to_contiguous_frame`] in a buffer from `alloc`, which gets the length of the
@@ -98,10 +125,29 @@ impl Schunk {
     }
 }
 
+/// What the last [`Schunk::flush`] of a sparse frame left on the disk.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FlushedFrame {
+    /// The frame gets a new directory when all of it is written.
+    dir: ((u64, u64), CreationTime),
+    /// The chunk files up to this ID. None are written a second time.
+    max_id: Option<u64>,
+}
+
+/// Somebody else can change the frame meanwhile and remove files.
+fn sync_if_there(path: &Path) -> std::io::Result<()> {
+    match sync_file(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        synced => synced,
+    }
+}
+
 fn sync_file(path: &Path) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     // Windows only does this for files that are open for writing.
     options.read(true).write(cfg!(windows));
+    #[cfg(test)]
+    SYNCED.with_borrow_mut(|files| files.push(path.to_path_buf()));
     match options.open(path) {
         // Then this schunk has not written it either.
         Err(err) if cfg!(windows) && err.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
@@ -156,5 +202,58 @@ pub fn blosc2_schunk_to_buffer_alloc<'a>(
         Ok(Some(frame)) => frame.len() as i64,
         Ok(None) => i64::from(BLOSC2_ERROR_MEMORY_ALLOC),
         Err(_) => i64::from(BLOSC2_ERROR_SCHUNK_COPY),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flush_of_a_sparse_frame_syncs_new_chunks_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.b2frame");
+        let cparams = CParams {
+            typesize: 1,
+            ..Default::default()
+        };
+        let mut schunk = Schunk::new(cparams, DParams::default());
+        let data = |nth: u8| (0..200u8).map(|i| i ^ nth).collect::<Vec<_>>();
+        for nth in 0..10 {
+            schunk.append_buffer(&data(nth)).unwrap();
+        }
+        schunk.write_sparse_frame_dir(&path).unwrap();
+        let mut schunk = Schunk::open_sparse_frame(&path).unwrap();
+        let synced = |schunk: &Schunk| {
+            SYNCED.take();
+            schunk.flush().unwrap();
+            let names = SYNCED.take().into_iter();
+            let mut ids: Vec<u64> = names
+                .filter_map(|path| frame::sframe_chunk_id(path.file_name()?))
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(synced(&schunk), (0..10).collect::<Vec<_>>());
+        assert!(synced(&schunk).is_empty());
+        schunk.append_buffer(&data(10)).unwrap();
+        schunk.update_chunk(3, &data(77)).unwrap();
+        assert_eq!(synced(&schunk), [10, 11]);
+        // The largest ID goes, and is not used again.
+        schunk.delete_chunk(3).unwrap();
+        schunk.append_buffer(&data(12)).unwrap();
+        let ids = synced(&schunk);
+        assert!(!ids.is_empty() && ids.len() <= 2 && ids[0] > 11, "{ids:?}");
+
+        // Another directory takes its place, with other files of the same names.
+        let content = Schunk::open_sparse_frame(&path).unwrap();
+        std::fs::rename(&path, dir.path().join("old")).unwrap();
+        content.write_sparse_frame_dir(&path).unwrap();
+        assert_eq!(synced(&schunk).len(), 11);
     }
 }

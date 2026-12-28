@@ -141,6 +141,8 @@ pub struct Schunk {
     /// `None` for an attached frame, see [`StoredFrame`].
     read_from: Option<Arc<ReadFrame>>,
     borrowed_frame: Option<BorrowedFrame>,
+    /// See [`Self::flush`].
+    flushed: Mutex<Option<FlushedFrame>>,
 }
 
 impl Clone for Schunk {
@@ -193,6 +195,7 @@ impl Schunk {
             view_parent_frame: None,
             read_from: None,
             borrowed_frame: None,
+            flushed: Mutex::new(None),
         }
     }
 }
@@ -278,6 +281,7 @@ impl Schunk {
             view_parent_frame: None,
             read_from: None,
             borrowed_frame: None,
+            flushed: Mutex::new(None),
         }
     }
 
