@@ -717,11 +717,16 @@ fn frames_can_be_read_while_threads_change_them() {
                             let new = data(version, CHUNK);
                             let count = schunk.nchunks() as usize;
                             let idx = rng.below(count) as i64;
-                            match rng.below(4) {
-                                0 | 1 => schunk.update_chunk(idx, &new).unwrap(),
-                                2 if count > 20 => schunk.delete_chunk(idx).unwrap(),
-                                _ => schunk.insert_buffer(idx, &new).unwrap(),
+                            let result = match rng.below(4) {
+                                0 | 1 => schunk.update_chunk(idx, &new),
+                                2 if count > 20 => schunk.delete_chunk(idx),
+                                _ => schunk.insert_buffer(idx, &new),
                             };
+                            if let Err(err) = result {
+                                // The other writer has deleted chunks since.
+                                assert_eq!(err, "Chunk index out of range");
+                                assert!(idx >= schunk.nchunks());
+                            }
                         }
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
@@ -729,15 +734,17 @@ fn frames_can_be_read_while_threads_change_them() {
                 })
             })
             .collect();
-        let saved: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        // Without the panics, or the readers would go on for ever.
+        let saved: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
         stop.store(true, Ordering::Relaxed);
+        let saved: Vec<_> = saved.into_iter().map(|saved| saved.unwrap()).collect();
         for reader in readers {
             let (eager, lazy, _) = reader.join().unwrap();
             assert!(eager > 0 && lazy > 0);
         }
         saved
     });
-    // Whoever wrote last wins.
+    // Changes go on from those of the other one, so the last writer knows all of them.
     assert!(saved.contains(&chunks_of(&open(path))));
 }
 

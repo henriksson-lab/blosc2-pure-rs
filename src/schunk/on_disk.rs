@@ -65,7 +65,7 @@ impl Schunk {
         let metadata = std::fs::metadata(path)?;
         let dir = (inode_of(&metadata), CreationTime::of(&metadata));
         let stored = self.stored_frame();
-        let offsets = stored.as_ref().map(|stored| &stored.offsets);
+        let offsets = stored.as_ref().map(|stored| stored.offsets());
         let ids = offsets.map(|offsets| {
             let ids = offsets.iter().copied();
             ids.filter(|&offset| frame::special_type_from_offset(offset).is_none())
