@@ -82,6 +82,8 @@ Notes:
 - **Read-ahead (M5)** is optional and only changes speed. It can move to the end.
 
 ## S: large files
+**The design test is done and it works: see `LARGE-FILES.md`, which replaces the details below where they differ.**
+
 A `Schunk` opened from disk keeps the index and metadata in memory and reads chunks when they are used, as C does.
 `chunks` stops being public. This breaks the API, but there are no users yet. About 280 places in `schunk.rs` and
 `b2nd.rs` use it.
