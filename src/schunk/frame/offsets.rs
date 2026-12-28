@@ -45,9 +45,9 @@ pub(super) fn materialized_special_chunk_for_frame(chunk: &[u8]) -> Result<Vec<u
 
 /// Typesize that chunk sizes must be a multiple of to be encoded as special
 /// offsets, or 0 when the frame cannot use special offsets at all.
-pub(in crate::schunk) fn special_offset_typesize(schunk: &Schunk, chunksize: i32) -> usize {
+pub(in crate::schunk) fn special_offset_typesize(typesize: i32, chunksize: i32) -> usize {
     if chunksize > 0 {
-        schunk.cparams.typesize.max(1) as usize
+        typesize.max(1) as usize
     } else {
         0
     }

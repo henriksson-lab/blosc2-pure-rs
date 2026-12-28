@@ -72,6 +72,19 @@ pub(super) fn schunk_has_b2nd_slice_dispatch_metalayer(schunk: &Schunk) -> bool 
     schunk.metalayer("b2nd").is_some() || schunk.metalayer("caterva").is_some()
 }
 
+/// The entry of `encoded` for a layer, if it still belongs to the content.
+pub(super) fn encoded_vlmetalayer<'a>(
+    layers: &[Metalayer],
+    encoded: &'a [Option<EncodedVlMetalayer>],
+    idx: usize,
+) -> Option<&'a EncodedVlMetalayer> {
+    let content = &layers.get(idx)?.content;
+    let encoded = encoded.get(idx)?.as_ref()?;
+    (encoded.source.0 == content.len()
+        && encoded.source == EncodedVlMetalayer::fingerprint(content))
+    .then_some(encoded)
+}
+
 impl Schunk {
     /// The fixed metalayers with `content` in the b2nd one.
     pub(super) fn metalayers_with_b2nd(
@@ -671,11 +684,7 @@ impl Schunk {
     /// Compressed content of VL-metalayer `idx` if it is known. The layers are
     /// public, so they may have been edited, added or removed since.
     pub(super) fn encoded_vlmetalayer(&self, idx: usize) -> Option<&EncodedVlMetalayer> {
-        let content = &self.vlmetalayers.get(idx)?.content;
-        let encoded = self.vlmetalayer_encoded.get(idx)?.as_ref()?;
-        (encoded.source.0 == content.len()
-            && encoded.source == EncodedVlMetalayer::fingerprint(content))
-        .then_some(encoded)
+        encoded_vlmetalayer(&self.vlmetalayers, &self.vlmetalayer_encoded, idx)
     }
 
     /// [`Self::encoded_vlmetalayer`] of all layers.

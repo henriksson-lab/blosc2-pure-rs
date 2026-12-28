@@ -383,8 +383,7 @@ impl Schunk {
         }
 
         let sparse = state.frame.storage == FrameStorage::Sparse;
-        let special_typesize =
-            frame::special_offset_typesize(self, frame::derive_frame_chunksize(self));
+        let special_typesize = self.frame_info().special_typesize();
         let mut next_id = state
             .offsets
             .iter()
@@ -412,7 +411,8 @@ impl Schunk {
         {
             return Ok(None);
         }
-        let (header, tail) = frame::header_and_tail(self, &offsets, data_cbytes, sparse);
+        let (header, tail) =
+            frame::header_and_tail(&self.frame_info(), &offsets, data_cbytes, sparse);
         if header.len() != state.header.len() {
             return Ok(None);
         }
@@ -467,8 +467,7 @@ impl Schunk {
     fn new_append_state(&self) -> Option<AppendState> {
         let frame = self.attached_frame.clone()?;
         let file = self.attached_file?;
-        let special_typesize =
-            frame::special_offset_typesize(self, frame::derive_frame_chunksize(self));
+        let special_typesize = self.frame_info().special_typesize();
         let mut data_cbytes = 0u64;
         let mut has_data = false;
         let mut offsets = Vec::with_capacity(self.chunks.len());
@@ -486,7 +485,8 @@ impl Schunk {
         if sparse {
             offsets = self.frame_offsets.clone()?;
         }
-        let (header, tail) = frame::header_and_tail(self, &offsets, data_cbytes, sparse);
+        let (header, tail) =
+            frame::header_and_tail(&self.frame_info(), &offsets, data_cbytes, sparse);
         Some(AppendState {
             frame,
             file,
@@ -966,8 +966,7 @@ impl Schunk {
         let Some(offsets) = &self.frame_offsets else {
             return false;
         };
-        let special_typesize =
-            frame::special_offset_typesize(self, frame::derive_frame_chunksize(self));
+        let special_typesize = self.frame_info().special_typesize();
         let mut used = std::collections::HashSet::with_capacity(offsets.len());
         offsets.len() == self.chunks.len()
             && self.chunks.iter().zip(offsets).all(|(chunk, &offset)| {
@@ -1028,8 +1027,8 @@ impl Schunk {
             return Ok(false);
         }
 
-        let chunksize = frame::derive_frame_chunksize(self);
-        let mut header = frame::build_header(self, self.nbytes, old_data_cbytes, chunksize);
+        let info = self.frame_info();
+        let mut header = frame::build_header(&info, old_data_cbytes);
         if header.len() != old_header_size {
             return Ok(false);
         }
@@ -1042,7 +1041,7 @@ impl Schunk {
         } else {
             frame::build_offsets_chunk(&offsets_payload)
         };
-        let trailer = frame::build_trailer(self);
+        let trailer = frame::build_trailer(&info);
         let new_frame_len = header
             .len()
             .checked_add(old_data_cbytes as usize)

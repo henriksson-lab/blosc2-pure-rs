@@ -10,13 +10,13 @@ pub(super) const FRAME_OTHER_FLAGS2: usize = 85;
 /// Build the msgpack frame header. Layout matches the C reference
 /// implementation byte for byte: 14-entry fixarray of `b2frame\0` magic,
 /// sizes, codec flags, filter pipeline, and any metalayers.
-pub(in crate::schunk) fn build_header(
-    schunk: &Schunk,
-    nbytes: i64,
-    cbytes: i64,
-    chunksize: i32,
-) -> Vec<u8> {
-    let vlblocks = has_vlblocks(schunk);
+pub(in crate::schunk) fn build_header(info: &FrameInfo<'_>, cbytes: i64) -> Vec<u8> {
+    let &FrameInfo {
+        nbytes,
+        chunksize,
+        vlblocks,
+        ..
+    } = info;
     // Start with 87-byte minimum header (zeroed)
     let mut h = vec![0u8; FRAME_HEADER_MIN_LEN];
     let mut pos = 0;
@@ -49,7 +49,7 @@ pub(in crate::schunk) fn build_header(
 
     // [25] general_flags: version + 0x10 (64-bit offsets)
     h[pos] = 0x10
-        | if chunksize == 0 && !schunk.chunks.is_empty() || vlblocks {
+        | if chunksize == 0 && info.nchunks > 0 || vlblocks {
             BLOSC2_VERSION_FRAME_FORMAT
         } else {
             BLOSC2_VERSION_FRAME_FORMAT_RC1
@@ -67,17 +67,16 @@ pub(in crate::schunk) fn build_header(
     pos += 1;
 
     // [27] codec_flags: codec in bits 0-3, clevel in bits 4-7
-    let codec_frame_id = if compcode_to_compformat(schunk.cparams.compcode) == BLOSC_UDCODEC_FORMAT
-    {
+    let codec_frame_id = if compcode_to_compformat(info.cparams.compcode) == BLOSC_UDCODEC_FORMAT {
         BLOSC_UDCODEC_FORMAT
     } else {
-        schunk.cparams.compcode & 0x0F
+        info.cparams.compcode & 0x0F
     };
-    h[pos] = codec_frame_id | ((schunk.cparams.clevel & 0x0F) << 4);
+    h[pos] = codec_frame_id | ((info.cparams.clevel & 0x0F) << 4);
     pos += 1;
 
     // [28] other_flags: splitmode - 1 (C convention)
-    h[pos] = (schunk.cparams.splitmode - 1) as u8;
+    h[pos] = (info.cparams.splitmode - 1) as u8;
     pos += 1;
 
     // [29-37] int64: uncompressed_size
@@ -95,13 +94,13 @@ pub(in crate::schunk) fn build_header(
     // [47-51] int32: typesize
     h[pos] = MSGPACK_INT32;
     pos += 1;
-    h[pos..pos + 4].copy_from_slice(&schunk.cparams.typesize.to_be_bytes());
+    h[pos..pos + 4].copy_from_slice(&info.cparams.typesize.to_be_bytes());
     pos += 4;
 
     // [52-56] int32: blocksize
     h[pos] = MSGPACK_INT32;
     pos += 1;
-    h[pos..pos + 4].copy_from_slice(&schunk.cparams.blocksize.to_be_bytes());
+    h[pos..pos + 4].copy_from_slice(&info.cparams.blocksize.to_be_bytes());
     pos += 4;
 
     // [57-61] int32: chunksize
@@ -113,17 +112,17 @@ pub(in crate::schunk) fn build_header(
     // [62-64] int16: nthreads_comp
     h[pos] = MSGPACK_INT16;
     pos += 1;
-    h[pos..pos + 2].copy_from_slice(&schunk.cparams.nthreads.to_be_bytes());
+    h[pos..pos + 2].copy_from_slice(&info.cparams.nthreads.to_be_bytes());
     pos += 2;
 
     // [65-67] int16: nthreads_decomp
     h[pos] = MSGPACK_INT16;
     pos += 1;
-    h[pos..pos + 2].copy_from_slice(&schunk.dparams.nthreads.to_be_bytes());
+    h[pos..pos + 2].copy_from_slice(&info.dparams.nthreads.to_be_bytes());
     pos += 2;
 
     // [68] bool: has_vlmetalayers
-    h[pos] = if schunk.vlmetalayers.is_empty() {
+    h[pos] = if info.vlmetalayers.is_empty() {
         MSGPACK_FALSE
     } else {
         MSGPACK_TRUE
@@ -139,21 +138,21 @@ pub(in crate::schunk) fn build_header(
     let _ = pos; // pos tracking ends here; remaining fields use fixed offsets
 
     // [71-78] 8 bytes filter codes (6 filters + 2 padding)
-    h[71..71 + BLOSC2_MAX_FILTERS].copy_from_slice(&schunk.cparams.filters);
+    h[71..71 + BLOSC2_MAX_FILTERS].copy_from_slice(&info.cparams.filters);
     // [79-86] 8 bytes filter meta
-    h[79..79 + BLOSC2_MAX_FILTERS].copy_from_slice(&schunk.cparams.filters_meta);
+    h[79..79 + BLOSC2_MAX_FILTERS].copy_from_slice(&info.cparams.filters_meta);
 
     // [77] udcodec (at fixed offset, overlaps with filter bytes — C stores it here)
-    h[FRAME_UDCODEC] = schunk.cparams.compcode;
+    h[FRAME_UDCODEC] = info.cparams.compcode;
     // [78] codec_meta
-    h[FRAME_CODEC_META] = schunk.cparams.compcode_meta;
+    h[FRAME_CODEC_META] = info.cparams.compcode_meta;
 
     // [85] other_flags2: bit 0 = use_dict
-    h[FRAME_OTHER_FLAGS2] = if schunk.cparams.use_dict { 1 } else { 0 };
+    h[FRAME_OTHER_FLAGS2] = if info.cparams.use_dict { 1 } else { 0 };
 
     assert_eq!(h.len(), FRAME_HEADER_MIN_LEN);
 
-    h.extend_from_slice(&encode_metalayers(&schunk.metalayers));
+    h.extend_from_slice(&encode_metalayers(info.metalayers));
 
     // Update header_size
     let header_size = h.len() as i32;
@@ -211,15 +210,15 @@ fn encode_msgpack_str(out: &mut Vec<u8>, value: &str) {
 
 /// Build the frame trailer: the VL-metalayers index and compressed payload
 /// cbuffers followed by the trailer length and 16-byte fingerprint placeholder.
-pub(in crate::schunk) fn build_trailer(schunk: &Schunk) -> Vec<u8> {
-    let vlmetalayers: Vec<_> = schunk
+pub(in crate::schunk) fn build_trailer(info: &FrameInfo<'_>) -> Vec<u8> {
+    let vlmetalayers: Vec<_> = info
         .vlmetalayers
         .iter()
         .enumerate()
         .map(|(idx, layer)| {
             (
                 layer.name.as_str(),
-                schunk.encoded_vlmetalayer(idx).map_or_else(
+                encoded_vlmetalayer(info.vlmetalayers, info.vlmetalayer_encoded, idx).map_or_else(
                     || {
                         compress_vlmetalayer_content(&layer.content)
                             .expect("VL-metalayer content was validated before insertion")
@@ -864,7 +863,7 @@ mod tests {
             });
             schunk.vlmetalayer_encoded.push(encoded(bytes));
         }
-        let trailer = frame::build_trailer(&schunk);
+        let trailer = frame::build_trailer(&schunk.frame_info());
         assert_eq!(
             frame::parse_vlmetalayers(&trailer, true).err(),
             Some("Frame expands to too much memory".to_string())
@@ -872,7 +871,7 @@ mod tests {
 
         // Names sharing one payload would multiply it.
         schunk.vlmetalayer_encoded = vec![encoded(&small), encoded(&small)];
-        let mut trailer = frame::build_trailer(&schunk);
+        let mut trailer = frame::build_trailer(&schunk.frame_info());
         assert!(frame::parse_vlmetalayers(&trailer, true).is_ok());
         let first = trailer.windows(2).position(|w| w == b"a\xd2").unwrap() + 2;
         let second = trailer.windows(2).position(|w| w == b"b\xd2").unwrap() + 2;
@@ -880,7 +879,7 @@ mod tests {
         assert!(frame::parse_vlmetalayers(&trailer, true).is_ok());
         let long = compress::compress_chunk(&(0..=255).collect::<Vec<u8>>(), &CParams::default());
         schunk.vlmetalayer_encoded[0] = encoded(&long.unwrap());
-        let mut trailer = frame::build_trailer(&schunk);
+        let mut trailer = frame::build_trailer(&schunk.frame_info());
         trailer.copy_within(first..first + 4, second);
         assert_eq!(
             frame::parse_vlmetalayers(&trailer, true).err(),

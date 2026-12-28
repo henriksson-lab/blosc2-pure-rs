@@ -37,7 +37,12 @@ pub(super) fn frame_with_repeated_offset(
         DParams::default(),
     );
     schunk.append_buffer(b"x").unwrap();
-    let mut frame = frame::build_header(&schunk, nbytes, stored.len() as i64, chunksize);
+    let info = FrameInfo {
+        nbytes,
+        chunksize,
+        ..schunk.frame_info()
+    };
+    let mut frame = frame::build_header(&info, stored.len() as i64);
     frame.extend_from_slice(stored);
     let offsets = compress::special_chunk_with_cparams_no_env(
         BLOSC2_SPECIAL_VALUE,
@@ -50,7 +55,7 @@ pub(super) fn frame_with_repeated_offset(
     )
     .unwrap();
     frame.extend_from_slice(&offsets);
-    frame.extend_from_slice(&frame::build_trailer(&schunk));
+    frame.extend_from_slice(&frame::build_trailer(&info));
     let frame_len = frame.len() as u64;
     frame[16..24].copy_from_slice(&frame_len.to_be_bytes());
     frame

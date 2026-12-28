@@ -740,7 +740,8 @@ impl Schunk {
             None => self.chunks.iter().map(Vec::as_slice).collect(),
         };
         let mut offsets = Vec::with_capacity(chunks.len());
-        let special_typesize = frame::special_offset_typesize(self, self.chunksize as i32);
+        let special_typesize =
+            frame::special_offset_typesize(self.cparams.typesize, self.chunksize as i32);
         let mut offset = 0u64;
         for chunk in chunks {
             if let Some(special) = frame::special_offset_for_chunk(chunk, special_typesize) {

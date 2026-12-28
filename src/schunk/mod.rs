@@ -24,6 +24,8 @@
 //! decompressing or even loading every chunk up front.
 
 mod c_api;
+#[allow(dead_code)]
+mod change;
 mod chunk_checks;
 mod commit;
 mod edit;
@@ -54,6 +56,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 pub use self::c_api::*;
+pub use self::change::ChunkBytes;
+use self::change::*;
 use self::chunk_checks::*;
 use self::commit::*;
 use self::lazy::*;

@@ -95,7 +95,7 @@ pub(in crate::schunk) fn change_sframe(
     validate_for_frame(schunk)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
-    let special_typesize = special_offset_typesize(schunk, derive_frame_chunksize(schunk));
+    let special_typesize = schunk.frame_info().special_typesize();
     let stored = old.offsets.iter().zip(&old.fingerprints);
     // Chunks that keep their file are taken out.
     let mut unused: std::collections::HashMap<u64, Fingerprint> = stored
@@ -157,7 +157,7 @@ pub(in crate::schunk) fn change_sframe(
         // The IDs start from zero again in a new directory.
         return Ok(None);
     }
-    let (header, tail) = header_and_tail(schunk, &offsets, data_cbytes, true);
+    let (header, tail) = header_and_tail(&schunk.frame_info(), &offsets, data_cbytes, true);
     let new_chunks = new_chunks.iter().map(|(id, chunk)| (*id, chunk));
     let removed: Vec<u64> = unused.into_keys().collect();
     let file = publish_sframe_change(old, new_chunks, &header, &tail, &removed, kept)?;
@@ -377,21 +377,15 @@ fn write_sframe_dir_contents(schunk: &Schunk, path: &Path) -> std::io::Result<()
     let schunk = view.as_ref().unwrap_or(&schunk);
     validate_for_frame(schunk)?;
 
-    let nbytes: i64 = schunk
-        .chunks
-        .iter()
-        .filter_map(|chunk| ChunkHeader::read(chunk).ok())
-        .map(|header| i64::from(header.nbytes))
-        .sum();
-    let chunksize = derive_frame_chunksize(schunk);
-    let special_typesize = special_offset_typesize(schunk, chunksize);
+    let info = schunk.frame_info();
+    let special_typesize = info.special_typesize();
     let cbytes: i64 = schunk
         .chunks
         .iter()
         .map(|chunk| stored_frame_chunk_len(chunk, special_typesize) as i64)
         .sum();
 
-    let mut header = build_header(schunk, nbytes, cbytes, chunksize);
+    let mut header = build_header(&info, cbytes);
     header[26] = 1;
 
     if schunk.chunks.len() > u32::MAX as usize {
@@ -407,7 +401,7 @@ fn write_sframe_dir_contents(schunk: &Schunk, path: &Path) -> std::io::Result<()
     } else {
         build_offsets_chunk(&offsets_data)
     };
-    let trailer = build_trailer(schunk);
+    let trailer = build_trailer(&info);
 
     let frame_size = header.len() + offsets_chunk.len() + trailer.len();
     header[16..24].copy_from_slice(&(frame_size as u64).to_be_bytes());
@@ -821,7 +815,7 @@ pub(in crate::schunk) fn normalized_sparse_offsets(
     if schunk.storage != FrameStorage::Sparse || offsets.len() != schunk.chunks.len() {
         return None;
     }
-    let special_typesize = special_offset_typesize(schunk, derive_frame_chunksize(schunk));
+    let special_typesize = schunk.frame_info().special_typesize();
     let mut next_id = offsets
         .iter()
         .filter(|&&offset| special_type_from_offset(offset).is_none())
@@ -867,7 +861,7 @@ pub(in crate::schunk) fn sparse_offsets(schunk: &Schunk) -> Vec<u64> {
         .map(|ids| ids.into_iter().map(unmarked_sparse_offset).collect())
         .filter(|ids: &Vec<u64>| sparse_ids_fit(ids, frame_data_cbytes(schunk) as u64));
     kept.unwrap_or_else(|| {
-        let special_typesize = special_offset_typesize(schunk, derive_frame_chunksize(schunk));
+        let special_typesize = schunk.frame_info().special_typesize();
         let mut ids = 0u64..;
         schunk
             .chunks
