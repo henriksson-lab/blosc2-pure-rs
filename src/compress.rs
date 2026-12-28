@@ -3353,12 +3353,31 @@ fn get_run(data: &[u8]) -> Option<u8> {
     if data[data.len() - 1] != val || data.first_chunk().is_some_and(|start| *start != [val; 8]) {
         return None;
     }
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { all_equal_avx2(data, val) }.then_some(val);
+    }
+    all_equal::<64>(data, val).then_some(val)
+}
+
+/// Whether all bytes are `val`. This looks at `N` bytes at once.
+#[inline(always)]
+fn all_equal<const N: usize>(data: &[u8], val: u8) -> bool {
     // The compiler makes vector code of a whole chunk without an exit.
-    let (chunks, rest) = data.as_chunks::<64>();
-    let same_chunk =
-        |chunk: &[u8; 64]| chunk.iter().fold(0, |diff, &byte| diff | (byte ^ val)) == 0;
-    let same = chunks.iter().all(same_chunk) && rest.iter().all(|&byte| byte == val);
-    same.then_some(val)
+    let same = |chunk: &[u8; N]| chunk.iter().fold(0, |diff, &byte| diff | (byte ^ val)) == 0;
+    match data.last_chunk() {
+        // The last chunk may overlap the one before.
+        Some(last) => data.as_chunks().0.iter().all(same) && same(last),
+        None => data.iter().all(|&byte| byte == val),
+    }
+}
+
+/// [`all_equal`], compiled for AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn all_equal_avx2(data: &[u8], val: u8) -> bool {
+    all_equal::<128>(data, val)
 }
 
 /// Apply the forward filter pipeline (with optional prefilter) and codec to a single block,
