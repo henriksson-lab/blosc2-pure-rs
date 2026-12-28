@@ -72,7 +72,7 @@ fn whatever_is_saved_is_what_reading_shows() {
         let frame = one.to_contiguous_frame().unwrap();
         assert_eq!(one.serialized_frame_len().unwrap(), frame.len() as i64);
         assert_eq!(one.chunk_offsets().unwrap().len(), 4);
-        assert_eq!(one.chunks().map(|chunk| chunk.unwrap()).count(), 4);
+        assert_eq!(one.chunks().filter(Result::is_ok).count(), 4);
         let copies = [
             open(&new("file")),
             open(&new("dir")),

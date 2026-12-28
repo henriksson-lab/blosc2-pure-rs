@@ -268,12 +268,21 @@ pub(super) fn save_sframe_chunks(dir: Option<OldSparseDir>, backup: &Path) {
     let Some(OldSparseDir(dir)) = dir else {
         return;
     };
+    // Dropping an old version removes its files meanwhile. Nobody needs them.
+    fn if_there<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+        match result {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
+    }
     let read = || -> std::io::Result<HashMap<u64, ChunkBytes>> {
         let mut files = Vec::new();
         let mut size = 0;
         for entry in std::fs::read_dir(backup)? {
             let entry = entry?;
-            let metadata = entry.metadata()?;
+            let Some(metadata) = if_there(entry.metadata())? else {
+                continue;
+            };
             if let (Some(id), true) = (sframe_chunk_id(&entry.file_name()), metadata.is_file()) {
                 size += metadata.len();
                 files.push((id, entry.path()));
@@ -282,10 +291,13 @@ pub(super) fn save_sframe_chunks(dir: Option<OldSparseDir>, backup: &Path) {
                 return Ok(HashMap::new());
             }
         }
-        let chunks = files.into_iter();
-        chunks
-            .map(|(id, path)| Ok((id, ChunkBytes::from(std::fs::read(path)?))))
-            .collect()
+        let mut chunks = HashMap::new();
+        for (id, path) in files {
+            if let Some(chunk) = if_there(std::fs::read(path))? {
+                chunks.insert(id, ChunkBytes::from(chunk));
+            }
+        }
+        Ok(chunks)
     };
     let saved = read().unwrap_or_default();
     lock_recovering(&dir.state).saved = Some(saved);
@@ -661,5 +673,42 @@ impl ChunkSource for SparseFrame {
         }
         let header = self.read_file(id, |file| self.header_in(file))?;
         usable_header(header)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Old versions are dropped, and their files removed, while others keep their chunks.
+    #[test]
+    fn chunks_are_saved_while_files_are_removed() {
+        const COUNT: u32 = 3000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        schunk.append_buffer(b"data").unwrap();
+        schunk.write_sparse_frame_dir(&path).unwrap();
+        let _user = Schunk::open(path.to_str().unwrap()).unwrap();
+        let used = SparseDir::known(&path).unwrap();
+        for id in 3..COUNT {
+            std::fs::write(sframe_chunk_path(&path, id), [id as u8; 32]).unwrap();
+        }
+        let old = OldSparseDir::at(&path);
+        assert!(old.is_some());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Not the order in which they are read.
+                for id in (3..COUNT).rev().filter(|id| id % 3 > 0) {
+                    std::fs::remove_file(sframe_chunk_path(&path, id)).unwrap();
+                }
+            });
+            save_sframe_chunks(old, &path);
+        });
+        let state = lock_recovering(&used.state);
+        let saved = state.saved.as_ref().unwrap();
+        for id in (3..COUNT).step_by(3) {
+            assert!(saved.contains_key(&u64::from(id)), "chunk {id} is lost");
+        }
     }
 }
