@@ -1631,9 +1631,8 @@ pub fn b2nd_get_orthogonal_selection_cbuffer(
 
 /// C-style orthogonal selection writer with an explicit destination size.
 ///
-/// `buffersize` must be the size of the selected items in bytes, also when
-/// `buffershape` has padding. `dest` must then reach to the last selected item.
-/// Unlike C, a smaller `buffersize` is refused, instead of writing past it.
+/// `buffersize` must reach to the last selected item in a buffer of `buffershape`,
+/// and `dest` must have that size. It can be larger; an empty selection needs none.
 pub fn b2nd_get_orthogonal_selection_cbuffer_c(
     array: &B2ndArray,
     selection: &[Vec<i64>],
@@ -1679,21 +1678,16 @@ impl B2ndArray {
         dest: &mut [u8],
         buffersize: usize,
     ) -> Result<(), &'static str> {
-        let (coords, extents, _) = validate_orthogonal_selection_c(&self.meta, selection)?;
+        let (coords, extents, _) = validate_orthogonal_selection(&self.meta, selection)?;
         validate_orthogonal_buffershape(buffershape, &extents)?;
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
-        let selection_nbytes = product_usize(&extents)?
-            .checked_mul(typesize)
-            .ok_or("B2ND selection too large")?;
-        if buffersize != selection_nbytes {
-            return Err("B2ND selection buffer size does not match selection shape and typesize");
-        }
         if extents.iter().any(|&extent| extent == 0) {
             return Ok(());
         }
         let required_len = dense_region_required_len(buffershape, &extents, typesize)?;
         let dest = dest
-            .get_mut(..required_len)
+            .get_mut(..buffersize)
+            .and_then(|dest| dest.get_mut(..required_len))
             .ok_or("B2ND destination too small")?;
         self.read_orthogonal_selection_chunks(&coords, buffershape, dest, typesize)
     }
@@ -1765,9 +1759,8 @@ pub fn b2nd_set_orthogonal_selection_cbuffer(
 
 /// C-style orthogonal selection setter with an explicit source size.
 ///
-/// `buffersize` must be the size of the selected items in bytes, also when
-/// `buffershape` has padding. `data` must then reach to the last selected item.
-/// Unlike C, a smaller `buffersize` is refused, instead of reading past it.
+/// `buffersize` must reach to the last selected item in a buffer of `buffershape`,
+/// and `data` must have that size. It can be larger; an empty selection needs none.
 pub fn b2nd_set_orthogonal_selection_cbuffer_c(
     array: &mut B2ndArray,
     selection: &[Vec<i64>],
@@ -3850,7 +3843,7 @@ impl B2ndArray {
         let chunk_nbytes = self.checked_chunk_nbytes()?;
         let nblocks = product_usize(&layout.blocks_in_chunk)?;
         let dst_strides = byte_strides_i64(buffershape, typesize)?;
-        let plan = OrthogonalPlan::new(&self.meta, &layout, &chunk_grid, coords, &dst_strides)?;
+        let plan = OrthogonalPlan::new(&self.meta, &layout, coords, &dst_strides)?;
 
         let chunks = self.schunk.chunk_snapshot(None)?;
         let mut reader = chunks.unmasked_reader();
@@ -3924,22 +3917,17 @@ impl B2ndArray {
         data: &[u8],
         buffersize: usize,
     ) -> Result<(), &'static str> {
-        let (coords, extents, _) = validate_orthogonal_selection_c(&self.meta, selection)?;
+        let (coords, extents, _) = validate_orthogonal_selection(&self.meta, selection)?;
         validate_orthogonal_buffershape(buffershape, &extents)?;
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
-        let selection_nbytes = product_usize(&extents)?
-            .checked_mul(typesize)
-            .ok_or("B2ND selection too large")?;
-        if buffersize != selection_nbytes {
-            return Err("B2ND selection buffer size does not match selection shape and typesize");
-        }
         if extents.iter().any(|&extent| extent == 0) {
             return Ok(());
         }
         let required_len = dense_region_required_len(buffershape, &extents, typesize)?;
         let data = data
-            .get(..required_len)
-            .ok_or("B2ND selection buffer size does not match selection shape and typesize")?;
+            .get(..buffersize)
+            .and_then(|data| data.get(..required_len))
+            .ok_or("B2ND selection buffer too small")?;
         self.atomic_mutation(|array| {
             array.update_orthogonal_chunks_from_dense(&coords, buffershape, data, typesize)
         })
@@ -4598,7 +4586,7 @@ impl B2ndArray {
         let layout = B2ndLayout::new(&self.meta, typesize)?;
         let chunk_nbytes = self.checked_chunk_nbytes()?;
         let src_strides = byte_strides_i64(buffershape, typesize)?;
-        let plan = OrthogonalPlan::new(&self.meta, &layout, &chunk_grid, coords, &src_strides)?;
+        let plan = OrthogonalPlan::new(&self.meta, &layout, coords, &src_strides)?;
 
         // Every chunk is touched once, so all can be stored together.
         let mut updates = Vec::new();
@@ -5031,45 +5019,8 @@ fn validate_orthogonal_selection(
     for (dim, dim_selection) in selection.iter().enumerate() {
         let mut dim_coords = Vec::with_capacity(dim_selection.len());
         for &coord in dim_selection {
-            // C may pass coord == shape into padded-chunk reads. The Rust
-            // adapter rejects it to avoid treating an out-of-bounds logical
-            // coordinate as an in-bounds dense offset.
             if coord < 0 || coord >= meta.shape[dim] {
                 return Err("Invalid B2ND selection coordinate");
-            }
-            dim_coords.push(coord as usize);
-        }
-        extents.push(dim_coords.len());
-        shape.push(dim_coords.len() as i64);
-        coords.push(dim_coords);
-    }
-    product_usize(&extents)?;
-    Ok((coords, extents, shape))
-}
-
-fn validate_orthogonal_selection_c(
-    meta: &B2ndMeta,
-    selection: &[Vec<i64>],
-) -> Result<(Vec<Vec<usize>>, Vec<usize>, Vec<i64>), &'static str> {
-    let ndim = meta.ndim();
-    if selection.len() != ndim {
-        return Err("B2ND selection rank does not match array rank");
-    }
-    let grid = chunk_grid(meta)?;
-    let mut coords = Vec::with_capacity(ndim);
-    let mut extents = Vec::with_capacity(ndim);
-    let mut shape = Vec::with_capacity(ndim);
-    for (dim, dim_selection) in selection.iter().enumerate() {
-        let padded_stop = grid[dim]
-            .checked_mul(meta.chunkshape[dim] as usize)
-            .ok_or("B2ND selection coordinate overflow")?;
-        let mut dim_coords = Vec::with_capacity(dim_selection.len());
-        for &coord in dim_selection {
-            if coord < 0 || coord > meta.shape[dim] {
-                return Err("Invalid B2ND selection coordinate");
-            }
-            if coord as usize > padded_stop {
-                return Err("B2ND selection chunk index out of range");
             }
             dim_coords.push(coord as usize);
         }
@@ -5099,7 +5050,8 @@ fn validate_orthogonal_buffershape(
 }
 
 /// Selected coordinates of one axis that follow each other both in a block and
-/// in the dense buffer. Only the last axis has runs of more than one item.
+/// in the dense buffer. Only [`OrthogonalPlan::run_axis`] has runs of more than one,
+/// and the axes after it.
 ///
 /// The byte offset of an item in a chunk or in the dense buffer, and the index of
 /// its block, are the sums of the shares of its coordinates.
@@ -5115,6 +5067,9 @@ struct OrthogonalPlan {
     /// For every axis the touched chunk indexes in ascending order, each with its
     /// coordinates in the order of the selection.
     axes: Vec<Vec<(usize, Vec<OrthogonalRun>)>>,
+    /// The first axis whose runs are one piece of memory. From each axis after it, the
+    /// selection takes exactly one whole block, in order.
+    run_axis: usize,
     typesize: usize,
 }
 
@@ -5122,7 +5077,6 @@ impl OrthogonalPlan {
     fn new(
         meta: &B2ndMeta,
         layout: &B2ndLayout,
-        chunk_grid: &[usize],
         coords: &[Vec<usize>],
         dense_strides: &[usize],
     ) -> Result<Self, &'static str> {
@@ -5132,16 +5086,17 @@ impl OrthogonalPlan {
         let mut item_stride = layout.typesize;
         let block_nbytes = layout.block_nitems * layout.typesize;
         let mut axes = Vec::with_capacity(ndim);
+        let mut run_axis = ndim;
+        // Whether an index along the axis is one piece of memory, in both buffers.
+        let mut is_piece = true;
         for axis in (0..ndim).rev() {
+            if is_piece {
+                run_axis = axis;
+            }
             let chunk = meta.chunkshape[axis] as usize;
             let block = meta.blockshape[axis] as usize;
             let mut chunks: BTreeMap<usize, Vec<OrthogonalRun>> = BTreeMap::new();
             for (pos, &coord) in coords[axis].iter().enumerate() {
-                // C adapters accept coord == shape. If that lands beyond the
-                // chunk grid, Rust represents the one-past cell as virtual padding.
-                if chunk == 0 || coord / chunk >= chunk_grid[axis] {
-                    continue;
-                }
                 let local = coord % chunk;
                 let nblock = local / block * block_stride;
                 let chunk_offset = nblock * block_nbytes + local % block * item_stride;
@@ -5151,28 +5106,35 @@ impl OrthogonalPlan {
                 let runs = chunks.entry(coord / chunk).or_default();
                 match runs.last_mut() {
                     Some(run)
-                        if axis + 1 == ndim
+                        if is_piece
                             && run.nblock == nblock
                             && run.chunk_offset + run.nbytes == chunk_offset
                             && run.dense_offset + run.nbytes == dense_offset =>
                     {
-                        run.nbytes += layout.typesize;
+                        run.nbytes += item_stride;
                     }
                     _ => runs.push(OrthogonalRun {
                         chunk_offset,
                         dense_offset,
                         nblock,
-                        nbytes: layout.typesize,
+                        nbytes: item_stride,
                     }),
                 }
             }
-            axes.push(chunks.into_iter().collect());
+            let chunks: Vec<(usize, Vec<OrthogonalRun>)> = chunks.into_iter().collect();
             block_stride *= layout.blocks_in_chunk[axis];
             item_stride *= block;
+            let is_whole_block = matches!(
+                &chunks[..],
+                [(_, runs)] if matches!(&runs[..], [run] if run.nbytes == item_stride)
+            );
+            is_piece &= is_whole_block;
+            axes.push(chunks);
         }
         axes.reverse();
         Ok(Self {
             axes,
+            run_axis,
             typesize: layout.typesize,
         })
     }
@@ -5205,18 +5167,23 @@ impl OrthogonalPlan {
         runs: &[&[OrthogonalRun]],
         mut visit: impl FnMut(usize, usize, usize) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        let Some((last, outer)) = runs.split_last() else {
+        let Some(pieces) = runs.get(self.run_axis) else {
             return visit(0, 0, self.typesize);
         };
+        let (outer, inner) = (&runs[..self.run_axis], &runs[self.run_axis + 1..]);
+        let inner = inner.iter().filter_map(|runs| runs.first());
+        let (inner_chunk_offset, inner_dense_offset) = inner.fold((0, 0), |sum, run| {
+            (sum.0 + run.chunk_offset, sum.1 + run.dense_offset)
+        });
         let mut idx = vec![0usize; outer.len()];
         loop {
-            let mut chunk_offset = 0usize;
-            let mut dense_offset = 0usize;
+            let mut chunk_offset = inner_chunk_offset;
+            let mut dense_offset = inner_dense_offset;
             for (axis_runs, &idx) in outer.iter().zip(&idx) {
                 chunk_offset += axis_runs[idx].chunk_offset;
                 dense_offset += axis_runs[idx].dense_offset;
             }
-            for run in *last {
+            for run in *pieces {
                 visit(
                     chunk_offset + run.chunk_offset,
                     dense_offset + run.dense_offset,
@@ -9036,7 +9003,6 @@ mod tests {
 
     #[test]
     fn test_b2nd_orthogonal_read_of_empty_array_ignores_huge_chunkshape() {
-        // The C adapters accept coord == shape, so the selection is not empty.
         let dims = vec![0, i32::MAX, i32::MAX, i32::MAX];
         let meta = B2ndMeta::new(vec![0, 1, 1, 1], dims.clone(), dims, "|u1", 0).unwrap();
         let mut schunk = Schunk::new(CParams::default(), DParams::default());
@@ -9055,7 +9021,7 @@ mod tests {
                 &[1; 4],
                 typesize as i64
             ),
-            BLOSC2_ERROR_SUCCESS
+            BLOSC2_ERROR_INVALID_INDEX
         );
         assert_eq!(dest, vec![7u8; typesize]);
         assert_eq!(
@@ -9066,8 +9032,11 @@ mod tests {
                 &dest,
                 typesize as i64
             ),
-            BLOSC2_ERROR_SUCCESS
+            BLOSC2_ERROR_INVALID_INDEX
         );
+        let nothing = vec![vec![]; 4];
+        assert_eq!(array.select_orthogonal(&nothing), Ok(vec![]));
+        assert_eq!(array.set_orthogonal_selection(&nothing, &[]), Ok(()));
         // The other functions that work with the chunk layout.
         assert_eq!(array.to_dense_buffer(), Ok(Vec::new()));
         assert_eq!(array.get_slice(&[0; 4], &[0, 1, 1, 1]), Ok(Vec::new()));
@@ -10307,9 +10276,9 @@ mod tests {
                 &[2, 2],
                 6,
             ),
-            BLOSC2_ERROR_INVALID_PARAM
+            BLOSC2_ERROR_SUCCESS
         );
-        assert_eq!(selected_dest_wide, vec![0xff; 6]);
+        assert_eq!(selected_dest_wide, vec![1, 3, 13, 15, 0xff, 0xff]);
         selected_dest_wide.fill(0xff);
         assert_eq!(
             b2nd_get_orthogonal_selection_count_c(
@@ -10320,9 +10289,9 @@ mod tests {
                 &[2, 2],
                 6,
             ),
-            BLOSC2_ERROR_INVALID_PARAM
+            BLOSC2_ERROR_SUCCESS
         );
-        assert_eq!(selected_dest_wide, vec![0xff; 6]);
+        assert_eq!(selected_dest_wide, vec![1, 3, 13, 15, 0xff, 0xff]);
         assert_eq!(
             b2nd_get_orthogonal_selection_count_c(
                 &array,
@@ -10394,54 +10363,26 @@ mod tests {
         )
         .unwrap();
         let mut padded_dest = vec![0xaa; 6];
-        assert_eq!(
-            b2nd_get_orthogonal_selection_cbuffer_c(
+        for (buffersize, code) in [
+            (4, BLOSC2_ERROR_INVALID_PARAM),
+            (5, BLOSC2_ERROR_SUCCESS),
+            (6, BLOSC2_ERROR_SUCCESS),
+        ] {
+            padded_dest.fill(0xaa);
+            let rc = b2nd_get_orthogonal_selection_cbuffer_c(
                 &padded_array,
                 &[vec![0, 1], vec![0, 1]],
                 &mut padded_dest,
                 &[2, 3],
-                4,
-            ),
-            BLOSC2_ERROR_SUCCESS
-        );
-        assert_eq!(padded_dest, vec![1, 2, 0xaa, 5, 6, 0xaa]);
-        padded_dest.fill(0xaa);
-        assert_eq!(
-            b2nd_get_orthogonal_selection_cbuffer_c(
-                &padded_array,
-                &[vec![0, 1], vec![0, 1]],
-                &mut padded_dest,
-                &[2, 2],
-                4,
-            ),
-            BLOSC2_ERROR_SUCCESS
-        );
-        assert_eq!(&padded_dest[..4], &[1, 2, 5, 6]);
-        assert_eq!(&padded_dest[4..], &[0xaa, 0xaa]);
-        padded_dest.fill(0xaa);
-        assert_eq!(
-            b2nd_get_orthogonal_selection_cbuffer_c(
-                &padded_array,
-                &[vec![0, 1], vec![0, 1]],
-                &mut padded_dest,
-                &[2, 3],
-                6,
-            ),
-            BLOSC2_ERROR_INVALID_PARAM
-        );
-        assert_eq!(padded_dest, vec![0xaa; 6]);
-        let mut tail_dest = vec![0xff; 1];
-        assert_eq!(
-            b2nd_get_orthogonal_selection_cbuffer_c(
-                &padded_array,
-                &[vec![3], vec![0]],
-                &mut tail_dest,
-                &[1, 1],
-                1,
-            ),
-            BLOSC2_ERROR_SUCCESS
-        );
-        assert_eq!(tail_dest, vec![0]);
+                buffersize,
+            );
+            assert_eq!(rc, code);
+            let expected = match code {
+                BLOSC2_ERROR_SUCCESS => [1, 2, 0xaa, 5, 6, 0xaa],
+                _ => [0xaa; 6],
+            };
+            assert_eq!(padded_dest, expected);
+        }
         let mut small_dest = vec![0u8; 2];
         assert_eq!(
             b2nd_get_orthogonal_selection_cbuffer_c(
@@ -10454,18 +10395,6 @@ mod tests {
             BLOSC2_ERROR_INVALID_PARAM
         );
         assert_eq!(small_dest, vec![0, 0]);
-        let mut too_wide_dest = vec![0xaa; 6];
-        assert_eq!(
-            b2nd_get_orthogonal_selection_cbuffer_c(
-                &padded_array,
-                &[vec![0, 1], vec![0, 1]],
-                &mut too_wide_dest,
-                &[2, 3],
-                6,
-            ),
-            BLOSC2_ERROR_INVALID_PARAM
-        );
-        assert_eq!(too_wide_dest, vec![0xaa; 6]);
         b2nd_set_orthogonal_selection(&mut target, &[vec![0, 2], vec![1, 3]], &[90, 91, 92, 93])
             .unwrap();
         assert_eq!(
@@ -10555,7 +10484,7 @@ mod tests {
                 &[vec![0, 1], vec![0, 1]],
                 &[2, 3],
                 &src,
-                4,
+                5,
             ),
             BLOSC2_ERROR_SUCCESS
         );
@@ -10577,7 +10506,7 @@ mod tests {
                 &src,
                 6,
             ),
-            BLOSC2_ERROR_INVALID_PARAM
+            BLOSC2_ERROR_SUCCESS
         );
         assert_eq!(
             padded_target.to_dense_buffer().unwrap(),
@@ -10592,7 +10521,7 @@ mod tests {
                 &[99],
                 1,
             ),
-            BLOSC2_ERROR_SUCCESS
+            BLOSC2_ERROR_INVALID_INDEX
         );
         assert_eq!(padded_target.to_dense_buffer().unwrap(), before);
 
@@ -10615,7 +10544,7 @@ mod tests {
                 &[1, 1],
                 1,
             ),
-            BLOSC2_ERROR_SUCCESS
+            BLOSC2_ERROR_INVALID_INDEX
         );
         assert_eq!(edge_dest, vec![0xff]);
         let edge_before = edge_target.to_dense_buffer().unwrap();
@@ -10627,7 +10556,7 @@ mod tests {
                 &[99],
                 1,
             ),
-            BLOSC2_ERROR_SUCCESS
+            BLOSC2_ERROR_INVALID_INDEX
         );
         assert_eq!(edge_target.to_dense_buffer().unwrap(), edge_before);
 
@@ -11269,88 +11198,36 @@ mod tests {
     }
 
     #[test]
-    fn test_b2nd_orthogonal_c_adapter_requires_exact_buffersize() {
-        let meta = B2ndMeta::new(vec![3, 4], vec![2, 2], vec![1, 2], "<u2", 0).unwrap();
-        let values: Vec<u16> = (0..12u16).collect();
-        let cparams = CParams {
-            compcode: BLOSC_LZ4,
-            clevel: 5,
-            typesize: 2,
-            splitmode: BLOSC_NEVER_SPLIT,
-            filters: [0, 0, 0, 0, 0, BLOSC_SHUFFLE],
-            ..Default::default()
+    fn test_b2nd_orthogonal_selection_copies_long_pieces() {
+        let pieces = |blockshape: [i32; 3], channels: i64| {
+            let meta = B2ndMeta::with_default_dtype(
+                vec![16, 24, 4],
+                vec![16, 24, 4],
+                blockshape.into(),
+                1,
+            )
+            .unwrap();
+            let layout = B2ndLayout::new(&meta, 1).unwrap();
+            let coords = [16, 24, channels].map(|len| (0..len as usize).collect::<Vec<_>>());
+            let strides = byte_strides_i64(&[16, 24, channels], 1).unwrap();
+            let plan = OrthogonalPlan::new(&meta, &layout, &coords, &strides).unwrap();
+            let mut lengths = Vec::new();
+            plan.for_each_chunk(&[1; 3], |_, runs| {
+                plan.for_each_run(runs, |_, _, len| {
+                    lengths.push(len);
+                    Ok(())
+                })
+            })
+            .unwrap();
+            assert_eq!(lengths.iter().sum::<usize>(), 16 * 24 * channels as usize);
+            lengths.dedup();
+            lengths
         };
-        let array =
-            B2ndArray::from_dense_buffer(meta, &u16_bytes(&values), cparams, DParams::default())
-                .unwrap();
-        let selection = vec![vec![2, 0], vec![3, 1]];
-        let compact_len = 4 * 2i64;
-
-        // The second shape has a padding column, which `buffersize` does not count.
-        for (buffershape, read, written) in [
-            ([2, 2], vec![11, 9, 3, 1], vec![100, 101, 102, 103]),
-            (
-                [2, 3],
-                vec![11, 9, 0xffff, 3, 1],
-                vec![100, 101, 7, 102, 103],
-            ),
-        ] {
-            let mut array = array.copy_array().unwrap();
-            let untouched = vec![0xff; read.len() * 2];
-            let mut dest = untouched.clone();
-            let written = u16_bytes(&written);
-            for buffersize in [0, compact_len - 2, compact_len - 1, compact_len + 1] {
-                assert_eq!(
-                    b2nd_get_orthogonal_selection_cbuffer_c(
-                        &array,
-                        &selection,
-                        &mut dest,
-                        &buffershape,
-                        buffersize,
-                    ),
-                    BLOSC2_ERROR_INVALID_PARAM
-                );
-                assert_eq!(dest, untouched);
-                assert_eq!(
-                    b2nd_set_orthogonal_selection_cbuffer_c(
-                        &mut array,
-                        &selection,
-                        &buffershape,
-                        &written,
-                        buffersize,
-                    ),
-                    BLOSC2_ERROR_INVALID_PARAM
-                );
-                assert_eq!(array.to_dense_buffer().unwrap(), u16_bytes(&values));
-            }
-            assert_eq!(
-                b2nd_get_orthogonal_selection_cbuffer_c(
-                    &array,
-                    &selection,
-                    &mut dest,
-                    &buffershape,
-                    compact_len,
-                ),
-                BLOSC2_ERROR_SUCCESS
-            );
-            assert_eq!(dest, u16_bytes(&read));
-            assert_eq!(
-                b2nd_set_orthogonal_selection_cbuffer_c(
-                    &mut array,
-                    &selection,
-                    &buffershape,
-                    &written,
-                    compact_len,
-                ),
-                BLOSC2_ERROR_SUCCESS
-            );
-            let mut expected = values.clone();
-            expected[2 * 4 + 3] = 100;
-            expected[2 * 4 + 1] = 101;
-            expected[3] = 102;
-            expected[1] = 103;
-            assert_eq!(array.to_dense_buffer().unwrap(), u16_bytes(&expected));
-        }
+        // Rows of 8 pixels in a block, one block, and pixels without their last channel.
+        assert_eq!(pieces([8, 8, 4], 4), [32]);
+        assert_eq!(pieces([16, 24, 4], 4), [16 * 24 * 4]);
+        assert_eq!(pieces([8, 24, 4], 4), [8 * 24 * 4]);
+        assert_eq!(pieces([16, 24, 4], 3), [3]);
     }
 
     #[test]
