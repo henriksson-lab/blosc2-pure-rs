@@ -97,7 +97,7 @@ fn frame_generator_case(
     let array = B2ndArray::from_dense_buffer(meta, &data, cparams, DParams::default())?;
     let path = temp_dir.path().join(name);
     array.save(&path)?;
-    let opened = B2ndArray::open(&path)?;
+    let opened = B2ndArray::open(path)?;
     assert_eq!(opened.shape(), shape.as_slice());
     assert_eq!(opened.to_dense_buffer()?, data);
     println!("frame generator: {name}");
@@ -307,7 +307,7 @@ fn frame_generator_examples() -> Result<TempDir, Box<dyn std::error::Error>> {
 }
 
 fn print_meta_and_open(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    let opened = B2ndArray::open(&path)?;
+    let opened = B2ndArray::open(path)?;
     println!("metadata:\n{}", opened.format_meta());
     assert_eq!(opened.shape(), &[200, 310, 214]);
     assert_eq!(opened.chunkshape(), &[110, 120, 76]);

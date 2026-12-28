@@ -910,9 +910,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame-len.b2frame");
-        let written = schunk
-            .write_contiguous_frame_file_len(path.to_str().unwrap())
-            .unwrap();
+        let written = schunk.write_contiguous_frame_path(&path).unwrap();
         assert_eq!(written, schunk.serialized_frame_len().unwrap());
         assert_eq!(written as u64, std::fs::metadata(&path).unwrap().len());
         let opened = Schunk::open(path.to_str().unwrap()).unwrap();

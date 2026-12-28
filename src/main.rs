@@ -316,7 +316,7 @@ fn read_next_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize>
 /// Like the C example, mid-stream decompression failures can leave the chunks already written.
 /// Prints ratio and throughput statistics on completion.
 fn decompress_file(input: &Path, output: &Path, nthreads: Option<i16>) -> io::Result<()> {
-    let mut schunk = open_frame_lazy_like_c_example(input)
+    let mut schunk = Schunk::open_lazy_frame(input)
         .map_err(|e| io::Error::other(format!("Failed to open frame: {e}")))?;
     check_distinct_files(&normalize_c_urlpath(input), output)?;
     apply_lazy_decompression_nthreads_override(&mut schunk, nthreads);
@@ -331,21 +331,6 @@ fn decompress_file(input: &Path, output: &Path, nthreads: Option<i16>) -> io::Re
     print_decompression_stats(nbytes, cbytes, elapsed);
 
     Ok(())
-}
-
-fn open_frame_lazy_like_c_example(input: &Path) -> Result<LazySchunk, blosc2_pure_rs::Error> {
-    if let Some(input) = input.to_str() {
-        return Schunk::open_lazy_frame(input);
-    }
-    Schunk::open_lazy_frame_at(input, 0)
-}
-
-#[cfg(test)]
-fn open_frame_like_c_example(input: &Path) -> Result<Schunk, blosc2_pure_rs::Error> {
-    if let Some(input) = input.to_str() {
-        return Schunk::open(input);
-    }
-    Schunk::open_frame_at(input, 0)
 }
 
 #[cfg(test)]
@@ -968,7 +953,7 @@ mod tests {
 
         let file_url = PathBuf::from(format!("file:///{}", output.display()));
 
-        assert_eq!(open_frame_like_c_example(&file_url).unwrap().nbytes, 11);
+        assert_eq!(Schunk::open(&file_url).unwrap().nbytes, 11);
     }
 
     #[test]

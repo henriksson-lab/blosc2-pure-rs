@@ -740,17 +740,11 @@ impl Schunk {
     ///
     /// An existing file is replaced once the new one is complete, even if it is
     /// read-only. Other hard links to it keep the old content.
-    pub fn to_file(&self, path: &str) -> Result<(), Error> {
-        self.write_contiguous_frame_file_len(path).map(|_| ())
+    pub fn to_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        self.write_contiguous_frame_path(path).map(|_| ())
     }
 
-    /// Write to a file in b2frame format, returning the written frame length.
-    pub fn write_contiguous_frame_file_len(&self, path: &str) -> Result<i64, Error> {
-        let path = normalize_urlpath(path);
-        self.write_contiguous_frame_path(path)
-    }
-
-    /// Write to a file path in b2frame format, returning the written frame length.
+    /// [`Self::to_file`] which returns the length of the frame.
     pub fn write_contiguous_frame_path(&self, path: impl AsRef<Path>) -> Result<i64, Error> {
         let path = normalized_path(path.as_ref());
         let target = &resolve_symlink(path.as_ref());
@@ -886,7 +880,7 @@ impl Schunk {
     /// After an operation that failed, C can leave a frame whose header describes
     /// fewer chunks than the file holds. Like C, this then shows what the header says,
     /// without an error, and the next change that rewrites the frame drops the rest.
-    pub fn open(path: &str) -> Result<Self, Error> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_with(path, 0, StdioParams::default())
     }
 

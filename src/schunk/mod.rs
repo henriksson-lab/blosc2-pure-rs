@@ -53,7 +53,7 @@ use crate::compress::{self, CParams, ChunkBlocks, DParams, MaskOf, StoredChunk};
 use crate::constants::*;
 use crate::error::Error;
 use crate::header::ChunkHeader;
-use crate::utils::{normalize_urlpath, normalized_path};
+use crate::utils::normalized_path;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};

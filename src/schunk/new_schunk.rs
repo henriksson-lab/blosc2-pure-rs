@@ -152,7 +152,7 @@ impl Schunk {
     /// let storage = Storage { contiguous: true, params: StdioParams::default() };
     /// let mut schunk = Schunk::create(&path, CParams::default(), DParams::default(), storage)?;
     /// schunk.append_buffer(b"some data")?;
-    /// assert_eq!(Schunk::open_frame_at(&path, 0)?.decompress_all()?, b"some data");
+    /// assert_eq!(Schunk::open(&path)?.decompress_all()?, b"some data");
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn create(

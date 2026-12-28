@@ -164,12 +164,12 @@ pub fn blosc2_schunk_from_buffer_owned_c(
 
 /// Open a frame on disk, see [`Schunk::open`]. As in C, chunks are read when they are used,
 /// and changes are written to the frame.
-pub fn blosc2_schunk_open(path: &str) -> Result<Schunk, Error> {
+pub fn blosc2_schunk_open(path: impl AsRef<Path>) -> Result<Schunk, Error> {
     Schunk::open_with(path, 0, StdioParams::default())
 }
 
 /// [`blosc2_schunk_open`] with a status code.
-pub fn blosc2_schunk_open_c(path: &str) -> (i32, Option<Schunk>) {
+pub fn blosc2_schunk_open_c(path: impl AsRef<Path>) -> (i32, Option<Schunk>) {
     match Schunk::open_with(path, 0, StdioParams::default()) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
         Err(err) => (schunk_error_code(err), None),
@@ -341,10 +341,10 @@ pub(super) fn schunk_file_write_error_code(err: Error) -> i32 {
     }
 }
 
-/// C-name adapter for [`Schunk::write_contiguous_frame_file_len`].
-pub fn blosc2_schunk_to_file(schunk: &Schunk, path: &str) -> i64 {
+/// C-name adapter for [`Schunk::write_contiguous_frame_path`].
+pub fn blosc2_schunk_to_file(schunk: &Schunk, path: impl AsRef<Path>) -> i64 {
     schunk
-        .write_contiguous_frame_file_len(path)
+        .write_contiguous_frame_path(path)
         .unwrap_or_else(|err| i64::from(schunk_file_write_error_code(err)))
 }
 

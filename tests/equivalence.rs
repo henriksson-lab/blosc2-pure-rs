@@ -914,7 +914,7 @@ fn test_frame_simple_memory_and_file_roundtrip() {
     let frame_path = dir.path().join("frame_simple.b2frame");
     schunk.to_file(frame_path.to_str().unwrap()).unwrap();
     let schunk_from_file =
-        Schunk::open(&format!("file:///{}", frame_path.to_str().unwrap())).unwrap();
+        Schunk::open(format!("file:///{}", frame_path.to_str().unwrap())).unwrap();
 
     for nchunk in 0..NCHUNKS {
         let expected = i32_bytes(
