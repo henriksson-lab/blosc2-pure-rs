@@ -740,6 +740,9 @@ impl Schunk {
     ///
     /// An existing file is replaced once the new one is complete, even if it is
     /// read-only. Other hard links to it keep the old content.
+    ///
+    /// Between [`Self::begin_updates`] and [`Self::end_updates`] it is an error to save a
+    /// schunk over its own frame.
     pub fn to_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         self.write_contiguous_frame_path(path).map(|_| ())
     }
@@ -1084,6 +1087,12 @@ impl Schunk {
         write: impl FnOnce(&Self) -> std::io::Result<T>,
         publish: impl FnOnce(T) -> std::io::Result<U>,
     ) -> std::io::Result<U> {
+        if self.has_open_updates() && self.is_own_frame(path) {
+            // The next change could not go on with the new file.
+            return Err(
+                Error::NotAllowed("End the updates before saving over the attached frame").into(),
+            );
+        }
         let lock = self.lock_of(path, is_sparse)?;
         let own_guard = match lock {
             Some((lock, true)) => Some(lock.exclusive()?),
@@ -1098,6 +1107,12 @@ impl Schunk {
             None => self.lock_to_replace(path, is_sparse)?,
         };
         publish(staged)
+    }
+
+    fn is_own_frame(&self, path: &Path) -> bool {
+        let own = self.frame_on_disk().map(|frame| frame.path.canonicalize());
+        let own = own.and_then(Result::ok);
+        own.is_some_and(|own| path.canonicalize().is_ok_and(|path| path == own))
     }
 
     /// The attached frame, or that of the viewed array.

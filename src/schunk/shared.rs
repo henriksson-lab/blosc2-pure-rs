@@ -259,7 +259,7 @@ impl Schunk {
     }
 
     /// Take over the totals after changes by siblings.
-    fn follow_siblings(&mut self) -> Result<(), Error> {
+    pub(super) fn follow_siblings(&mut self) -> Result<(), Error> {
         let state = lock_recovering(&self.backing.state);
         if state.outdated {
             return Err(VIEW_OUTDATED);
@@ -304,6 +304,17 @@ impl Schunk {
         if self.is_changing {
             return Ok(None);
         }
+        let claim = self.claim_frame(exclusive)?;
+        self.follow_siblings()?;
+        self.follow_file()?;
+        Ok(claim)
+    }
+
+    /// The first part of [`Self::begin_write`], without looking at what others have changed.
+    pub(super) fn claim_frame(&self, exclusive: bool) -> Result<Option<WriterClaim>, Error> {
+        if self.is_changing {
+            return Ok(None);
+        }
         // Always before the turn, as others have it while they wait for their turn.
         let guard = self.lock_frame(exclusive)?;
         let turns = match self.frame_on_disk() {
@@ -311,10 +322,7 @@ impl Schunk {
             None => self.has_siblings().then(|| self.backing.turns.clone()),
         };
         let claim = turns.map(|turns| WriterClaim::new(turns, guard));
-        let claim = claim.transpose()?;
-        self.follow_siblings()?;
-        self.follow_file()?;
-        Ok(claim)
+        claim.transpose()
     }
 
     /// Do several changes with one claim, so that nobody else changes anything in between.
@@ -347,7 +355,10 @@ impl Schunk {
     /// Every change does this first. Reading chunks does it, too, if locking is on, but
     /// only for the time of reading. Without locking, reading goes on with the version that
     /// this schunk knows, or gives an error once its chunks are overwritten, which only
-    /// other processes do.
+    /// other processes do. That holds for writers of this crate. C overwrites chunks before
+    /// anything tells that the frame is another one, so without locking its changes can go
+    /// unnoticed, and reading can give other data without an error. After this function
+    /// everything is as C has written it, unless C is still writing.
     ///
     /// Parameters that were set here stay, and metalayers come from the file. B2ND views
     /// follow if the array kept its shape, and are outdated otherwise.

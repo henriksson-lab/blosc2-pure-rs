@@ -393,7 +393,11 @@ impl Schunk {
         match self.delete_chunk(nchunk) {
             Ok(nchunks) => nchunks,
             Err(
-                Error::CannotWrite(_) | Error::Changed(_) | Error::Io { .. } | Error::PartlyWritten,
+                Error::CannotWrite(_)
+                | Error::Changed(_)
+                | Error::Io { .. }
+                | Error::PartlyWritten
+                | Error::UpdatesLost(_),
             ) => i64::from(BLOSC2_ERROR_CHUNK_UPDATE),
             Err(Error::OutOfRange(_)) => i64::from(BLOSC2_ERROR_INVALID_PARAM),
             Err(_) => -1,

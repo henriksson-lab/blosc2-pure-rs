@@ -1303,6 +1303,7 @@ pub(super) fn schunk_chunk_mutation_error_code(err: Error, operation_error: i32)
         | Error::Changed(_)
         | Error::CannotWrite(_)
         | Error::PartlyWritten
+        | Error::UpdatesLost(_)
         | Error::Io { .. } => operation_error,
         err => schunk_error_code(err),
     }

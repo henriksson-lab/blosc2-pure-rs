@@ -4507,17 +4507,19 @@ impl B2ndArray {
     /// write them together, see [`Schunk::begin_updates`].
     pub fn begin_updates(&mut self) -> Result<(), Error> {
         let seen = self.schunk.refreshes();
-        let result = self.schunk.begin_updates();
-        self.follow_schunk(seen)?;
-        result
+        self.schunk.begin_updates()?;
+        let followed = self.follow_schunk(seen);
+        if followed.is_err() {
+            let _ = self.schunk.end_updates();
+        }
+        followed
     }
 
     /// Write the changes since [`Self::begin_updates`]. If this fails, they are undone.
     pub fn end_updates(&mut self) -> Result<(), Error> {
         let seen = self.schunk.refreshes();
         let result = self.schunk.end_updates();
-        self.follow_schunk(seen)?;
-        result
+        result.and(self.follow_schunk(seen))
     }
 
     /// Give free space in the file back to the system, see [`Schunk::compact`].

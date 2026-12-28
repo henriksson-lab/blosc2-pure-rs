@@ -44,6 +44,9 @@ pub enum Error {
     /// A large change is done in parts, each of which is complete in the frame. One failed, but
     /// not the first. The schunk has the state of the frame.
     PartlyWritten,
+    /// Writing the changes since `begin_updates()` failed for this reason. Those that were not
+    /// written before are lost, and the schunk has the state of the frame.
+    UpdatesLost(Arc<Error>),
     /// Reading or writing failed.
     Io {
         /// What was tried.
@@ -96,6 +99,7 @@ impl Error {
             Self::Frame(_) => BLOSC2_ERROR_INVALID_HEADER,
             Self::Chunk(what) => blosc2_error_code(what),
             Self::Lock(_) => BLOSC2_ERROR_LOCK,
+            Self::UpdatesLost(err) => err.code(),
             Self::CannotWrite(_) | Self::PartlyWritten => BLOSC2_ERROR_FILE_WRITE,
             Self::Io { source, .. } => match source.kind() {
                 ErrorKind::NotFound | ErrorKind::PermissionDenied => BLOSC2_ERROR_FILE_OPEN,
@@ -125,6 +129,9 @@ impl std::fmt::Display for Error {
             Self::PartlyWritten => {
                 f.write_str("Only a part of the change was written, then it failed")
             }
+            Self::UpdatesLost(err) => {
+                write!(f, "The changes since begin_updates are lost: {err}")
+            }
             Self::Io { what, source } => write!(f, "{what}: {source}"),
         }
     }
@@ -134,6 +141,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(&**source),
+            Self::UpdatesLost(err) => Some(&**err),
             _ => None,
         }
     }

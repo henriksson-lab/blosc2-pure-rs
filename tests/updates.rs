@@ -5,6 +5,7 @@ mod common;
 use blosc2_pure_rs::b2nd::{B2ndArray, B2ndMeta};
 use blosc2_pure_rs::compress::{CParams, DParams};
 use blosc2_pure_rs::schunk::{LockableSchunk, Schunk, StdioParams};
+use blosc2_pure_rs::Error;
 use std::path::Path;
 
 const CHUNK: usize = 800;
@@ -254,6 +255,7 @@ fn changes_that_cannot_be_written_are_undone() {
         chunks[1] = rng.chunk();
         other.update_buffer(1, &chunks[1]).unwrap();
         let err = schunk.end_updates().unwrap_err();
+        assert!(matches!(err, Error::UpdatesLost(_)), "{err:?}");
         assert!(err.to_string().contains("changed the frame"), "{err}");
         assert!(chunks_of(&schunk) == chunks);
         assert!(schunk.vlmetalayers.is_empty());
@@ -480,5 +482,71 @@ fn copies_have_changes_that_wait() {
         schunk.end_updates().unwrap();
         assert!(chunks_of(&schunk) == chunks);
         assert!(chunks_of(&Schunk::open(path.to_str().unwrap()).unwrap()) == chunks);
+    }
+}
+
+/// Also if the file cannot be read then, the updates are over.
+#[test]
+fn updates_end_with_an_error_too() {
+    let dir = tempfile::tempdir().unwrap();
+    for (is_sparse, is_written) in [(false, false), (false, true), (true, false), (true, true)] {
+        let path = dir.path().join(format!("frame{is_sparse}{is_written}"));
+        let away = dir.path().join("away");
+        let mut rng = Rng(9);
+        let mut chunks: Vec<_> = (0..5).map(|_| rng.chunk()).collect();
+        create(&path, is_sparse, &chunks);
+        let mut schunk = Schunk::open(&path).unwrap();
+        schunk.begin_updates().unwrap();
+        let new = rng.chunk();
+        schunk.append_buffer(&new).unwrap();
+        if is_written {
+            schunk.compact(1).unwrap();
+            chunks.push(new);
+        }
+        std::fs::rename(&path, &away).unwrap();
+        let result = schunk.end_updates();
+        std::fs::rename(&away, &path).unwrap();
+        match is_written {
+            true => result.unwrap(),
+            false => {
+                let err = result.unwrap_err();
+                assert!(matches!(err, Error::UpdatesLost(_)), "{err:?}");
+            }
+        }
+        let err = schunk.end_updates().unwrap_err();
+        assert!(matches!(err, Error::NotAllowed(_)), "{err:?}");
+        assert!(chunks_of(&schunk) == chunks);
+        chunks.push(rng.chunk());
+        schunk.append_buffer(&chunks[chunks.len() - 1]).unwrap();
+        assert!(chunks_of(&Schunk::open(&path).unwrap()) == chunks);
+    }
+}
+
+#[test]
+fn the_own_frame_is_not_replaced_during_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    for (is_sparse, locking) in [(false, false), (false, true), (true, false), (true, true)] {
+        let path = dir.path().join(format!("frame{is_sparse}{locking}"));
+        let mut rng = Rng(10);
+        let mut chunks: Vec<_> = (0..5).map(|_| rng.chunk()).collect();
+        create(&path, is_sparse, &chunks);
+        let mut schunk = Schunk::open_with(&path, 0, StdioParams { locking }).unwrap();
+        schunk.begin_updates().unwrap();
+        chunks[0] = rng.chunk();
+        schunk.update_buffer(0, &chunks[0]).unwrap();
+        let err = schunk.save(&path).unwrap_err();
+        assert!(matches!(err, Error::NotAllowed(_)), "{err:?}");
+        schunk.save(dir.path().join("copy")).unwrap();
+        chunks[1] = rng.chunk();
+        schunk.update_buffer(1, &chunks[1]).unwrap();
+        schunk.end_updates().unwrap();
+        assert!(chunks_of(&Schunk::open(&path).unwrap()) == chunks);
+        schunk.save(&path).unwrap();
+        assert!(chunks_of(&Schunk::open(&path).unwrap()) == chunks);
+        let copy = dir.path().join("copy");
+        match is_sparse {
+            true => std::fs::remove_dir_all(copy).unwrap(),
+            false => std::fs::remove_file(copy).unwrap(),
+        }
     }
 }

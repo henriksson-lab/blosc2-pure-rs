@@ -68,7 +68,7 @@ impl Schunk {
     /// since the beginning.
     ///
     /// If writing fails, which any change can find out, all changes that were not written yet
-    /// are undone, and this schunk is as its file. Without locking, that also happens if
+    /// are undone, and this schunk is as its file. The error is [`Error::UpdatesLost`]. Without locking, that also happens if
     /// somebody else changes the frame meanwhile.
     ///
     /// Can be nested, and only the outermost end writes. If locking is on, this keeps the
@@ -93,8 +93,12 @@ impl Schunk {
     /// Write the changes since [`Self::begin_updates`]. If they are a large part of a
     /// contiguous frame, this also does [`Self::compact`], as far as it moves no more than was
     /// written.
+    ///
+    /// Also after an error the updates are ended, and the next change is written at once. Only a
+    /// callback that is called during a change cannot end them.
     pub fn end_updates(&mut self) -> Result<(), Error> {
-        let _claim = self.begin_write()?;
+        // This does not look at the file, which could fail: writing finds out what is there.
+        let _claim = self.claim_frame(true)?;
         let is_last = {
             let mut state = lock_recovering(&self.backing.state);
             let updates = state.updates.as_mut();
@@ -105,6 +109,8 @@ impl Schunk {
         if !is_last {
             return Ok(());
         }
+        // An outdated view can still write what the array and others did.
+        let _ = self.follow_siblings();
         let result = self.write_updates();
         let written = {
             let state = lock_recovering(&self.backing.state);
@@ -182,6 +188,11 @@ impl Schunk {
         waiting.is_some_and(|waiting| waiting.bytes >= self.part_bytes())
     }
 
+    /// Whether this is after [`Self::begin_updates`], also through a sibling.
+    pub(super) fn has_open_updates(&self) -> bool {
+        lock_recovering(&self.backing.state).updates.is_some()
+    }
+
     pub(super) fn has_waiting_updates(&self) -> bool {
         let state = lock_recovering(&self.backing.state);
         state.updates.as_ref().is_some_and(Updates::is_waiting)
@@ -215,7 +226,7 @@ impl Schunk {
                 self.go_back_to(waiting.before);
                 // Somebody else can have changed it.
                 let _ = self.follow_file();
-                Err(err)
+                Err(Error::UpdatesLost(Arc::new(err)))
             }
         }
     }

@@ -133,7 +133,7 @@ writer.end_updates().unwrap();
 
 **Many small changes.** Each change writes the index of all chunks, which has megabytes for a million chunks. Between `begin_updates()` and `end_updates()`,
 changes are collected and the index is written once. The changes stay in memory until then, or until there are about 48 MB of new chunks. If writing fails, those
-that were not written yet are undone. With locking, others wait until the end.
+that were not written yet are undone; the error is `Error::UpdatesLost`. With locking, others wait until the end.
 
 **If the program is killed** during a change, the file has the old or the new version; changes with more than 48 MB of new compressed chunks are done in parts,
 each of which is complete. There is no such promise after a power failure, unless `flush()` was called after the last change.
@@ -144,6 +144,7 @@ files with the environment variable `BLOSC_LOCKING=1`. C-Blosc2 since 3.2.0 uses
 - Locking is off by default, as in C-Blosc2, and only protects from programs that use it too.
 - Without it, a handle shows the version that it knows until `refresh()` or its next change. If a chunk was overwritten, reading it is an error.
   If one of the programs uses C-Blosc2, it can also give wrong data without an error.
+- Next to a program that writes all the time, opening and reading without locking can fail often. Use `BLOSC_LOCKING=1` then, in all of them.
 - `lock()` gives a guard that keeps others out, to do several things as one.
 - There is no time limit for waiting. If a program needs the locks of several files, it should always take them in the same order.
 - Use the same path everywhere: programs that open a file through different links do not lock each other out.
