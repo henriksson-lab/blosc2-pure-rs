@@ -6,6 +6,7 @@ use crate::header::ChunkHeader;
 use crate::schunk::change::{Change, ChunkBytes, StoreError};
 use crate::schunk::contents::ChunkSource;
 use crate::schunk::frame;
+use crate::schunk::frame_lock::FrameLock;
 use crate::schunk::locks::FRAME_CHANGED;
 use std::borrow::Cow;
 use std::path::Path;
@@ -41,8 +42,14 @@ fn borrowed(chunks: &[(usize, ChunkBytes)]) -> Vec<(usize, Cow<'_, [u8]>)> {
 
 impl FrameStore {
     /// Open the frame at byte `offset` of a file. The first change opens it for writing.
-    pub(in crate::schunk) fn open(path: &Path, offset: u64) -> Result<Self, FrameError> {
-        let frame = Mutex::new(FrameFile::open(path, offset, false)?);
+    /// `frame_lock` is taken for everything if locking is on.
+    pub(in crate::schunk) fn open(
+        path: &Path,
+        offset: u64,
+        frame_lock: Option<Arc<FrameLock>>,
+    ) -> Result<Self, FrameError> {
+        let file = DiskFile::open_locked(path, false, frame_lock)?;
+        let frame = Mutex::new(FrameFile::with_storage(file, offset)?);
         Ok(Self { frame })
     }
 
@@ -103,6 +110,10 @@ pub(in crate::schunk) fn edit_of<'a>(change: &Change<'a>) -> Edit<'a> {
 }
 
 impl Snapshot<DiskFile> {
+    pub(in crate::schunk) fn is_same_version(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.version, &other.version)
+    }
+
     /// Metadata of the file, which may not have its name any more.
     pub(in crate::schunk) fn file_metadata(&self) -> std::io::Result<std::fs::Metadata> {
         self.store.metadata()

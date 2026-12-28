@@ -41,7 +41,8 @@ impl Schunk {
     }
 
     pub(super) fn attach(&mut self, path: PathBuf, storage: FrameStorage) {
-        self.attach_frame(path, storage, 0);
+        self.storage = storage;
+        self.attached_frame = Some(AttachedFrame::new(&path, storage, 0, None));
     }
 }
 

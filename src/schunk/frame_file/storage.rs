@@ -91,7 +91,7 @@ impl DiskFile {
         Self::open_locked(path, writable, frame_lock)
     }
 
-    fn open_locked(
+    pub(super) fn open_locked(
         path: &Path,
         writable: bool,
         frame_lock: Option<Arc<FrameLock>>,

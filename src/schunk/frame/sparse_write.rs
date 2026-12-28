@@ -8,6 +8,7 @@ pub fn write_sframe_dir(schunk: &Schunk, path: &Path) -> std::io::Result<()> {
     let parts = schunk.frame_parts(&contents);
     validate_info(&parts.info)?;
     let path = &resolve_sframe_dir(path);
+    let _guard = schunk.lock_to_replace(path, true)?;
     let (_change, timeout) = lock_sframe_writers(sframe_slot(path));
     let staging = SframeStagingDir::new(path)?;
     write_sframe_dir_contents(&parts, staging.path())?;
@@ -29,6 +30,7 @@ pub(in crate::schunk) fn store_sframe(
     let (stored, file) = replace_sframe(&parts, &frame.path, frame.offset)?;
     Ok(StoredFrame {
         file: file.filter(|_| change.info.nbytes > 0),
+        index: file,
         ..stored
     })
 }
@@ -218,6 +220,7 @@ fn change_sframe(
     };
     let new = StoredFrame {
         file: None,
+        index: None,
         header,
         tail,
         offsets,
@@ -228,6 +231,7 @@ fn change_sframe(
     let file = publish_sframe_change(frame, old, old_file, &new, &new_chunks, &removed, kept)?;
     Ok(file.map(|file| StoredFrame {
         file: Some(file),
+        index: Some(file),
         ..new
     }))
 }
@@ -248,8 +252,8 @@ fn stored_chunk(
 /// Add chunk files to the sparse frame described by `old`, then replace its
 /// index file, and then remove the chunk files `removed`. There is a complete frame
 /// at any time. Returns the identity of the index file, or `None`, without any
-/// change, if the frame is not exactly as `old` says. After an error there
-/// are no new files. Files that cannot be removed do not matter.
+/// change, if this cannot be done. It is an error if the frame is not exactly as `old` says.
+/// After an error there are no new files. Files that cannot be removed do not matter.
 ///
 /// Nothing is changed either if a file of the chunk IDs `kept` is missing. Their lengths
 /// are not compared, which would take longer than all the rest. Files that no
@@ -276,13 +280,16 @@ fn publish_sframe_change(
         return Ok(None);
     }
     let _lock = lock_sframe_for_writing(slot);
-    let unchanged = frame.offset == 0
-        && std::fs::symlink_metadata(&index_path)
-            .is_ok_and(|m| m.is_file() && FileIdentity::of(&m) == Some(old_file))
+    let index = std::fs::symlink_metadata(&index_path)?;
+    if index.is_file() && FileIdentity::of(&index) != Some(old_file) {
+        return Err(std::io::Error::other(FRAME_CHANGED));
+    }
+    let is_all_of_index = frame.offset == 0
+        && index.is_file()
         && std::fs::read(&index_path).is_ok_and(|index| {
             index.strip_prefix(old.header.as_slice()) == Some(old.tail.as_slice())
         });
-    if !unchanged {
+    if !is_all_of_index {
         return Ok(None);
     }
     if !kept.is_empty() {
@@ -466,7 +473,7 @@ fn write_sframe_dir_contents(parts: &FrameParts<'_>, path: &Path) -> std::io::Re
 
 /// Whether `name` is a file name used inside sparse frame directories.
 fn is_sframe_file_name(name: &std::ffi::OsStr) -> bool {
-    name == "chunks.b2frame" || sframe_chunk_id(name).is_some()
+    name == "chunks.b2frame" || name == frame_lock::SUFFIX || sframe_chunk_id(name).is_some()
 }
 
 /// The ID of a chunk file.
@@ -688,6 +695,11 @@ impl SframeStagingDir {
     ) -> std::io::Result<Option<Option<FileIdentity>>> {
         #[cfg(unix)]
         self.take_file_permissions(target)?;
+        match frame_lock::share_sidecar(target, &self.path) {
+            // Without hard links, others that use the lock go on with a new file.
+            Err(err) if !cfg!(unix) || err.kind() == std::io::ErrorKind::Unsupported => {}
+            shared => shared?,
+        }
         let _lock = lock_sframe_for_writing(sframe_slot(target));
         let identity = self.new_identity(target)?;
         let has_no_locks = matches!(lock, SframeLock::Unsupported);

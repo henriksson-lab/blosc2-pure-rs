@@ -76,6 +76,7 @@ impl<'a> FrameParts<'a> {
         let (header, tail) = header_and_tail(&self.info, &offsets, data_cbytes, is_sparse);
         Ok(StoredFrame {
             file: None,
+            index: None,
             header,
             tail,
             offsets,

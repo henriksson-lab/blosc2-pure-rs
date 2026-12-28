@@ -370,6 +370,7 @@ impl From<std::io::Error> for StoreError {
     fn from(err: std::io::Error) -> Self {
         match err.kind() {
             std::io::ErrorKind::TimedOut => Self::Locked,
+            std::io::ErrorKind::Other if err.to_string() == FRAME_CHANGED => Self::Changed,
             _ => Self::Io(err),
         }
     }

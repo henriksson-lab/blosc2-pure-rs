@@ -11,7 +11,7 @@ pub(super) struct Backing {
     /// This lock only guards the fields. Nothing is compressed, decompressed or
     /// written to disk while it is held.
     pub(super) state: Mutex<BackingState>,
-    /// Of these siblings. A contiguous frame has its own.
+    /// Of these siblings. A frame on disk has its own.
     turns: Arc<WriterTurns>,
 }
 
@@ -24,6 +24,9 @@ pub(super) struct BackingState {
     outdated: bool,
     /// What the attached frame was last seen to be like.
     stored: Option<Stored>,
+    /// What somebody else changed the frame to. Reading finds it if locking is on; the
+    /// next change goes on with it.
+    fresh: Option<Arc<Fresh>>,
     /// Counts how often the frame was read again because somebody else changed it.
     refreshes: u64,
     /// Metadata of the array for the frame, which views leave alone. Only kept while
@@ -39,12 +42,37 @@ impl Backing {
                 changes: 0,
                 outdated: false,
                 stored,
+                fresh: None,
                 refreshes: 0,
                 metadata: None,
             }),
             turns: Arc::default(),
         })
     }
+}
+
+/// Another version of a frame on disk.
+struct Fresh {
+    stored: Stored,
+    contents: Arc<Contents>,
+    chunksize: usize,
+    variable_chunks: bool,
+    typesize: i32,
+    layers: Layers,
+}
+
+/// Metalayers, and VL-metalayers with their encoded form.
+type Layers = (
+    Vec<Metalayer>,
+    Vec<Metalayer>,
+    Vec<Option<EncodedVlMetalayer>>,
+);
+
+/// A schunk as its frame is now, which stays like that while this exists, if locking is on.
+pub(crate) struct Present {
+    /// `None` if the schunk itself is like that.
+    pub(crate) schunk: Option<Schunk>,
+    _guard: Option<FrameLockGuard>,
 }
 
 /// Writers take turns in the order of their tickets.
@@ -85,6 +113,8 @@ impl WriterTurns {
 thread_local! {
     /// Number of [`WriterClaim`]s of this thread.
     pub(super) static WRITER_CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How long this thread waited for its last claim, if it still has that.
+    pub(super) static TURN_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
 
 /// The right to change shared chunks or a frame file, given back on drop.
@@ -94,15 +124,18 @@ thread_local! {
 /// wait for each other in a circle; callbacks that write get an error instead.
 pub(crate) struct WriterClaim {
     turns: Arc<WriterTurns>,
+    /// Given back after the turn, as it is taken before it.
+    _guard: Option<FrameLockGuard>,
 }
 
 impl WriterClaim {
-    fn new(turns: Arc<WriterTurns>) -> Result<Self, &'static str> {
+    fn new(turns: Arc<WriterTurns>, guard: Option<FrameLockGuard>) -> Result<Self, &'static str> {
         let may_wait = WRITER_CLAIMS.get() == 0 && !compress::is_library_worker();
         let mut tickets = lock_recovering(&turns.tickets);
         if tickets.current != tickets.next && !may_wait {
             return Err(BEING_CHANGED);
         }
+        let start = Instant::now();
         let ticket = tickets.next;
         tickets.next += 1;
         while tickets.current != ticket {
@@ -113,7 +146,11 @@ impl WriterClaim {
         }
         drop(tickets);
         WRITER_CLAIMS.set(WRITER_CLAIMS.get() + 1);
-        Ok(Self { turns })
+        TURN_WAIT.set(start.elapsed());
+        Ok(Self {
+            turns,
+            _guard: guard,
+        })
     }
 }
 
@@ -122,6 +159,7 @@ impl Drop for WriterClaim {
         lock_recovering(&self.turns.tickets).current += 1;
         self.turns.writer_done.notify_all();
         WRITER_CLAIMS.set(WRITER_CLAIMS.get() - 1);
+        TURN_WAIT.set(Duration::ZERO);
     }
 }
 
@@ -225,41 +263,69 @@ impl Schunk {
     /// so until the claim is dropped. The change itself is one [`Self::apply`], and
     /// siblings see nothing of it before.
     ///
-    /// Without siblings or a contiguous frame there is nothing to claim. If somebody else
-    /// changed the frame in the file, its present version is read first, so the change
-    /// adds to theirs. Within this process nobody else can do so until the claim is
-    /// dropped. If another process does, the change gives an error.
+    /// Without siblings or a frame on disk there is nothing to claim. If somebody else
+    /// changed the frame, its present version is read first, so the change adds to theirs.
+    /// Within this process nobody else can do so until the claim is dropped. If another
+    /// process does, which locking prevents, the change gives an error.
     pub(crate) fn begin_write(&mut self) -> Result<Option<WriterClaim>, &'static str> {
-        let turns = match self.stored_frame() {
-            Some(Stored::InPlace(frame)) => Some(frame.turns()),
-            _ => self.has_siblings().then(|| self.backing.turns.clone()),
+        self.begin(true)
+    }
+
+    fn begin(&mut self, exclusive: bool) -> Result<Option<WriterClaim>, &'static str> {
+        if self.is_changing {
+            return Ok(None);
+        }
+        // Always before the turn, as others have it while they wait for their turn.
+        let guard = self.lock_frame(exclusive)?;
+        let turns = match self.frame_on_disk() {
+            Some(frame) => Some(frame.turns.clone()),
+            None => self.has_siblings().then(|| self.backing.turns.clone()),
         };
-        let claim = turns.map(WriterClaim::new).transpose()?;
+        let claim = turns.map(|turns| WriterClaim::new(turns, guard));
+        let claim = claim.transpose()?;
         self.follow_siblings()?;
         self.follow_file()?;
         Ok(claim)
     }
 
+    /// Do several changes with one claim, so that nobody else changes anything in between.
+    pub(crate) fn set_changing(&mut self, is_changing: bool) {
+        self.is_changing = is_changing;
+    }
+
+    pub(crate) fn is_changing(&self) -> bool {
+        self.is_changing
+    }
+
+    /// Lock the frame on disk, if locking is on.
+    fn lock_frame(&self, exclusive: bool) -> Result<Option<FrameLockGuard>, &'static str> {
+        let lock = self.frame_on_disk().and_then(|frame| frame.lock.as_ref());
+        let Some(lock) = lock else {
+            return Ok(None);
+        };
+        let guard = match exclusive {
+            // The reader that a worker is working for would wait for it.
+            true if compress::is_library_worker() && lock.is_held() => return Err(BEING_CHANGED),
+            true => lock.exclusive(),
+            false => lock.shared(),
+        };
+        guard.map(Some).map_err(|_| frame_lock::LOCK_FAILED)
+    }
+
     /// Go on with the present version of an attached frame if somebody else changed it,
     /// like another process or another handle of the same file. Tells whether that is so.
     ///
-    /// Every change does this first. Reading does not: it goes on with the version that
+    /// Every change does this first. Reading chunks does it, too, if locking is on, but
+    /// only for the time of reading. Without locking, reading goes on with the version that
     /// this schunk knows, or gives an error once its chunks are overwritten, which only
     /// other processes do.
     ///
     /// Parameters that were set here stay, and metalayers come from the file. B2ND views
-    /// follow if the array kept its shape, and are outdated otherwise. Sparse frames are not
-    /// refreshed yet.
+    /// follow if the array kept its shape, and are outdated otherwise.
     pub fn refresh(&mut self) -> Result<bool, &'static str> {
-        let before = match self.stored_frame() {
-            Some(Stored::InPlace(frame)) => frame,
-            _ => return Ok(false),
-        };
-        let _claim = self.begin_write()?;
-        Ok(match self.stored_frame() {
-            Some(Stored::InPlace(frame)) => !frame.is_same_version(&before),
-            _ => true,
-        })
+        let before = self.seen_refreshes;
+        let _claim = self.begin(false)?;
+        Ok(self.seen_refreshes != before)
     }
 
     /// Changes whenever [`Self::refresh`] or a change finds another version in the file.
@@ -267,53 +333,104 @@ impl Schunk {
         self.seen_refreshes
     }
 
-    fn follow_file(&mut self) -> Result<(), &'static str> {
-        let Some(Stored::InPlace(old)) = self.stored_frame() else {
-            return Ok(());
+    /// The version that somebody else put in the place of the one that is known here.
+    fn look_at_file(&self) -> Result<Option<Arc<Fresh>>, &'static str> {
+        let (known, fresh) = {
+            let state = lock_recovering(&self.backing.state);
+            (state.stored.clone(), state.fresh.clone())
         };
-        let Some(frame) = old.refreshed()? else {
-            return Ok(());
+        let (Some(known), Some(frame)) = (known, self.frame_on_disk()) else {
+            return Ok(None);
         };
-        let fresh = Self::from_contiguous_file(&frame)
-            .map_err(|_| "Somebody else changed the frame, and it cannot be read now")?;
-        if fresh.cparams.typesize != self.cparams.typesize {
+        let schunk = match known {
+            Stored::InPlace(known) => {
+                let Some(now) = known.refreshed()? else {
+                    return Ok(None);
+                };
+                let is_now = |fresh: &Arc<Fresh>| match &fresh.stored {
+                    Stored::InPlace(fresh) => fresh.is_same_version(&now),
+                    Stored::Sparse(_) => false,
+                };
+                if let Some(fresh) = fresh.filter(is_now) {
+                    return Ok(Some(fresh));
+                }
+                Self::from_contiguous_file(&now)
+            }
+            known => {
+                if known.is_index_of(frame) {
+                    return Ok(None);
+                }
+                if let Some(fresh) = fresh.filter(|fresh| fresh.stored.is_index_of(frame)) {
+                    return Ok(Some(fresh));
+                }
+                Self::from_sparse_dir(frame)
+            }
+        };
+        let schunk =
+            schunk.map_err(|_| "Somebody else changed the frame, and it cannot be read now")?;
+        let stored = schunk.stored_frame();
+        let fresh = Arc::new(Fresh {
+            stored: stored.ok_or("Failed to open the attached frame")?,
+            contents: schunk.last_contents(),
+            chunksize: schunk.chunksize,
+            variable_chunks: schunk.variable_chunks,
+            typesize: schunk.cparams.typesize,
+            layers: (
+                schunk.metalayers,
+                schunk.vlmetalayers,
+                schunk.vlmetalayer_encoded,
+            ),
+        });
+        lock_recovering(&self.backing.state).fresh = Some(fresh.clone());
+        Ok(Some(fresh))
+    }
+
+    /// Whether chunks and shape are laid out as they were. It is an error if this schunk or
+    /// view cannot go on with `fresh`.
+    fn is_same_shape(&self, fresh: &Fresh) -> Result<bool, &'static str> {
+        if fresh.typesize != self.cparams.typesize {
             return Err("Somebody else put a frame with another typesize in the file");
         }
-        let contents = fresh.last_contents();
-        let layers = (
-            fresh.metalayers.clone(),
-            fresh.vlmetalayers.clone(),
-            fresh.vlmetalayer_encoded.clone(),
-        );
-        let viewed = self.viewed_metadata();
-        let is_same_shape = {
-            let viewed = viewed.as_ref().filter(|_| self.is_view);
-            let old = viewed.map_or(&self.metalayers, |viewed| &viewed.layers.0);
-            let old = array_meta(old, &self.cparams);
-            let new = array_meta(&layers.0, &self.cparams);
-            if let Some(old) = &old {
-                let is_same_grid = |new: &B2ndMeta| {
-                    new.chunkshape == old.chunkshape && new.blockshape == old.blockshape
-                };
-                if !new.as_ref().is_some_and(is_same_grid) {
-                    return Err("Somebody else put another array in the frame file");
-                }
-            }
-            contents.len() == self.last_contents().len()
-                && fresh.chunksize == self.current_chunksize().0
-                && old.map(|meta| meta.shape) == new.map(|meta| meta.shape)
+        let viewed = self.viewed_metadata().filter(|_| self.is_view);
+        let old = match &viewed {
+            Some(viewed) => &viewed.layers.0,
+            None => &self.metalayers,
         };
-        if !is_same_shape && self.is_view_of_attached_frame() {
+        let old = array_meta(old, &self.cparams);
+        let new = array_meta(&fresh.layers.0, &self.cparams);
+        if let Some(old) = &old {
+            let is_same_grid = |new: &B2ndMeta| {
+                new.chunkshape == old.chunkshape && new.blockshape == old.blockshape
+            };
+            if !new.as_ref().is_some_and(is_same_grid) {
+                return Err("Somebody else put another array in the frame file");
+            }
+        }
+        let is_same = fresh.contents.len() == self.last_contents().len()
+            && fresh.chunksize == self.current_chunksize().0
+            && old.map(|meta| meta.shape) == new.map(|meta| meta.shape);
+        if !is_same && self.is_view_of_attached_frame() {
             return Err(VIEW_OUTDATED);
         }
-        let totals = *contents.totals();
+        Ok(is_same)
+    }
+
+    fn follow_file(&mut self) -> Result<(), &'static str> {
+        let Some(fresh) = self.look_at_file()? else {
+            return Ok(());
+        };
+        let is_same_shape = self.is_same_shape(&fresh)?;
+        let layers = fresh.layers.clone();
+        let viewed = self.viewed_metadata();
         let viewed = viewed.map(|viewed| Arc::new(viewed.with_layers(layers.clone())));
+        let (contents, stored) = (fresh.contents.clone(), Some(fresh.stored.clone()));
         let is_shared = !is_same_shape && self.has_siblings();
         let backing = Arc::clone(&self.backing);
         let mut state = lock_recovering(&backing.state);
+        state.fresh = None;
         if !is_shared {
             state.contents = contents;
-            state.stored = Some(Stored::InPlace(frame));
+            state.stored = stored;
             state.metadata = viewed;
             state.changes += 1;
             state.refreshes += 1;
@@ -321,17 +438,47 @@ impl Schunk {
         } else {
             state.outdated = true;
             drop(state);
-            self.backing = Backing::new(contents, Some(Stored::InPlace(frame)));
+            self.backing = Backing::new(contents, stored);
             self.seen_changes = 0;
             self.seen_refreshes += 1;
             lock_recovering(&self.backing.state).refreshes = self.seen_refreshes;
         }
-        self.set_totals(&totals);
+        self.set_totals(fresh.contents.totals());
         (self.chunksize, self.variable_chunks) = (fresh.chunksize, fresh.variable_chunks);
         if !self.is_view {
             (self.metalayers, self.vlmetalayers, self.vlmetalayer_encoded) = layers;
         }
         Ok(())
+    }
+
+    /// Keep others from changing the frame, if locking is on, and look at what it has now.
+    fn begin_read(&self) -> Result<(Option<FrameLockGuard>, Option<Arc<Fresh>>), &'static str> {
+        let guard = self.lock_frame(false)?;
+        let fresh = match guard {
+            Some(_) => self.look_at_file()?,
+            None => None,
+        };
+        Ok((guard, fresh))
+    }
+
+    /// For reading several things that belong together, see [`Present`].
+    pub(crate) fn present(&self) -> Result<Present, &'static str> {
+        let (guard, fresh) = self.begin_read()?;
+        let schunk = fresh.map(|fresh| {
+            self.is_same_shape(&fresh)?;
+            let mut now = self.with_backing(Backing::new(fresh.contents.clone(), None));
+            (now.seen_changes, now.seen_refreshes) = (0, 0);
+            now.set_totals(fresh.contents.totals());
+            (now.chunksize, now.variable_chunks) = (fresh.chunksize, fresh.variable_chunks);
+            if !self.is_view {
+                (now.metalayers, now.vlmetalayers, now.vlmetalayer_encoded) = fresh.layers.clone();
+            }
+            Ok(now)
+        });
+        Ok(Present {
+            schunk: schunk.transpose()?,
+            _guard: guard,
+        })
     }
 
     /// Put a change in place for this schunk and its siblings. Nothing can fail here.
@@ -392,12 +539,37 @@ impl Schunk {
     }
 
     /// The chunks as they are now, for reading without a lock: a postfilter or
-    /// another thread may use the same backing.
+    /// another thread may use the same backing. If file locking is on, nobody else changes
+    /// the frame on disk before this is dropped.
     pub(crate) fn chunk_snapshot(&self) -> Result<ChunkSnapshot<'_>, &'static str> {
+        let known = self.contents()?;
+        let (guard, fresh) = self.begin_read()?;
+        let contents = match fresh {
+            Some(fresh) => {
+                self.is_same_shape(&fresh)?;
+                fresh.contents.clone()
+            }
+            // Another thread can have changed them since.
+            None => match guard {
+                Some(_) => self.contents()?,
+                None => known,
+            },
+        };
         Ok(ChunkSnapshot {
             schunk: self,
-            contents: self.contents()?,
+            contents,
+            _guard: guard,
         })
+    }
+}
+
+impl LockableSchunk for Schunk {
+    fn frame_lock(&self) -> Option<&Arc<FrameLock>> {
+        self.frame_on_disk()?.lock.as_ref()
+    }
+
+    fn refresh_frame(&mut self) -> Result<bool, String> {
+        self.refresh().map_err(str::to_string)
     }
 }
 

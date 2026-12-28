@@ -543,6 +543,7 @@ pub(in crate::schunk) fn read_stored_sframe_at(
     let (header, tail) = index.bytes.split_at(index.header_size);
     let stored = StoredFrame {
         file: file.filter(|_| cfg!(unix) && data_cbytes.is_some()),
+        index: index.file,
         header: header.to_vec(),
         tail: tail.to_vec(),
         data_cbytes: data_cbytes.unwrap_or(0),

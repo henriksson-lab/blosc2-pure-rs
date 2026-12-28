@@ -32,7 +32,7 @@ use crate::constants::{
 };
 use crate::filters::filter_can_be_lossy;
 use crate::header::ChunkHeader;
-use crate::schunk::{blosc2_schunk_to_buffer, ChunkBytes, FrameStorage, Schunk};
+use crate::schunk::{blosc2_schunk_to_buffer, ChunkBytes, FrameStorage, Schunk, StdioParams};
 use crate::utils::normalized_path;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -821,6 +821,15 @@ pub fn b2nd_flush(array: &B2ndArray) -> i32 {
     crate::schunk::blosc2_schunk_flush(&array.schunk)
 }
 
+/// C-style form of [`B2ndArray::refresh`]. Returns 1 if there was anything, 0 if not, or an
+/// error.
+pub fn b2nd_refresh(array: &mut B2ndArray) -> i32 {
+    match array.refresh() {
+        Ok(is_changed) => i32::from(is_changed),
+        Err(err) => b2nd_array_error_code(err),
+    }
+}
+
 /// C-name alias for [`B2ndArray::to_contiguous_frame`].
 pub fn b2nd_to_cframe(array: &B2ndArray) -> std::io::Result<Vec<u8>> {
     array.to_contiguous_frame()
@@ -927,6 +936,11 @@ pub fn b2nd_to_cbuffer_vec(array: &B2ndArray) -> Result<Vec<u8>, &'static str> {
 ///
 /// If a chunk cannot be read, `dest` may already be partly written, as in C.
 pub fn b2nd_to_cbuffer(array: &B2ndArray, dest: &mut [u8]) -> i32 {
+    let present = match array.present() {
+        Ok(present) => present,
+        Err(err) => return b2nd_selection_error_code(err),
+    };
+    let array = present.get();
     let required = match array.preflight_dense_cbuffer_len() {
         Ok(required) => required,
         Err(_) => return BLOSC2_ERROR_INVALID_PARAM,
@@ -947,6 +961,11 @@ pub fn b2nd_to_cbuffer(array: &B2ndArray, dest: &mut [u8]) -> i32 {
 ///
 /// If a chunk cannot be read, `dest` may already be partly written, as in C.
 pub fn b2nd_to_cbuffer_c(array: &B2ndArray, dest: &mut [u8], buffersize: i64) -> i32 {
+    let present = match array.present() {
+        Ok(present) => present,
+        Err(err) => return b2nd_selection_error_code(err),
+    };
+    let array = present.get();
     let buffersize = match b2nd_checked_dest_len(dest.len(), buffersize) {
         Ok(buffersize) => buffersize,
         Err(code) => return code,
@@ -1350,6 +1369,11 @@ pub fn b2nd_get_slice_cbuffer(
     dest: &mut [u8],
     buffershape: &[i64],
 ) -> i32 {
+    let present = match array.present() {
+        Ok(present) => present,
+        Err(err) => return b2nd_selection_error_code(err),
+    };
+    let array = present.get();
     let extents_as_i64 = match slice_extents_without_source_bounds(&array.meta, start, stop) {
         Ok(extents_as_i64) => extents_as_i64,
         Err(err) => return b2nd_selection_error_code(err),
@@ -1392,6 +1416,11 @@ pub fn b2nd_get_slice_cbuffer_c(
     buffershape: &[i64],
     buffersize: i64,
 ) -> i32 {
+    let present = match array.present() {
+        Ok(present) => present,
+        Err(err) => return b2nd_selection_error_code(err),
+    };
+    let array = present.get();
     let buffersize = match b2nd_checked_dest_len(dest.len(), buffersize) {
         Ok(buffersize) => buffersize,
         Err(code) => return code,
@@ -1535,7 +1564,7 @@ fn slice_nchunks(
 }
 
 const SHAPE_CHANGED: &str = "Somebody else changed the shape of the B2ND array in the frame \
-    file; this one has the new shape now, and nothing was written";
+    file; this one has the new shape now, and was not resized";
 
 /// Number of chunks that `meta` asks for, all of which `schunk` has.
 fn preflight_chunk_count(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, &'static str> {
@@ -1626,6 +1655,25 @@ pub fn b2nd_set_slice_cbuffer(
     stop: &[i64],
     array: &mut B2ndArray,
 ) -> i32 {
+    let done = array.atomic_mutation(|array| {
+        Ok(b2nd_set_slice_cbuffer_now(
+            data,
+            buffershape,
+            start,
+            stop,
+            array,
+        ))
+    });
+    done.unwrap_or_else(|_| BLOSC2_ERROR_INVALID_PARAM)
+}
+
+fn b2nd_set_slice_cbuffer_now(
+    data: &[u8],
+    buffershape: &[i64],
+    start: &[i64],
+    stop: &[i64],
+    array: &mut B2ndArray,
+) -> i32 {
     let extents_as_i64 = match slice_extents_without_source_bounds(&array.meta, start, stop) {
         Ok(extents_as_i64) => extents_as_i64,
         Err(_) => return BLOSC2_ERROR_INVALID_PARAM,
@@ -1646,6 +1694,27 @@ pub fn b2nd_set_slice_cbuffer(
 
 /// C-style slice setter with an explicit source size.
 pub fn b2nd_set_slice_cbuffer_c(
+    data: &[u8],
+    buffersize: i64,
+    buffershape: &[i64],
+    start: &[i64],
+    stop: &[i64],
+    array: &mut B2ndArray,
+) -> i32 {
+    let done = array.atomic_mutation(|array| {
+        Ok(b2nd_set_slice_cbuffer_c_now(
+            data,
+            buffersize,
+            buffershape,
+            start,
+            stop,
+            array,
+        ))
+    });
+    done.unwrap_or_else(|_| BLOSC2_ERROR_INVALID_PARAM)
+}
+
+fn b2nd_set_slice_cbuffer_c_now(
     data: &[u8],
     buffersize: i64,
     buffershape: &[i64],
@@ -1681,6 +1750,11 @@ pub fn b2nd_get_sparse_cbuffer(
     dest: &mut [u8],
     buffersize: i64,
 ) -> i32 {
+    let present = match array.present() {
+        Ok(present) => present,
+        Err(err) => return b2nd_selection_error_code(err),
+    };
+    let array = present.get();
     if coords.is_empty() {
         return BLOSC2_ERROR_SUCCESS;
     }
@@ -1726,6 +1800,11 @@ pub fn b2nd_get_orthogonal_selection_cbuffer_c(
     buffershape: &[i64],
     buffersize: i64,
 ) -> i32 {
+    let present = match array.present() {
+        Ok(present) => present,
+        Err(err) => return b2nd_selection_error_code(err),
+    };
+    let array = present.get();
     let buffersize = match b2nd_checked_dest_len(dest.len(), buffersize) {
         Ok(buffersize) => buffersize,
         Err(code) => return code,
@@ -1999,11 +2078,13 @@ pub fn b2nd_insert_axis_c(
 /// Use [`B2ndArray::append`] or [`B2ndArray::append_dense_buffer`] to always
 /// append dense data.
 pub fn b2nd_append(array: &mut B2ndArray, data: &[u8], axis: usize) -> Result<(), &'static str> {
-    // The C API accepts an entire padded chunk in addition to dense input.
-    if array.try_append_full_chunk(axis, None, data)? {
-        return Ok(());
-    }
-    array.append_dense_buffer(axis, data)
+    array.atomic_mutation(|array| {
+        // The C API accepts an entire padded chunk in addition to dense input.
+        if array.try_append_full_chunk(axis, None, data)? {
+            return Ok(());
+        }
+        array.append_dense_buffer(axis, data)
+    })
 }
 
 /// C-style status adapter for [`b2nd_append`].
@@ -2039,6 +2120,11 @@ pub fn b2nd_delete(
 
 /// C-style status adapter for [`B2ndArray::delete`].
 pub fn b2nd_delete_c(array: &mut B2ndArray, axis: usize, start: i64, len: i64) -> i32 {
+    let done = array.atomic_mutation(|array| Ok(b2nd_delete_c_now(array, axis, start, len)));
+    done.unwrap_or_else(b2nd_array_error_code)
+}
+
+fn b2nd_delete_c_now(array: &mut B2ndArray, axis: usize, start: i64, len: i64) -> i32 {
     let ndim = array.meta.ndim();
     if axis >= ndim {
         return BLOSC2_ERROR_INVALID_PARAM;
@@ -2374,6 +2460,21 @@ pub struct B2ndArray {
     pub meta: B2ndMeta,
     /// Underlying owned super-chunk holding the compressed chunks.
     pub schunk: Schunk,
+}
+
+/// See [`B2ndArray::present`].
+struct PresentArray<'a> {
+    array: &'a B2ndArray,
+    /// Used instead of `array` if somebody else changed the frame.
+    other: Option<B2ndArray>,
+    /// Holds the lock.
+    _present: crate::schunk::Present,
+}
+
+impl PresentArray<'_> {
+    fn get(&self) -> &B2ndArray {
+        self.other.as_ref().unwrap_or(self.array)
+    }
 }
 
 impl B2ndMeta {
@@ -3010,8 +3111,19 @@ impl B2ndArray {
     /// Open a b2nd array from a contiguous frame embedded at `offset` bytes in
     /// a file.
     pub fn open_frame_at(path: impl AsRef<Path>, offset: u64) -> Result<Self, String> {
-        let path = normalized_path(path.as_ref());
-        Self::from_schunk(Schunk::open_frame_at(path.as_ref(), offset)?).map_err(str::to_string)
+        Self::open_with(path, offset, StdioParams::default())
+    }
+
+    /// Open an array with or without file locking, see [`Schunk::open_with`]. With it, items
+    /// are always read from the present version of the array, also if another process gave it
+    /// another shape.
+    pub fn open_with(
+        path: impl AsRef<Path>,
+        offset: u64,
+        params: StdioParams,
+    ) -> Result<Self, String> {
+        let schunk = Schunk::open_with(path, offset, params)?;
+        Self::from_schunk(schunk).map_err(str::to_string)
     }
 
     /// Wait until the array is on the disk, see [`Schunk::flush`].
@@ -3057,6 +3169,10 @@ impl B2ndArray {
     /// Decompress every chunk and assemble a dense row-major C buffer covering
     /// the full array shape. Blocks that hold only padding are skipped, as in C.
     pub fn to_dense_buffer(&self) -> Result<Vec<u8>, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.to_dense_buffer();
+        }
         let mut out = zeroed_buffer(self.preflight_dense_cbuffer_len()?)?;
         self.read_dense_into(&mut out)?;
         Ok(out)
@@ -3200,6 +3316,10 @@ impl B2ndArray {
     /// whole. As in C, a small file can hold blocks of up to 512 MB, so reading one
     /// item of an untrusted array can take a while. Check [`Self::blockshape`] first.
     pub fn get_slice(&self, start: &[i64], stop: &[i64]) -> Result<Vec<u8>, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.get_slice(start, stop);
+        }
         let slice = validate_slice_bounds(&self.meta, start, stop)?;
         self.slice_to_dense_buffer(start, stop, &slice.extents_as_i64)
     }
@@ -3208,6 +3328,10 @@ impl B2ndArray {
     /// `start..stop`, matching C-Blosc2 `b2nd_get_slice_nchunks`: there are none for a
     /// slice without items, and `stop` may be past the end.
     pub fn get_slice_nchunks(&self, start: &[i64], stop: &[i64]) -> Result<Vec<i64>, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.get_slice_nchunks(start, stop);
+        }
         slice_nchunks(&self.meta, &self.schunk, start, stop)
     }
 
@@ -3216,6 +3340,10 @@ impl B2ndArray {
     /// The new array keeps this array's chunkshape, blockshape, dtype and
     /// compression/decompression parameters.
     pub fn slice(&self, start: &[i64], stop: &[i64]) -> Result<Self, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.slice(start, stop);
+        }
         let slice = validate_slice_bounds(&self.meta, start, stop)?;
         let data = self.slice_to_dense_buffer(start, stop, &slice.extents_as_i64)?;
         let meta = B2ndMeta::new(
@@ -3265,6 +3393,11 @@ impl B2ndArray {
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
     ) -> Result<Self, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array
+                .slice_with_meta_and_metalayers(start, stop, meta, cparams, dparams, metalayers);
+        }
         let slice = validate_slice_bounds(&self.meta, start, stop)?;
         self.validate_destination_typesize(&cparams)?;
         let data = self.slice_to_dense_buffer(start, stop, &slice.extents_as_i64)?;
@@ -3283,6 +3416,10 @@ impl B2ndArray {
     /// Deep-copy this array, preserving fixed and variable-length user
     /// metalayers.
     pub fn copy_array(&self) -> Result<Self, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.copy_array();
+        }
         self.copy_with_meta(
             self.meta.clone(),
             self.schunk.cparams.clone(),
@@ -3301,6 +3438,10 @@ impl B2ndArray {
         mut cparams: CParams,
         dparams: DParams,
     ) -> Result<Self, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.copy_with_meta(meta, cparams, dparams);
+        }
         meta.shape = self.meta.shape.clone();
         b2nd_validate_cparams_for_array(&cparams)?;
         self.validate_destination_typesize(&cparams)?;
@@ -3331,6 +3472,10 @@ impl B2ndArray {
     /// The result uses this array's chunkshape, blockshape, dtype and
     /// compression parameters and preserves this array's user metalayers.
     pub fn concatenate(&self, other: &Self, axis: usize) -> Result<Self, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.concatenate(other, axis);
+        }
         self.concatenate_with_meta(
             other,
             axis,
@@ -3350,26 +3495,34 @@ impl B2ndArray {
     /// Damaged data in them is then only found when they are read, as in C. The same goes
     /// for chunks that a view cannot decode, see [`Self::expand_dims_view`].
     pub fn concatenate_in_place(&mut self, other: &Self, axis: usize) -> Result<(), &'static str> {
-        let mut new_meta = self.meta.clone();
-        new_meta.shape = self.concatenated_shape(other, axis)?;
-        if self.meta.shape[axis] % i64::from(self.meta.chunkshape[axis]) == 0 {
-            if let Some(chunks) = other.stored_chunks_for(&self.meta, &self.schunk.cparams)? {
-                let other_grid = chunk_grid(&other.meta)?;
-                let new_grid = chunk_grid(&new_meta)?;
-                let first =
-                    (self.meta.shape[axis] / i64::from(self.meta.chunkshape[axis])) as usize;
-                let mut added = Vec::with_capacity(chunks.len());
-                for (idx, chunk) in chunks.into_iter().enumerate() {
-                    let mut chunk_index = unravel_index(idx, &other_grid);
-                    chunk_index[axis] += first;
-                    added.push((ravel_index(&chunk_index, &new_grid)?, chunk));
+        self.atomic_mutation(|array| {
+            let other = other.present()?;
+            let other = other.get();
+            let mut new_meta = array.meta.clone();
+            new_meta.shape = array.concatenated_shape(other, axis)?;
+            if array.meta.shape[axis] % i64::from(array.meta.chunkshape[axis]) == 0 {
+                if let Some(chunks) = other.stored_chunks_for(&array.meta, &array.schunk.cparams)? {
+                    let other_grid = chunk_grid(&other.meta)?;
+                    let new_grid = chunk_grid(&new_meta)?;
+                    let first =
+                        (array.meta.shape[axis] / i64::from(array.meta.chunkshape[axis])) as usize;
+                    let mut added = Vec::with_capacity(chunks.len());
+                    for (idx, chunk) in chunks.into_iter().enumerate() {
+                        let mut chunk_index = unravel_index(idx, &other_grid);
+                        chunk_index[axis] += first;
+                        added.push((ravel_index(&chunk_index, &new_grid)?, chunk));
+                    }
+                    return array.resize_and_fill(
+                        new_meta.shape,
+                        None,
+                        B2ndNewCells::Chunks(added),
+                    );
                 }
-                return self.resize_and_fill(new_meta.shape, None, B2ndNewCells::Chunks(added));
             }
-        }
-        let data = other.to_dense_buffer()?;
-        let buffershape = other.meta.shape.clone();
-        self.append(axis, &buffershape, &data)
+            let data = other.to_dense_buffer()?;
+            let buffershape = other.meta.shape.clone();
+            array.append(axis, &buffershape, &data)
+        })
     }
 
     /// Concatenate two arrays along `axis` using caller-provided destination
@@ -3385,6 +3538,10 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
     ) -> Result<Self, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.concatenate_with_meta(other, axis, meta, cparams, dparams);
+        }
         let fixed_metalayers = user_fixed_metalayers(&self.schunk);
         self.concatenate_with_meta_and_metalayers(
             other,
@@ -3405,6 +3562,19 @@ impl B2ndArray {
         dparams: DParams,
         fixed_metalayers: &[(&str, &[u8])],
     ) -> Result<Self, &'static str> {
+        let (own, other) = (self.present()?, other.present()?);
+        if let Some(array) = &own.other {
+            let other = other.get();
+            return array.concatenate_with_meta_and_metalayers(
+                other,
+                axis,
+                meta,
+                cparams,
+                dparams,
+                fixed_metalayers,
+            );
+        }
+        let other = other.get();
         let ndim = self.meta.ndim();
         let new_shape = self.concatenated_shape(other, axis)?;
         meta.shape = new_shape.clone();
@@ -3643,6 +3813,10 @@ impl B2ndArray {
         stop: &[i64],
         buffershape: &[i64],
     ) -> Result<Vec<u8>, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.slice_to_dense_buffer(start, stop, buffershape);
+        }
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         let slice = validate_slice_bounds(&self.meta, start, stop)?;
         if buffershape.len() != slice.extents.len() {
@@ -3679,6 +3853,10 @@ impl B2ndArray {
         buffershape: &[i64],
         out: &mut [u8],
     ) -> Result<(), &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.read_slice_into(start, stop, buffershape, out);
+        }
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         let slice = validate_slice_bounds(&self.meta, start, stop)?;
         if slice.extents.contains(&0) {
@@ -3734,8 +3912,10 @@ impl B2ndArray {
         stop: &[i64],
         data: &[u8],
     ) -> Result<(), &'static str> {
-        let slice = validate_slice_bounds(&self.meta, start, stop)?;
-        self.set_slice_from_dense_buffer(start, stop, &slice.extents_as_i64, data)
+        self.atomic_mutation(|array| {
+            let slice = validate_slice_bounds(&array.meta, start, stop)?;
+            array.set_slice_from_dense_buffer(start, stop, &slice.extents_as_i64, data)
+        })
     }
 
     /// Overwrite the half-open item slice from the leading region of a dense
@@ -3747,44 +3927,51 @@ impl B2ndArray {
         buffershape: &[i64],
         data: &[u8],
     ) -> Result<(), &'static str> {
-        let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
-        let slice = validate_slice_bounds(&self.meta, start, stop)?;
-        if buffershape.len() != slice.extents.len() {
-            return Err("B2ND buffer rank does not match array rank");
-        }
-        for (extent, &buffer_dim) in slice.extents_as_i64.iter().zip(buffershape) {
-            if buffer_dim < *extent {
-                return Err("B2ND buffer shape is smaller than slice shape");
-            }
-        }
-        if slice.extents.iter().any(|&extent| extent == 0) {
-            return Ok(());
-        }
-        let required_len = dense_region_required_len(buffershape, &slice.extents, typesize)?;
-        if data.len() < required_len {
-            return Err("B2ND slice buffer size does not match slice shape and typesize");
-        }
-
         self.atomic_mutation(|array| {
-            let fill = B2ndFill {
-                slice: &slice,
-                buffershape,
-                data,
-            };
-            array.preflight_chunk_count()?;
-            let chunks = array.schunk.chunk_snapshot()?;
-            let mut reader = chunks.unmasked_reader();
-            let updates = array
-                .chunks_with_slice(&array.meta, &fill, |linear_chunk| reader.read(linear_chunk))?;
-            // Else the change would have to copy the table of all chunks.
-            drop(chunks);
-            array.schunk.replace_chunks(updates)
+            let typesize = b2nd_cparams_typesize(&array.schunk.cparams)?;
+            let slice = validate_slice_bounds(&array.meta, start, stop)?;
+            if buffershape.len() != slice.extents.len() {
+                return Err("B2ND buffer rank does not match array rank");
+            }
+            for (extent, &buffer_dim) in slice.extents_as_i64.iter().zip(buffershape) {
+                if buffer_dim < *extent {
+                    return Err("B2ND buffer shape is smaller than slice shape");
+                }
+            }
+            if slice.extents.iter().any(|&extent| extent == 0) {
+                return Ok(());
+            }
+            let required_len = dense_region_required_len(buffershape, &slice.extents, typesize)?;
+            if data.len() < required_len {
+                return Err("B2ND slice buffer size does not match slice shape and typesize");
+            }
+
+            array.atomic_mutation(|array| {
+                let fill = B2ndFill {
+                    slice: &slice,
+                    buffershape,
+                    data,
+                };
+                array.preflight_chunk_count()?;
+                let chunks = array.schunk.chunk_snapshot()?;
+                let mut reader = chunks.unmasked_reader();
+                let updates = array.chunks_with_slice(&array.meta, &fill, |linear_chunk| {
+                    reader.read(linear_chunk)
+                })?;
+                // Else the change would have to copy the table of all chunks.
+                drop(chunks);
+                array.schunk.replace_chunks(updates)
+            })
         })
     }
 
     /// Read single items, one after another in the order of `coords`. These are positions
     /// in the row-major array; they can be unsorted, and repeated.
     pub fn select_sparse(&self, coords: &[i64]) -> Result<Vec<u8>, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.select_sparse(coords);
+        }
         let nbytes = coords
             .len()
             .checked_mul(b2nd_cparams_typesize(&self.schunk.cparams)?)
@@ -3862,6 +4049,10 @@ impl B2ndArray {
 
     /// Return a dense row-major buffer for an orthogonal selection.
     pub fn select_orthogonal(&self, selection: &[Vec<i64>]) -> Result<Vec<u8>, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.select_orthogonal(selection);
+        }
         let (coords, extents, out_shape) = validate_orthogonal_selection(&self.meta, selection)?;
         self.get_orthogonal_selection_cbuffer_with_validated(&coords, &extents, &out_shape)
     }
@@ -3874,6 +4065,10 @@ impl B2ndArray {
         selection: &[Vec<i64>],
         buffershape: &[i64],
     ) -> Result<Vec<u8>, &'static str> {
+        let present = self.present()?;
+        if let Some(array) = &present.other {
+            return array.orthogonal_selection_to_dense_buffer(selection, buffershape);
+        }
         let (coords, extents, _) = validate_orthogonal_selection(&self.meta, selection)?;
         self.get_orthogonal_selection_cbuffer_with_validated(&coords, &extents, buffershape)
     }
@@ -4034,8 +4229,13 @@ impl B2ndArray {
         selection: &[Vec<i64>],
         data: &[u8],
     ) -> Result<(), &'static str> {
-        let (coords, extents, out_shape) = validate_orthogonal_selection(&self.meta, selection)?;
-        self.set_orthogonal_selection_cbuffer_with_validated(&coords, &extents, &out_shape, data)
+        self.atomic_mutation(|array| {
+            let (coords, extents, out_shape) =
+                validate_orthogonal_selection(&array.meta, selection)?;
+            array.set_orthogonal_selection_cbuffer_with_validated(
+                &coords, &extents, &out_shape, data,
+            )
+        })
     }
 
     /// Overwrite an orthogonal selection from the leading region of a dense
@@ -4046,8 +4246,15 @@ impl B2ndArray {
         buffershape: &[i64],
         data: &[u8],
     ) -> Result<(), &'static str> {
-        let (coords, extents, _) = validate_orthogonal_selection(&self.meta, selection)?;
-        self.set_orthogonal_selection_cbuffer_with_validated(&coords, &extents, buffershape, data)
+        self.atomic_mutation(|array| {
+            let (coords, extents, _) = validate_orthogonal_selection(&array.meta, selection)?;
+            array.set_orthogonal_selection_cbuffer_with_validated(
+                &coords,
+                &extents,
+                buffershape,
+                data,
+            )
+        })
     }
 
     fn set_orthogonal_selection_cbuffer_with_validated(
@@ -4086,19 +4293,21 @@ impl B2ndArray {
         data: &[u8],
         buffersize: usize,
     ) -> Result<(), &'static str> {
-        let (coords, extents, _) = validate_orthogonal_selection(&self.meta, selection)?;
-        validate_orthogonal_buffershape(buffershape, &extents)?;
-        let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
-        if extents.iter().any(|&extent| extent == 0) {
-            return Ok(());
-        }
-        let required_len = dense_region_required_len(buffershape, &extents, typesize)?;
-        let data = data
-            .get(..buffersize)
-            .and_then(|data| data.get(..required_len))
-            .ok_or("B2ND selection buffer too small")?;
         self.atomic_mutation(|array| {
-            array.update_orthogonal_chunks_from_dense(&coords, buffershape, data, typesize)
+            let (coords, extents, _) = validate_orthogonal_selection(&array.meta, selection)?;
+            validate_orthogonal_buffershape(buffershape, &extents)?;
+            let typesize = b2nd_cparams_typesize(&array.schunk.cparams)?;
+            if extents.iter().any(|&extent| extent == 0) {
+                return Ok(());
+            }
+            let required_len = dense_region_required_len(buffershape, &extents, typesize)?;
+            let data = data
+                .get(..buffersize)
+                .and_then(|data| data.get(..required_len))
+                .ok_or("B2ND selection buffer too small")?;
+            array.atomic_mutation(|array| {
+                array.update_orthogonal_chunks_from_dense(&coords, buffershape, data, typesize)
+            })
         })
     }
 
@@ -4110,12 +4319,22 @@ impl B2ndArray {
 
     /// Resize the array at `start`, following C-Blosc2 `b2nd_resize`
     /// semantics. `None` resizes at the array end in each dimension.
+    ///
+    /// If somebody else has given the array in the file another shape than this one knew,
+    /// nothing is resized, but this one has that shape after the error.
     pub fn resize_with_start(
         &mut self,
         new_shape: Vec<i64>,
         start: Option<&[i64]>,
     ) -> Result<(), &'static str> {
-        self.resize_and_fill(new_shape, start, B2ndNewCells::Zeros)
+        let known_shape = self.meta.shape.clone();
+        self.atomic_mutation(|array| {
+            // Else items could be removed that somebody else has just added.
+            if array.meta.shape != known_shape {
+                return Err(SHAPE_CHANGED);
+            }
+            array.resize_and_fill(new_shape, start, B2ndNewCells::Zeros)
+        })
     }
 
     /// Resize and store `fill` in the new cells.
@@ -4125,26 +4344,28 @@ impl B2ndArray {
         start: Option<&[i64]>,
         fill: B2ndNewCells<'_>,
     ) -> Result<(), &'static str> {
-        let mut new_meta = self.meta.clone();
-        new_meta.shape = new_shape;
-        new_meta.validate()?;
-        let resize = validate_resize_at(&self.meta, &new_meta.shape, start)?;
-        if self.schunk.is_view_of_attached_frame() {
-            if new_meta.shape == self.meta.shape {
-                return self.schunk.check_not_outdated();
+        self.atomic_mutation(|array| {
+            let mut new_meta = array.meta.clone();
+            new_meta.shape = new_shape;
+            new_meta.validate()?;
+            let resize = validate_resize_at(&array.meta, &new_meta.shape, start)?;
+            if array.schunk.is_view_of_attached_frame() {
+                if new_meta.shape == array.meta.shape {
+                    return array.schunk.check_not_outdated();
+                }
+                return Err("Cannot resize a view of a file-backed array");
             }
-            return Err("Cannot resize a view of a file-backed array");
-        }
-        // Fail before any chunk is compressed.
-        let encoded = self.encoded_meta(&new_meta)?;
-        // The metalayer differs if the dtype was edited.
-        if new_meta.shape == self.meta.shape
-            && self.schunk.metalayer(B2ND_METALAYER_NAME) == Some(&encoded)
-        {
-            return self.schunk.check_not_outdated();
-        }
+            // Fail before any chunk is compressed.
+            let encoded = array.encoded_meta(&new_meta)?;
+            // The metalayer differs if the dtype was edited.
+            if new_meta.shape == array.meta.shape
+                && array.schunk.metalayer(B2ND_METALAYER_NAME) == Some(&encoded)
+            {
+                return array.schunk.check_not_outdated();
+            }
 
-        self.atomic_mutation(|array| array.resize_chunks(new_meta, &resize, fill))
+            array.atomic_mutation(|array| array.resize_chunks(new_meta, &resize, fill))
+        })
     }
 
     /// Give the chunks the grid of `new_meta`: drop and add whole chunks and
@@ -4381,48 +4602,71 @@ impl B2ndArray {
     }
 
     /// Run a `mutation` that leaves the array and its frame alone when it fails. Until it
-    /// is done, no view can write.
-    fn atomic_mutation<F>(&mut self, mutation: F) -> Result<(), &'static str>
+    /// is done, no view and nobody else in this process can write.
+    ///
+    /// The array first goes on with the present version of its frame, so the arguments have
+    /// to be checked in here.
+    fn atomic_mutation<T, F>(&mut self, mutation: F) -> Result<T, &'static str>
     where
-        F: FnOnce(&mut Self) -> Result<(), &'static str>,
+        F: FnOnce(&mut Self) -> Result<T, &'static str>,
     {
+        if self.schunk.is_changing() {
+            return mutation(self);
+        }
         let seen = self.schunk.refreshes();
-        let _claim = self.schunk.begin_write()?;
+        let claim = self.schunk.begin_write();
         self.follow_schunk(seen)?;
-        mutation(self)
+        let _claim = claim?;
+        self.schunk.set_changing(true);
+        // A filter or codec of the user can panic.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mutation(self)));
+        self.schunk.set_changing(false);
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
-    /// Go on with the present version of the array if somebody else changed its frame file,
+    /// Go on with the present version of the array if somebody else changed its frame,
     /// see [`Schunk::refresh`]. Tells whether that is so.
+    ///
+    /// Reading items does this for the time of reading if locking is on, see
+    /// [`Schunk::open_with`]. This is needed to see another shape.
     pub fn refresh(&mut self) -> Result<bool, &'static str> {
         let seen = self.schunk.refreshes();
-        self.schunk.refresh()?;
-        match self.follow_schunk(seen) {
-            Ok(()) | Err(SHAPE_CHANGED) => Ok(self.schunk.refreshes() != seen),
-            Err(err) => Err(err),
-        }
+        let refreshed = self.schunk.refresh();
+        self.follow_schunk(seen)?;
+        refreshed
     }
 
-    /// Take over the shape after somebody else changed the frame file. `seen` tells how
-    /// often that had happened before. An operation cannot go on with another shape than
-    /// the one that its arguments were checked for.
+    /// Take over the shape after somebody else changed the frame. `seen` tells how often
+    /// that had happened before.
     fn follow_schunk(&mut self, seen: u64) -> Result<(), &'static str> {
         // Views only follow if the shape is still the same.
         if self.schunk.refreshes() == seen || self.schunk.is_view_of_attached_frame() {
             return Ok(());
         }
-        let meta = meta_of_schunk(&self.schunk)?;
-        let old = std::mem::replace(&mut self.meta, meta);
-        let encoded = self
-            .schunk
-            .metalayer(B2ND_METALAYER_NAME)
-            .map(<[u8]>::to_vec);
+        self.meta = meta_of_schunk(&self.schunk)?;
+        let encoded = self.schunk.metalayer(B2ND_METALAYER_NAME);
+        let encoded = encoded.map(<[u8]>::to_vec);
         self.schunk.cparams.b2nd_metalayer = encoded.clone();
         self.schunk.dparams.b2nd_metalayer = encoded;
-        match self.meta.shape == old.shape {
-            true => Ok(()),
-            false => Err(SHAPE_CHANGED),
-        }
+        Ok(())
+    }
+
+    /// The array as its frame is now, for reading. If file locking is on, nobody changes it
+    /// before this is dropped. Otherwise it is this array.
+    fn present(&self) -> Result<PresentArray<'_>, &'static str> {
+        let mut present = self.schunk.present()?;
+        let other = present.schunk.take().map(|schunk| {
+            let meta = match self.schunk.is_view_of_attached_frame() {
+                true => self.meta.clone(),
+                false => meta_of_schunk(&schunk)?,
+            };
+            Ok::<_, &'static str>(Self::from_parts(meta, schunk))
+        });
+        Ok(PresentArray {
+            array: self,
+            other: other.transpose()?,
+            _present: present,
+        })
     }
 
     fn ensure_viewable_metalayers(&self) -> Result<(), &'static str> {
@@ -4466,42 +4710,44 @@ impl B2ndArray {
         buffershape: &[i64],
         data: &[u8],
     ) -> Result<(), &'static str> {
-        let ndim = self.meta.ndim();
-        if axis >= ndim || buffershape.len() != ndim {
-            return Err("B2ND insert rank does not match array rank");
-        }
-        if start < 0 || start > self.meta.shape[axis] || buffershape[axis] < 0 {
-            return Err("Invalid B2ND insert bounds");
-        }
-        for (dim, &buffer_dim) in buffershape.iter().enumerate() {
-            if dim != axis && buffer_dim != self.meta.shape[dim] {
-                return Err("B2ND insert buffer shape does not match array shape");
+        self.atomic_mutation(|array| {
+            let ndim = array.meta.ndim();
+            if axis >= ndim || buffershape.len() != ndim {
+                return Err("B2ND insert rank does not match array rank");
             }
-        }
+            if start < 0 || start > array.meta.shape[axis] || buffershape[axis] < 0 {
+                return Err("Invalid B2ND insert bounds");
+            }
+            for (dim, &buffer_dim) in buffershape.iter().enumerate() {
+                if dim != axis && buffer_dim != array.meta.shape[dim] {
+                    return Err("B2ND insert buffer shape does not match array shape");
+                }
+            }
 
-        let mut new_shape = self.meta.shape.clone();
-        new_shape[axis] = new_shape[axis]
-            .checked_add(buffershape[axis])
-            .ok_or("B2ND shape too large")?;
-        validate_insert_buffer_size(
-            b2nd_cparams_typesize(&self.schunk.cparams)?,
-            buffershape,
-            data,
-        )?;
-        let mut slice_start = vec![0i64; ndim];
-        let mut slice_stop = new_shape.clone();
-        slice_start[axis] = start;
-        slice_stop[axis] = start + buffershape[axis];
-        let mut new_meta = self.meta.clone();
-        new_meta.shape = new_shape.clone();
-        let slice = validate_slice_bounds(&new_meta, &slice_start, &slice_stop)?;
-        let fill = B2ndFill {
-            slice: &slice,
-            buffershape,
-            data,
-        };
-        let resize_start = (start != self.meta.shape[axis]).then_some(slice_start.as_slice());
-        self.resize_and_fill(new_shape, resize_start, B2ndNewCells::Dense(fill))
+            let mut new_shape = array.meta.shape.clone();
+            new_shape[axis] = new_shape[axis]
+                .checked_add(buffershape[axis])
+                .ok_or("B2ND shape too large")?;
+            validate_insert_buffer_size(
+                b2nd_cparams_typesize(&array.schunk.cparams)?,
+                buffershape,
+                data,
+            )?;
+            let mut slice_start = vec![0i64; ndim];
+            let mut slice_stop = new_shape.clone();
+            slice_start[axis] = start;
+            slice_stop[axis] = start + buffershape[axis];
+            let mut new_meta = array.meta.clone();
+            new_meta.shape = new_shape.clone();
+            let slice = validate_slice_bounds(&new_meta, &slice_start, &slice_stop)?;
+            let fill = B2ndFill {
+                slice: &slice,
+                buffershape,
+                data,
+            };
+            let resize_start = (start != array.meta.shape[axis]).then_some(slice_start.as_slice());
+            array.resize_and_fill(new_shape, resize_start, B2ndNewCells::Dense(fill))
+        })
     }
 
     /// Insert a dense row-major buffer along one axis, deriving the inserted
@@ -4512,8 +4758,10 @@ impl B2ndArray {
         start: i64,
         data: &[u8],
     ) -> Result<(), &'static str> {
-        let buffershape = self.axis_buffer_shape(axis, data.len())?;
-        self.insert(axis, start, &buffershape, data)
+        self.atomic_mutation(|array| {
+            let buffershape = array.axis_buffer_shape(axis, data.len())?;
+            array.insert(axis, start, &buffershape, data)
+        })
     }
 
     /// Append a dense row-major buffer to the end of one axis.
@@ -4523,20 +4771,24 @@ impl B2ndArray {
         buffershape: &[i64],
         data: &[u8],
     ) -> Result<(), &'static str> {
-        if axis >= self.meta.ndim() {
-            return Err("B2ND append axis out of range");
-        }
-        if self.try_append_full_chunk(axis, Some(buffershape), data)? {
-            return Ok(());
-        }
-        self.insert(axis, self.meta.shape[axis], buffershape, data)
+        self.atomic_mutation(|array| {
+            if axis >= array.meta.ndim() {
+                return Err("B2ND append axis out of range");
+            }
+            if array.try_append_full_chunk(axis, Some(buffershape), data)? {
+                return Ok(());
+            }
+            array.insert(axis, array.meta.shape[axis], buffershape, data)
+        })
     }
 
     /// Append a dense row-major buffer to the end of one axis, deriving the
     /// appended extent from `data.len()` like C-Blosc2 `b2nd_append`.
     pub fn append_dense_buffer(&mut self, axis: usize, data: &[u8]) -> Result<(), &'static str> {
-        let buffershape = self.axis_buffer_shape(axis, data.len())?;
-        self.append(axis, &buffershape, data)
+        self.atomic_mutation(|array| {
+            let buffershape = array.axis_buffer_shape(axis, data.len())?;
+            array.append(axis, &buffershape, data)
+        })
     }
 
     fn try_append_full_chunk(
@@ -4545,98 +4797,102 @@ impl B2ndArray {
         buffershape: Option<&[i64]>,
         data: &[u8],
     ) -> Result<bool, &'static str> {
-        if axis != 0 || self.meta.ndim() == 0 || axis >= self.meta.ndim() {
-            return Ok(false);
-        }
-        if let Some(buffershape) = buffershape {
-            // Dense appends must fill a partial tail and span every trailing axis.
-            let rows = i64::from(self.meta.chunkshape[0]);
-            if rows <= 0
-                || self.meta.shape[0] % rows != 0
-                || buffershape.len() != self.meta.ndim()
-                || buffershape[1..] != self.meta.shape[1..]
-                || buffershape
-                    .iter()
-                    .zip(&self.meta.chunkshape)
-                    .any(|(&buffer_dim, &chunk_dim)| buffer_dim != i64::from(chunk_dim))
+        self.atomic_mutation(|array| {
+            if axis != 0 || array.meta.ndim() == 0 || axis >= array.meta.ndim() {
+                return Ok(false);
+            }
+            if let Some(buffershape) = buffershape {
+                // Dense appends must fill a partial tail and span every trailing axis.
+                let rows = i64::from(array.meta.chunkshape[0]);
+                if rows <= 0
+                    || array.meta.shape[0] % rows != 0
+                    || buffershape.len() != array.meta.ndim()
+                    || buffershape[1..] != array.meta.shape[1..]
+                    || buffershape
+                        .iter()
+                        .zip(&array.meta.chunkshape)
+                        .any(|(&buffer_dim, &chunk_dim)| buffer_dim != i64::from(chunk_dim))
+                {
+                    return Ok(false);
+                }
+            }
+            if array
+                .meta
+                .chunkshape
+                .iter()
+                .zip(&array.meta.blockshape)
+                .enumerate()
+                .skip(1)
+                .any(|(_, (&chunk, &block))| chunk != block)
             {
                 return Ok(false);
             }
-        }
-        if self
-            .meta
-            .chunkshape
-            .iter()
-            .zip(&self.meta.blockshape)
-            .enumerate()
-            .skip(1)
-            .any(|(_, (&chunk, &block))| chunk != block)
-        {
-            return Ok(false);
-        }
-        let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
-        let chunk_nbytes = extchunk_nitems(&self.meta)?
-            .checked_mul(typesize)
-            .ok_or("B2ND chunk too large")?;
-        if chunk_nbytes == 0 || data.len() != chunk_nbytes {
-            return Ok(false);
-        }
-        let axis_growth = i64::from(self.meta.chunkshape[0]);
-        if axis_growth <= 0 {
-            return Ok(false);
-        }
-        let mut new_meta = self.meta.clone();
-        new_meta.shape[0] = new_meta.shape[0]
-            .checked_add(axis_growth)
-            .ok_or("B2ND shape too large")?;
-        new_meta.validate()?;
-        self.atomic_mutation(|array| {
-            let nchunks = array.schunk.nchunks() as usize;
-            let old_count = product_usize(&chunk_grid(&array.meta)?)?;
-            // Raw chunks appended like in C may have left more chunks than the
-            // shape has. Dense rows would end up behind them.
-            if nchunks < old_count || (buffershape.is_some() && nchunks != old_count) {
-                return Err("B2ND chunk count does not match shape");
+            let typesize = b2nd_cparams_typesize(&array.schunk.cparams)?;
+            let chunk_nbytes = extchunk_nitems(&array.meta)?
+                .checked_mul(typesize)
+                .ok_or("B2ND chunk too large")?;
+            if chunk_nbytes == 0 || data.len() != chunk_nbytes {
+                return Ok(false);
             }
-            let new_grid = chunk_grid(&new_meta)?;
-            let new_count = checked_new_chunk_count(&new_grid)?;
-            // Growth at the end of the first axis only adds chunks at the end.
-            let fresh: Vec<usize> = match nchunks + 1 < new_count {
-                true => (old_count..new_count).collect(),
-                false => Vec::new(),
-            };
-            let chunk_nbytes = array.checked_chunk_nbytes()?;
-            let chunk = array.schunk.chunk_writer().compress(nchunks, data)?;
-            array.commit_chunks_and_meta(
-                &[],
-                Some(chunk),
-                &fresh,
-                chunk_nbytes,
-                Vec::new(),
-                new_meta,
-            )
-        })?;
-        Ok(true)
+            let axis_growth = i64::from(array.meta.chunkshape[0]);
+            if axis_growth <= 0 {
+                return Ok(false);
+            }
+            let mut new_meta = array.meta.clone();
+            new_meta.shape[0] = new_meta.shape[0]
+                .checked_add(axis_growth)
+                .ok_or("B2ND shape too large")?;
+            new_meta.validate()?;
+            array.atomic_mutation(|array| {
+                let nchunks = array.schunk.nchunks() as usize;
+                let old_count = product_usize(&chunk_grid(&array.meta)?)?;
+                // Raw chunks appended like in C may have left more chunks than the
+                // shape has. Dense rows would end up behind them.
+                if nchunks < old_count || (buffershape.is_some() && nchunks != old_count) {
+                    return Err("B2ND chunk count does not match shape");
+                }
+                let new_grid = chunk_grid(&new_meta)?;
+                let new_count = checked_new_chunk_count(&new_grid)?;
+                // Growth at the end of the first axis only adds chunks at the end.
+                let fresh: Vec<usize> = match nchunks + 1 < new_count {
+                    true => (old_count..new_count).collect(),
+                    false => Vec::new(),
+                };
+                let chunk_nbytes = array.checked_chunk_nbytes()?;
+                let chunk = array.schunk.chunk_writer().compress(nchunks, data)?;
+                array.commit_chunks_and_meta(
+                    &[],
+                    Some(chunk),
+                    &fresh,
+                    chunk_nbytes,
+                    Vec::new(),
+                    new_meta,
+                )
+            })?;
+            Ok(true)
+        })
     }
 
     /// Delete `len` items along one axis starting at `start`.
     pub fn delete(&mut self, axis: usize, start: i64, len: i64) -> Result<(), &'static str> {
-        let ndim = self.meta.ndim();
-        let end = start.checked_add(len).ok_or("Invalid B2ND delete bounds")?;
-        if axis >= ndim || start < 0 || len < 0 || end > self.meta.shape[axis] {
-            return Err("Invalid B2ND delete bounds");
-        }
-        let mut new_shape = self.meta.shape.clone();
-        new_shape[axis] = new_shape[axis]
-            .checked_sub(len)
-            .ok_or("Invalid B2ND delete bounds")?;
-        if end == self.meta.shape[axis] {
-            self.resize_with_start(new_shape, None)
-        } else {
-            let mut resize_start = vec![0i64; ndim];
-            resize_start[axis] = start;
-            self.resize_with_start(new_shape, Some(&resize_start))
-        }
+        self.atomic_mutation(|array| {
+            let ndim = array.meta.ndim();
+            let end = start.checked_add(len).ok_or("Invalid B2ND delete bounds")?;
+            if axis >= ndim || start < 0 || len < 0 || end > array.meta.shape[axis] {
+                return Err("Invalid B2ND delete bounds");
+            }
+            let mut new_shape = array.meta.shape.clone();
+            new_shape[axis] = new_shape[axis]
+                .checked_sub(len)
+                .ok_or("Invalid B2ND delete bounds")?;
+            if end == array.meta.shape[axis] {
+                array.resize_with_start(new_shape, None)
+            } else {
+                let mut resize_start = vec![0i64; ndim];
+                resize_start[axis] = start;
+                array.resize_with_start(new_shape, Some(&resize_start))
+            }
+        })
     }
 
     fn axis_buffer_shape(&self, axis: usize, data_len: usize) -> Result<Vec<i64>, &'static str> {

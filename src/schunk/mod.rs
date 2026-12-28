@@ -67,6 +67,7 @@ use self::commit::*;
 use self::contents::*;
 pub use self::follow::LockableSchunk;
 pub(crate) use self::frame_lock::sidecar_path;
+use self::frame_lock::wait_for_frame;
 pub use self::frame_lock::{FrameLock, FrameLockGuard, StdioParams};
 use self::lazy::*;
 pub use self::lazy::{LazyChunkRef, LazySchunk, SchunkLazyChunkAccessor};
@@ -75,6 +76,7 @@ pub use self::metalayers::Metalayer;
 use self::metalayers::*;
 pub use self::on_disk::*;
 use self::read::*;
+pub(crate) use self::shared::Present;
 use self::shared::*;
 pub(crate) use self::storage::FrameStorage;
 use self::storage::*;
@@ -125,6 +127,8 @@ pub struct Schunk {
     /// Which changes of the file by somebody else the metalayers include.
     seen_refreshes: u64,
     is_view: bool,
+    /// One claim is held for several changes.
+    is_changing: bool,
     storage: FrameStorage,
     variable_chunks: bool,
     attached_frame: Option<AttachedFrame>,
@@ -179,6 +183,7 @@ impl Schunk {
             seen_changes: self.seen_changes,
             seen_refreshes: self.seen_refreshes,
             is_view: false,
+            is_changing: false,
             storage: self.storage,
             variable_chunks: self.variable_chunks,
             attached_frame: None,
@@ -263,6 +268,7 @@ impl Schunk {
             seen_changes: 0,
             seen_refreshes: 0,
             is_view: false,
+            is_changing: false,
             storage: FrameStorage::Contiguous,
             variable_chunks: false,
             attached_frame: None,

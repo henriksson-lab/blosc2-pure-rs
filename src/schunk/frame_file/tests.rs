@@ -201,7 +201,7 @@ fn a_store_does_what_the_super_chunk_says() {
     let mut schunk = Schunk::new(cparams(), DParams::default());
     schunk.add_metalayer("meta", b"abc").unwrap();
     std::fs::write(&path, schunk.to_contiguous_frame().unwrap()).unwrap();
-    let store = FrameStore::open(&path, 0).unwrap();
+    let store = FrameStore::open(&path, 0, None).unwrap();
     let mut index = store.snapshot();
     let mut random = Random(5);
     let mut ids: Vec<(u64, usize)> = Vec::new();

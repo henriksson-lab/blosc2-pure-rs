@@ -9,11 +9,32 @@ pub(crate) enum FrameStorage {
     Sparse,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct AttachedFrame {
     pub(super) path: PathBuf,
     pub(super) storage: FrameStorage,
     pub(super) offset: u64,
+    /// `None` if locking is off.
+    pub(super) lock: Option<Arc<FrameLock>>,
+    /// Who may change the frame next.
+    pub(super) turns: Arc<WriterTurns>,
+}
+
+impl AttachedFrame {
+    pub(super) fn new(
+        path: &Path,
+        storage: FrameStorage,
+        offset: u64,
+        lock: Option<Arc<FrameLock>>,
+    ) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            storage,
+            offset,
+            lock,
+            turns: WriterTurns::of_file(path),
+        }
+    }
 }
 
 /// The frame that a schunk was read from, handed out again while it still holds
@@ -50,6 +71,16 @@ impl Stored {
         }
     }
 
+    /// Whether a sparse frame still has this index file.
+    pub(super) fn is_index_of(&self, frame: &AttachedFrame) -> bool {
+        let Self::Sparse(stored) = self else {
+            return false;
+        };
+        let now = std::fs::metadata(frame.path.join("chunks.b2frame"));
+        let now = now.ok().and_then(|now| FileIdentity::of(&now));
+        now.is_some() && now == stored.index
+    }
+
     pub(super) fn header_len(&self) -> usize {
         match self {
             Self::InPlace(frame) => frame.snapshot.header().len(),
@@ -81,18 +112,17 @@ pub(super) struct ContiguousFrame {
     snapshot: Snapshot<DiskFile>,
     /// The same as `snapshot`.
     source: Arc<dyn ChunkSource>,
-    turns: Arc<WriterTurns>,
 }
 
 impl ContiguousFrame {
-    pub(super) fn open(path: &Path, offset: u64) -> Result<Self, FrameError> {
-        let store = Arc::new(FrameStore::open(path, offset)?);
+    pub(super) fn open(frame: &AttachedFrame) -> Result<Self, FrameError> {
+        let lock = frame.lock.clone();
+        let store = Arc::new(FrameStore::open(&frame.path, frame.offset, lock)?);
         let snapshot = store.snapshot();
         Ok(Self {
             store,
             source: Arc::new(snapshot.clone()),
             snapshot,
-            turns: WriterTurns::of_file(path),
         })
     }
 
@@ -101,13 +131,7 @@ impl ContiguousFrame {
             store: self.store.clone(),
             source: Arc::new(snapshot.clone()),
             snapshot,
-            turns: self.turns.clone(),
         }
-    }
-
-    /// Who may change the frame next.
-    pub(super) fn turns(&self) -> Arc<WriterTurns> {
-        self.turns.clone()
     }
 
     /// Damage of single chunks is an error when they are read, but nothing can be at a
@@ -128,7 +152,7 @@ impl ContiguousFrame {
     }
 
     pub(super) fn is_same_version(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.source, &other.source)
+        self.snapshot.is_same_version(&other.snapshot)
     }
 
     /// What the file has now, or `None` if that is still the same.
@@ -195,6 +219,8 @@ impl ContiguousFrame {
 pub(super) struct StoredFrame {
     /// `None` if the next change has to write all of it.
     pub(super) file: Option<FileIdentity>,
+    /// The index file, to notice changes by others.
+    pub(super) index: Option<FileIdentity>,
     pub(super) header: Vec<u8>,
     /// Offsets chunk and trailer.
     pub(super) tail: Vec<u8>,
@@ -240,10 +266,7 @@ pub(super) fn store_frame(
         (FrameStorage::Contiguous, _) => {
             let parts = frame::FrameParts::new(change.info, change.chunks, Some(change.edit));
             replace_contiguous_frame(&parts, &frame.path, frame.offset)?;
-            Ok(Stored::InPlace(ContiguousFrame::open(
-                &frame.path,
-                frame.offset,
-            )?))
+            Ok(Stored::InPlace(ContiguousFrame::open(frame)?))
         }
         (FrameStorage::Sparse, old) => {
             let old = match &old {
@@ -334,7 +357,7 @@ fn rewrite_contiguous_frame(
         let old_frame = Some((source, frame.offset, old_len));
         write_contiguous_frame_file(&parts, &frame.path, old_frame)?;
     }
-    Ok(ContiguousFrame::open(&frame.path, frame.offset)?)
+    Ok(ContiguousFrame::open(frame)?)
 }
 
 /// Replace the frame at `offset` in `path` and keep everything around it.
@@ -643,6 +666,7 @@ impl Schunk {
     /// Write to a file path in b2frame format, returning the written frame length.
     pub fn write_contiguous_frame_path(&self, path: impl AsRef<Path>) -> std::io::Result<i64> {
         let path = normalized_path(path.as_ref());
+        let _guard = self.lock_to_replace(path.as_ref(), false)?;
         let contents = self.last_contents();
         let (stored, _) =
             write_contiguous_frame_file(&self.frame_parts(&contents), path.as_ref(), None)?;
@@ -658,6 +682,7 @@ impl Schunk {
         let parts = self.frame_parts(&contents);
         validate_info(&parts.info)?;
         let path = normalized_path(path.as_ref());
+        let _guard = self.lock_to_replace(path.as_ref(), false)?;
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true).read(true);
         // Not while another thread changes a frame in the file.
@@ -705,10 +730,10 @@ impl Schunk {
     /// when it is used. Sparse frames are read into memory.
     ///
     /// Changes of the returned schunk are written to the file at once. If somebody else
-    /// changed a contiguous frame meanwhile, like another process or another schunk of the
-    /// same file, the change is made to what the file has now, see [`Self::refresh`]. Two
-    /// processes should not write at the same time: one of them can get an error then. In
-    /// a sparse frame whoever writes last wins. Whatever else is in the file is kept.
+    /// changed the frame meanwhile, like another process or another schunk of the same file,
+    /// the change is made to what the file has now, see [`Self::refresh`]. Two processes
+    /// should only write at the same time with file locking, see [`Self::open_with`]: one of
+    /// them can get an error otherwise. Whatever else is in the file is kept.
     ///
     /// A contiguous frame is changed in place, see [`frame_file`]: only new chunks, the
     /// index and the metadata are written, where the present version of the frame has
@@ -740,20 +765,55 @@ impl Schunk {
     /// fewer chunks than the file holds. Like C, this then shows what the header says,
     /// without an error, and the next change that rewrites the frame drops the rest.
     pub fn open(path: &str) -> Result<Self, String> {
-        let path = normalize_urlpath(path);
-        if is_frame_dir(Path::new(path)) {
-            return Self::open_sparse_frame(Path::new(path));
-        }
-        Self::open_contiguous_frame_at(Path::new(path), 0)
+        Self::open_with(path, 0, StdioParams::default())
     }
 
-    fn open_contiguous_frame_at(path: &Path, offset: u64) -> Result<Self, String> {
-        let frame = ContiguousFrame::open(path, offset).map_err(|err| match err {
-            FrameError::Io(err) => format!("Failed to read file: {err}"),
-            err => err.to_string(),
-        })?;
-        let mut schunk = Self::from_contiguous_file(&frame)?;
-        schunk.attach_frame(path.to_path_buf(), FrameStorage::Contiguous, offset);
+    /// Open the frame at `offset` in a b2frame file or in the index file of a sparse frame
+    /// directory, like [`Self::open`].
+    ///
+    /// With locking on, see [`FrameLock`], other processes that use the lock can change the
+    /// frame at the same time. Each change of the returned schunk is made to what is there
+    /// then, and reading chunks gives those of the present frame. What does not read any, like
+    /// [`Self::nchunks`] and the metalayers, shows the frame from the last change through
+    /// this schunk or the last [`Self::refresh`].
+    pub fn open_with(
+        path: impl AsRef<Path>,
+        offset: u64,
+        params: StdioParams,
+    ) -> Result<Self, String> {
+        let path = normalized_path(path.as_ref());
+        let path = path.as_ref();
+        let (is_sparse, lock) = match params.is_locking() {
+            false => (is_frame_dir(path), None),
+            true => {
+                let is_sparse = wait_for_frame(path, offset)
+                    .map_err(|err| format!("Failed to open frame: {err}"))?;
+                let lock = FrameLock::new(path, is_sparse).map_err(|err| err.to_string())?;
+                (is_sparse, Some(lock))
+            }
+        };
+        let storage = match is_sparse {
+            true => FrameStorage::Sparse,
+            false => FrameStorage::Contiguous,
+        };
+        Self::open_attached(AttachedFrame::new(path, storage, offset, lock))
+    }
+
+    fn open_attached(frame: AttachedFrame) -> Result<Self, String> {
+        let guard = frame.lock.as_ref().map(FrameLock::shared).transpose();
+        let _guard = guard.map_err(|err| err.to_string())?;
+        let mut schunk = match frame.storage {
+            FrameStorage::Contiguous => {
+                let file = ContiguousFrame::open(&frame).map_err(|err| match err {
+                    FrameError::Io(err) => format!("Failed to read file: {err}"),
+                    err => err.to_string(),
+                })?;
+                Self::from_contiguous_file(&file)?
+            }
+            FrameStorage::Sparse => Self::from_sparse_dir(&frame)?,
+        };
+        schunk.storage = frame.storage;
+        schunk.attached_frame = Some(frame);
         Ok(schunk)
     }
 
@@ -791,18 +851,14 @@ impl Schunk {
     /// embedded frame preceded by an application-specific prefix. Changes are
     /// written back as described for [`Self::open`].
     pub fn open_frame_at(path: impl AsRef<Path>, offset: u64) -> Result<Self, String> {
-        let path = normalized_path(path.as_ref());
-        if is_frame_dir(path.as_ref()) {
-            return Self::open_sparse_frame_at(path.as_ref(), offset);
-        }
-        Self::open_contiguous_frame_at(path.as_ref(), offset)
+        Self::open_with(path, offset, StdioParams::default())
     }
 
-    fn open_sparse_frame_at(path: &Path, offset: u64) -> Result<Self, String> {
-        let (mut schunk, stored) = frame::read_stored_sframe_at(path, offset)?;
+    /// Everything but the attached path.
+    pub(super) fn from_sparse_dir(frame: &AttachedFrame) -> Result<Self, String> {
+        let (mut schunk, stored) = frame::read_stored_sframe_at(&frame.path, frame.offset)?;
         schunk.read_from = None;
         schunk.set_stored_frame(Stored::Sparse(Arc::new(stored)));
-        schunk.attach_frame(path.to_path_buf(), FrameStorage::Sparse, offset);
         Ok(schunk)
     }
 
@@ -824,31 +880,31 @@ impl Schunk {
     /// Open a sparse frame directory.
     pub fn open_sparse_frame(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = normalized_path(path.as_ref());
-        Self::open_sparse_frame_at(path.as_ref(), 0)
+        let path = path.as_ref();
+        if is_frame_dir(path) {
+            return Self::open_with(path, 0, StdioParams::default());
+        }
+        Self::open_attached(AttachedFrame::new(path, FrameStorage::Sparse, 0, None))
     }
 
     /// Open a b2frame file or sparse frame directory lazily, keeping compressed chunks on disk until read.
     pub fn open_lazy_frame(path: impl AsRef<Path>) -> Result<LazySchunk, String> {
-        let path = normalized_path(path.as_ref());
-        if is_frame_dir(path.as_ref()) {
-            return frame::read_lazy_sframe_dir(path.as_ref());
-        }
-        frame::read_lazy_frame(path.as_ref())
+        LazySchunk::open_with(path, 0, StdioParams::default())
     }
 
     /// Open a contiguous frame lazily from `offset` bytes in a file.
     pub fn open_lazy_frame_at(path: impl AsRef<Path>, offset: u64) -> Result<LazySchunk, String> {
-        let path = normalized_path(path.as_ref());
-        if is_frame_dir(path.as_ref()) {
-            return frame::read_lazy_sframe_dir_at(path.as_ref(), offset);
-        }
-        frame::read_lazy_frame_at(path.as_ref(), offset)
+        LazySchunk::open_with(path, offset, StdioParams::default())
     }
 
     /// Open a sparse frame directory lazily.
     pub fn open_lazy_sparse_frame(path: impl AsRef<Path>) -> Result<LazySchunk, String> {
         let path = normalized_path(path.as_ref());
-        frame::read_lazy_sframe_dir(path.as_ref())
+        let path = path.as_ref();
+        if is_frame_dir(path) {
+            return LazySchunk::open_with(path, 0, StdioParams::default());
+        }
+        frame::read_lazy_sframe_dir(path)
     }
 
     pub(crate) fn storage(&self) -> FrameStorage {
@@ -859,22 +915,33 @@ impl Schunk {
         self.storage = storage;
     }
 
-    pub(super) fn attach_frame(&mut self, path: PathBuf, storage: FrameStorage, offset: u64) {
-        self.storage = storage;
-        self.attached_frame = Some(AttachedFrame {
-            path,
-            storage,
-            offset,
-        });
+    /// Lock the frame at `path` for replacing it, if there is one and locking is on.
+    pub(super) fn lock_to_replace(
+        &self,
+        path: &Path,
+        is_sparse: bool,
+    ) -> std::io::Result<Option<FrameLockGuard>> {
+        let own = self.frame_on_disk().and_then(|frame| frame.lock.as_ref());
+        if own.is_none() && !StdioParams::default().is_locking() || !path.exists() {
+            return Ok(None);
+        }
+        let lock = FrameLock::new(path, is_sparse)?;
+        match own.filter(|own| own.path() == lock.path()) {
+            Some(own) => own.exclusive().map(Some),
+            None if StdioParams::default().is_locking() => lock.exclusive().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The attached frame, or that of the viewed array.
+    pub(super) fn frame_on_disk(&self) -> Option<&AttachedFrame> {
+        let own = self.attached_frame.as_ref();
+        own.or(self.view_parent_frame.as_ref())
     }
 
     /// Make this schunk a view of `parent`, writing through to its frame if any.
     pub(crate) fn set_view_parent(&mut self, parent: &Self) {
-        self.view_parent_frame = parent
-            .attached_frame
-            .as_ref()
-            .or(parent.view_parent_frame.as_ref())
-            .cloned();
+        self.view_parent_frame = parent.frame_on_disk().cloned();
     }
 
     pub(crate) fn is_view_of_attached_frame(&self) -> bool {
@@ -901,7 +968,7 @@ mod tests {
         cbytes: i64,
         storage: FrameStorage,
         known_offsets: Option<Vec<u64>>,
-        attached_frame: Option<AttachedFrame>,
+        attached_frame: Option<PathBuf>,
         variable_chunks: bool,
         vlblocks: bool,
         decompressed: Vec<u8>,
@@ -915,7 +982,7 @@ mod tests {
             cbytes: schunk.cbytes,
             storage: schunk.storage,
             known_offsets: schunk.known_offsets(),
-            attached_frame: schunk.attached_frame.clone(),
+            attached_frame: schunk.attached_frame.clone().map(|frame| frame.path),
             variable_chunks: schunk.variable_chunks,
             vlblocks: schunk.has_vlblocks(),
             decompressed: schunk.decompress_all().unwrap(),

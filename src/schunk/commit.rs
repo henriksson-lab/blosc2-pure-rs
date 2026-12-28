@@ -194,11 +194,7 @@ impl Schunk {
             (chunksize, variable_chunks) = (0, true);
         }
 
-        let stored = match self
-            .attached_frame
-            .as_ref()
-            .or(self.view_parent_frame.as_ref())
-        {
+        let stored = match self.frame_on_disk() {
             None => None,
             Some(frame) => {
                 // The array itself makes a new file.

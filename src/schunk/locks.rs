@@ -323,7 +323,7 @@ static SFRAME_WRITERS: PerProcess<[Mutex<()>; LOCKS]> =
 /// Index of the locks of a sparse frame directory. It is the same for all paths to
 /// it, also while the directory is being replaced and does not exist.
 pub(super) fn sframe_slot(dir: &Path) -> usize {
-    (path_hash(dir) % SFRAME_LOCKS.len() as u64) as usize
+    (path_hash(dir) % LOCKS as u64) as usize
 }
 
 /// The same for all paths to a file or directory, whether it exists or not.
@@ -449,7 +449,8 @@ thread_local! {
 pub(super) fn lock_sframe_writers(slot: usize) -> (MutexGuard<'static, ()>, Duration) {
     let start = Instant::now();
     let guard = lock_recovering(&SFRAME_WRITERS.get()[slot]);
-    let left = SFRAME_LOCK_TIMEOUT.saturating_sub(start.elapsed());
+    let waited = TURN_WAIT.get() + start.elapsed();
+    let left = SFRAME_LOCK_TIMEOUT.saturating_sub(waited);
     (guard, left.max(SFRAME_LOCK_MIN_TIMEOUT))
 }
 

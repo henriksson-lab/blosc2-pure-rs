@@ -74,12 +74,13 @@ impl StdioParams {
 /// Use this to do several things without others in between:
 ///
 /// ```no_run
-/// use blosc2_pure_rs::schunk::{FrameLock, Schunk};
+/// use blosc2_pure_rs::schunk::{LockableSchunk, Schunk, StdioParams};
 ///
-/// let lock = FrameLock::new("data.b2frame", false)?;
-/// let guard = lock.exclusive()?;
-/// let mut schunk = Schunk::open("data.b2frame")?;
-/// schunk.append_buffer(&[1, 2, 3])?;
+/// let mut schunk = Schunk::open_with("data.b2frame", 0, StdioParams { locking: true })?;
+/// let guard = schunk.frame_lock().map(|lock| lock.exclusive()).transpose()?;
+/// schunk.refresh()?;
+/// let nchunks = schunk.nchunks();
+/// schunk.insert_buffer(nchunks / 2, &[1, 2, 3])?;
 /// drop(guard);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -148,6 +149,11 @@ impl FrameLock {
     /// The lock file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether some thread has this lock right now.
+    pub(super) fn is_held(&self) -> bool {
+        !lock(&self.state).holders.is_empty()
     }
 
     /// Keep others from changing the frame. Waits until nobody does.
@@ -357,11 +363,11 @@ pub(crate) fn sidecar_path(frame: &Path, is_sparse: bool) -> PathBuf {
 /// Give the new directory of a sparse frame the same lock file as the one that it is going to
 /// replace, as others may be waiting for that one. The caller has the exclusive lock, and
 /// calls this before the new directory gets its name. The old directory keeps its link.
-#[allow(dead_code)]
 pub(in crate::schunk) fn share_sidecar(old_dir: &Path, new_dir: &Path) -> io::Result<()> {
     let link = std::fs::hard_link(old_dir.join(SUFFIX), new_dir.join(SUFFIX));
     match link {
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        // There is none, or this was done before.
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) => Ok(()),
         link => link,
     }
 }

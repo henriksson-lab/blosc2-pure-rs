@@ -888,9 +888,9 @@ fn arrays_follow_a_shape_changed_by_another_handle() {
     let mut view = two.expand_dims_view(&[true, false]).unwrap();
     one.append(0, &[4], &[2; 4]).unwrap();
 
-    // Its arguments were for the old shape, so nothing is written.
+    // The new size was for the old shape, so nothing is removed.
     let before = std::fs::read(&path).unwrap();
-    let err = two.set_slice_from_dense_buffer(&[0], &[1], &[1], &[9]);
+    let err = two.resize(vec![7]);
     assert!(err.unwrap_err().contains("changed the shape"));
     assert!(std::fs::read(&path).unwrap() == before);
     assert_eq!(two.shape(), [12]);
@@ -902,6 +902,14 @@ fn arrays_follow_a_shape_changed_by_another_handle() {
         .unwrap();
     assert!(one.refresh().unwrap() && !one.refresh().unwrap());
     assert_eq!(one.to_dense_buffer().unwrap()[8..], [2, 2, 2, 9]);
+
+    // Items are added to what is there, and written where they belong.
+    one.append(0, &[4], &[3; 4]).unwrap();
+    two.append(0, &[4], &[4; 4]).unwrap();
+    one.set_slice(&[17], &[18], &[5]).unwrap();
+    two.delete(0, 12, 8).unwrap();
+    assert!(one.set_slice(&[17], &[18], &[5]).is_err());
+    two.set_slice(&[1], &[2], &[1]).unwrap();
 
     // Views follow while the shape stays.
     let mut view = two.expand_dims_view(&[true, false]).unwrap();

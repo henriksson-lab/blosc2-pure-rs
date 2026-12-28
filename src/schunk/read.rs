@@ -6,6 +6,7 @@ use super::*;
 pub(crate) struct ChunkSnapshot<'a> {
     pub(super) schunk: &'a Schunk,
     pub(super) contents: Arc<Contents>,
+    pub(super) _guard: Option<FrameLockGuard>,
 }
 
 /// Where a byte slice is in a [`ChunkSnapshot`].
@@ -526,13 +527,13 @@ impl Schunk {
     /// shared and not copied. Changes that are made later do not affect them.
     pub fn chunk(&self, nchunk: i64) -> Result<ChunkBytes, &'static str> {
         let idx = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
-        self.contents()?.chunk(idx)
+        self.chunk_snapshot()?.chunk(idx)
     }
 
     /// Header of a compressed chunk.
     pub fn chunk_header(&self, nchunk: i64) -> Result<ChunkHeader, &'static str> {
         let idx = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
-        self.contents()?.chunk_header(idx)
+        self.chunk_snapshot()?.contents.chunk_header(idx)
     }
 
     /// Compressed bytes of all chunks as they are now, one after another. For a view that

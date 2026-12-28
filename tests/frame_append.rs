@@ -303,14 +303,11 @@ fn stale_handles_do_not_damage_the_frame() {
                 chunks.push(noise(step, CHUNK));
                 schunk.append_buffer(chunks.last().unwrap()).unwrap();
             }
-            // Sparse frames get what the last one knows, contiguous ones all changes.
             check(schunk, &path, 0, chunks);
-            if !sparse {
-                let chunks = chunks.clone();
-                handles
-                    .iter_mut()
-                    .for_each(|handle| handle.1 = chunks.clone());
-            }
+            let chunks = chunks.clone();
+            handles
+                .iter_mut()
+                .for_each(|handle| handle.1 = chunks.clone());
         }
     }
 }
@@ -349,16 +346,14 @@ fn frames_can_be_opened_while_two_handles_append() {
         });
         let saved = chunks_of(&Schunk::open(path).unwrap());
         assert!(results.contains(&saved));
-        if !sparse {
-            // Nothing that one of them appended is lost, and each kept its order.
-            assert_eq!(saved.len(), 122);
-            for writer in 0..2 {
-                let added: Vec<_> = (0..60)
-                    .map(|step| noise(100 * writer + step, CHUNK))
-                    .collect();
-                let mut saved = saved.iter();
-                assert!(added.iter().all(|chunk| saved.any(|found| found == chunk)));
-            }
+        // Nothing that one of them appended is lost, and each kept its order.
+        assert_eq!(saved.len(), 122);
+        for writer in 0..2 {
+            let added: Vec<_> = (0..60)
+                .map(|step| noise(100 * writer + step, CHUNK))
+                .collect();
+            let mut saved = saved.iter();
+            assert!(added.iter().all(|chunk| saved.any(|found| found == chunk)));
         }
     }
 }
@@ -612,10 +607,8 @@ fn rewritten_frame_is_not_taken_for_the_old_one() {
             // As if all of this took less than a tick of the clock.
             let opened = std::fs::OpenOptions::new().write(true).open(&file);
             opened.unwrap().set_modified(before.1).unwrap();
-            if !sparse {
-                // The change of the other one stays.
-                chunks[0] = two.decompress_chunk(0).unwrap();
-            }
+            // The change of the other one stays.
+            chunks[0] = two.decompress_chunk(0).unwrap();
             chunks.push(noise(60, CHUNK));
             one.append_buffer(chunks.last().unwrap()).unwrap();
             let saved = Schunk::open(path.to_str().unwrap()).unwrap();

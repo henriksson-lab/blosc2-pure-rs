@@ -160,7 +160,7 @@ fn check_environment(path: &Path, is_on: bool) {
     assert_eq!(sidecar(path).exists(), is_on);
     lazy.decompress_all().unwrap();
     let mut frame = Some(FrameFile::open(path, 0, true).unwrap());
-    rewrite(path, &mut frame, 2);
+    rewrite(path, &mut frame, 3);
     assert_eq!(sidecar(path).exists(), is_on);
 }
 
