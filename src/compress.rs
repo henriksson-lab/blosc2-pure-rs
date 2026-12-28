@@ -3354,9 +3354,10 @@ fn get_run(data: &[u8]) -> Option<u8> {
         return None;
     }
     // The compiler makes vector code of a whole chunk without an exit.
-    let mut chunks = data.chunks_exact(64);
-    let same = chunks.all(|chunk| chunk.iter().fold(0, |diff, &byte| diff | (byte ^ val)) == 0)
-        && chunks.remainder().iter().all(|&byte| byte == val);
+    let (chunks, rest) = data.as_chunks::<64>();
+    let same_chunk =
+        |chunk: &[u8; 64]| chunk.iter().fold(0, |diff, &byte| diff | (byte ^ val)) == 0;
+    let same = chunks.iter().all(same_chunk) && rest.iter().all(|&byte| byte == val);
     same.then_some(val)
 }
 

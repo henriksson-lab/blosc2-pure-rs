@@ -496,14 +496,13 @@ fn emit<const N: usize>(out: &mut [u8], op: &mut usize, bytes: [u8; N]) -> Optio
 /// Append literals. Returns `None` if there is no room for them.
 #[inline(always)]
 fn emit_literals(out: &mut [u8], op: &mut usize, literals: &[u8]) -> Option<()> {
-    let mut runs = literals.chunks_exact(MAX_COPY);
-    for run in &mut runs {
+    let (runs, rest) = literals.as_chunks::<MAX_COPY>();
+    for run in runs {
         let dest = out.get_mut(*op..*op + MAX_COPY + 1)?;
         dest[0] = MAX_COPY as u8 - 1;
         dest[1..].copy_from_slice(run);
         *op += MAX_COPY + 1;
     }
-    let rest = runs.remainder();
     if !rest.is_empty() {
         let dest = out.get_mut(*op..*op + rest.len() + 1)?;
         dest[0] = rest.len() as u8 - 1;
@@ -1249,7 +1248,7 @@ mod tests {
 
     #[test]
     fn test_literal_run_encoding_roundtrip() {
-        let literal_prefix = (MAX_COPY as usize * 4) + 17;
+        let literal_prefix = (MAX_COPY * 4) + 17;
         let mut data = deterministic_data(literal_prefix);
         data.extend(
             b"literal-run-boundary-tail"
