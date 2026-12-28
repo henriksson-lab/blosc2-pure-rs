@@ -140,7 +140,15 @@ fn wrong_lists_overwrite_nothing() {
             is_complete: true,
             is_probed: true,
         };
-        let end = finish_list(old.cbytes, old.header.len(), index, &pairs, count, flags);
+        let end = finish_list(
+            old.cbytes,
+            old.header.len(),
+            index,
+            &pairs,
+            count,
+            flags,
+            &new_stamp(),
+        );
         let mut content = content.clone();
         let trailer_at = index_at + index.len();
         content.splice(trailer_at..trailer_at, pairs.into_iter().chain(end));
@@ -517,7 +525,11 @@ fn measure(count: usize, uneven: bool) {
                 let start = std::time::Instant::now();
                 opened.commit(&replace(idx, new.clone())).unwrap();
                 let (time, (read, written)) = (start.elapsed(), opened.store.take());
-                let (len, index, list) = (new.len(), opened.index_len, opened.list_len);
+                let (len, index, list) = (
+                    new.len(),
+                    opened.index_len,
+                    tail_len(&opened) - opened.index_len,
+                );
                 println!(
                     "  known gaps: open {open:?}, {read_to_open} bytes read; update {time:?}, \
                      {read} read, {written} written, chunk {len}, index {index}, list {list}"
@@ -610,4 +622,10 @@ fn a_schunk_of_1_tb_is_edited_with_little_memory() {
     edit("vlmetalayer", &mut |schunk| {
         schunk.update_vlmetalayer("vm", b"another one").unwrap();
     });
+}
+
+/// Bytes from the index to the end, without the trailer.
+fn tail_len(version: &Version) -> u64 {
+    let start = (version.header.len() + version.trailer.len()) as u64 + version.cbytes;
+    version.frame_len - start
 }

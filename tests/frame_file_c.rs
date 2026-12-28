@@ -199,7 +199,9 @@ fn edit_in_turns(kind: Kind, seed: u64, rounds: usize, kinds_for_c: &[u8]) -> (u
         held.commit(&model.edit(&mut random, 2)).unwrap();
         held.compact(20_000).unwrap();
         CSchunk::open(&path, 0).check(&model);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), held.frame_len());
+        let extra = if model.items.is_empty() { 56 } else { 0 };
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(len, held.frame_len() + extra);
     }
     (edits, states)
 }
@@ -313,5 +315,226 @@ fn arrays_grow_and_shrink() {
         }
         check(&store.content(), &data);
         (old_data, rows) = (data, new_rows);
+    }
+}
+
+/// The random tester that a reviewer wrote, in turns with C.
+mod random_with_c {
+    use super::frame_file_util::random::*;
+    use super::{common::ffi, libc_free as cfree, Blosc2};
+    use blosc2_pure_rs::schunk::frame_file::{FrameError, FrameFile};
+    use blosc2_pure_rs::schunk::Metalayer;
+    use std::sync::Arc;
+
+    struct C(*mut ffi::blosc2_schunk);
+    impl Drop for C {
+        fn drop(&mut self) {
+            unsafe { ffi::blosc2_schunk_free(self.0) };
+        }
+    }
+    impl C {
+        fn open(p: &std::path::Path, base: usize) -> Option<C> {
+            let q = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+            let s = unsafe { ffi::blosc2_schunk_open_offset(q.as_ptr(), base as i64) };
+            (!s.is_null()).then_some(C(s))
+        }
+        fn diff(&self, m: &M) -> Option<String> {
+            unsafe {
+                if (*self.0).nchunks != m.ch.len() as i64 {
+                    return Some(format!("C nchunks {}", (*self.0).nchunks));
+                }
+                for (i, d) in m.ch.iter().enumerate() {
+                    let mut o = vec![0u8; d.len() + 64];
+                    let n = ffi::blosc2_schunk_decompress_chunk(
+                        self.0,
+                        i as i64,
+                        o.as_mut_ptr().cast(),
+                        o.len() as i32,
+                    );
+                    if n != d.len() as i32 || o[..d.len()] != d[..] {
+                        return Some(format!("C chunk {i}: {n}"));
+                    }
+                }
+                if (*self.0).nvlmetalayers as usize != m.vl.len() {
+                    return Some("C nvlmeta".into());
+                }
+                for l in &m.vl {
+                    let q = std::ffi::CString::new(l.name.as_str()).unwrap();
+                    let (mut p, mut n) = (std::ptr::null_mut(), 0);
+                    if ffi::blosc2_vlmeta_get(self.0, q.as_ptr(), &mut p, &mut n) < 0 {
+                        return Some("C vlmeta".into());
+                    }
+                    let ok = if n == 0 {
+                        l.content.is_empty()
+                    } else {
+                        std::slice::from_raw_parts(p, n as usize) == &l.content[..]
+                    };
+                    cfree(p.cast());
+                    if !ok {
+                        return Some("C vlmeta content".into());
+                    }
+                }
+                None
+            }
+        }
+    }
+    fn crun(seed: u64, steps: usize) -> Result<[usize; 3], String> {
+        let r = &mut R(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        for _ in 0..5 {
+            r.n();
+        }
+        let kind = [Kind::Reg, Kind::Var, Kind::Vl][r.b(3)];
+        let mut m = M {
+            kind,
+            cs: [512, 2048][r.b(2)],
+            ts: [1, 4, 8][r.b(3)],
+            ch: vec![],
+            vl: vec![],
+            meta: vec![7; 12],
+        };
+        for _ in 0..1 + r.b(20) {
+            let d = m.data(r);
+            m.ch.push(Arc::new(d));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f.b2frame");
+        std::fs::write(&p, m.frame(r)).unwrap();
+        let mut held = FrameFile::open(&p, 0, true).unwrap();
+        let mut st = [0; 3];
+        for step in 0..steps {
+            let e1 = |s: String| format!("seed {seed} step {step} {kind:?} ts {}: {s}", m.ts);
+            if r.p(65) {
+                let mut n = m.clone();
+                let e = n.edit(r);
+                let snap = held.snapshot();
+                let _keep = r.p(30).then_some(snap);
+                match held.commit(&e) {
+                    Ok(()) => m = n,
+                    Err(FrameError::Changed) => {
+                        st[2] += 1;
+                        held.refresh().map_err(|e| e1(format!("{e:?}")))?;
+                        if let Some(x) = m.diff(&held) {
+                            return Err(format!("seed {seed} step {step} after refresh {x}"));
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e1(format!("{e:?}"))),
+                }
+                if r.p(10) {
+                    let _ = held
+                        .compact(3000)
+                        .map_err(|e| format!("seed {seed} {e:?}"))?;
+                }
+                st[0] += 1;
+            } else {
+                let c = C::open(&p, 0).ok_or(e1("C does not open".into()))?;
+                for _ in 0..1 + r.b(4) {
+                    let n = m.ch.len();
+                    if n == 0 {
+                        break;
+                    }
+                    let fixed_c = m.kind != Kind::Reg && unsafe { (*c.0).chunksize } > 0;
+                    let k = if fixed_c { 5 } else { r.b(6) };
+                    let i = r.b(n);
+                    let mut d = m.data(r);
+                    while m.kind != Kind::Reg && d.iter().all(|b| *b == d[0])
+                        || (m.kind != Kind::Reg
+                            && d.chunks(4).all(|c| c == &f32::NAN.to_le_bytes()[..c.len()]))
+                    {
+                        d = m.data(r)
+                    }
+                    let mut ch = m.chunk(&d, r);
+                    let q = ch.as_mut_ptr();
+                    let rc = unsafe {
+                        match k {
+                            0 => {
+                                m.ch.push(Arc::new(d));
+                                ffi::blosc2_schunk_append_chunk(c.0, q, true)
+                            }
+                            1 => {
+                                m.ch.insert(i, Arc::new(d));
+                                ffi::blosc2_schunk_insert_chunk(c.0, i as i64, q, true)
+                            }
+                            2 | 3 => {
+                                m.ch[i] = Arc::new(d);
+                                ffi::blosc2_schunk_update_chunk(c.0, i as i64, q, true)
+                            }
+                            4 => {
+                                if n < 2 {
+                                    continue;
+                                }
+                                m.ch.remove(i);
+                                ffi::blosc2_schunk_delete_chunk(c.0, i as i64)
+                            }
+                            _ => {
+                                let v: Vec<u8> =
+                                    (0..1 + r.b(300)).map(|_| r.n() as u8 & 3).collect();
+                                let name = if m.vl.is_empty() {
+                                    "v0".to_string()
+                                } else {
+                                    m.vl[r.b(m.vl.len())].name.clone()
+                                };
+                                let q = std::ffi::CString::new(name.as_str()).unwrap();
+                                let ex = m.vl.iter().position(|l| l.name == name);
+                                let vp = v.as_ptr().cast_mut();
+                                let vn = v.len() as i32;
+                                match ex {
+                                    Some(x) => {
+                                        m.vl[x].content = v.clone();
+                                        ffi::blosc2_vlmeta_update(
+                                            c.0,
+                                            q.as_ptr(),
+                                            vp,
+                                            vn,
+                                            std::ptr::null_mut(),
+                                        ) as i64
+                                    }
+                                    None => {
+                                        m.vl.push(Metalayer {
+                                            name,
+                                            content: v.clone(),
+                                        });
+                                        ffi::blosc2_vlmeta_add(
+                                            c.0,
+                                            q.as_ptr(),
+                                            vp,
+                                            vn,
+                                            std::ptr::null_mut(),
+                                        ) as i64
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if rc < 0 {
+                        return Err(format!("seed {seed} step {step} C edit {k} gives {rc}"));
+                    }
+                    st[1] += 1;
+                }
+            }
+            let c = C::open(&p, 0).ok_or(format!("seed {seed} step {step}: C does not open"))?;
+            if let Some(x) = c.diff(&m) {
+                return Err(format!("seed {seed} step {step} {kind:?} ts {}: {x}", m.ts));
+            }
+            let v = std::fs::read(&p).unwrap();
+            if let Some(x) = verify(&m, &v, 0, b"") {
+                return Err(format!("seed {seed} step {step} ours: {x}"));
+            }
+        }
+        Ok(st)
+    }
+
+    #[test]
+    fn random_edits_in_turns_with_c() {
+        let _blosc = Blosc2::new();
+        let mut sum = [0; 3];
+        for seed in 0..60 {
+            let counts = crun(seed, 60).unwrap();
+            sum.iter_mut()
+                .zip(counts)
+                .for_each(|(sum, count)| *sum += count);
+        }
+        println!("our edits, edits of C, times we noticed those: {sum:?}");
+        assert!(sum.iter().all(|&count| count > 300));
     }
 }

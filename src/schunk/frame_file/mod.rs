@@ -12,14 +12,28 @@
 //! - **Large edits.** Replaced chunks of more than [`PART_BYTES`] together are switched in
 //!   parts of that size. Each part is done or not, but not the whole. Otherwise overwriting
 //!   an array would take its size once more. Everything else in the edit, that is deleted
-//!   and inserted chunks, the order and metadata, comes together in the last part.
+//!   and inserted chunks, the order and metadata, comes together in the last part. After a
+//!   failure in between, [`FrameError::Unfinished`] says how far it came. An edit that
+//!   changes the size of chunks in a frame with a fixed one, or their kind, is not split, as
+//!   the frames in between would be of another kind. It needs room for all new chunks.
 //! - **Other data behind the frame** stay as they are. The frame can use the free space that
 //!   it has. If that is not enough, or if the VL-metalayers of a frame without chunks change,
 //!   the file is written again and renamed, but only if the new one takes at most
 //!   [`REWRITE_LIMIT`] bytes, see [`Options::rewrite_limit`]. Otherwise there is an error.
-//!   Data behind the frame move then.
+//!   Data behind the frame move then. The new file has the permissions of the old one, and
+//!   its owner if possible, but no extended attributes, access control lists or hard links.
 //! - **Power failure.** Without [`Options::sync`] this is only safe against killed processes.
-//!   The disk could get the header before the index.
+//!   The disk could get the header before the index. With it, a failure to write to the disk
+//!   refuses all later edits until the last handle of the file is closed.
+//! - **Knowing a version again.** Each version has a stamp that no other one ever has, in
+//!   the list of free space, or in the marker behind a frame without chunks. While it is
+//!   there, no chunk has moved or grown. C keeps it only if it leaves the chunks alone.
+//!   Without a stamp nothing is kept between edits. The document has the reasons.
+//! - **Files that were made to do harm** cannot make an edit overwrite memory or a chunk by
+//!   a wrong list. Chunks that overlap are found if they are near the place that is
+//!   written: all that can reach it, if the chunk size is fixed, or the 16 before it. Others
+//!   are not found, since that would take the header of every chunk. An edit can then
+//!   damage a chunk that overlaps others.
 //! - **The header write** is a single call. If it crosses a page (4096 bytes of the file), a
 //!   kill can in theory leave half of it. This takes a frame at an offset, or a changed
 //!   metalayer behind the first page of the file. A frame that starts the file and has a
@@ -31,9 +45,8 @@
 //!   writer finds [`FrameError::Changed`] if its version is not the present one. To change
 //!   what is there now, call [`Snapshot::lock`], [`FrameFile::refresh`] and
 //!   [`FrameFile::commit`] in this order, and hold the lock until the end.
-//! - **Other processes** can read without a lock, but may get an error or, rarely, a wrong
-//!   chunk if they hold on to a version while two edits happen. On Unix, writers of this
-//!   crate lock the file (`flock`) for each edit. C does not know this lock.
+//!   On Unix, writers of this crate also lock the file itself (`flock`) for each edit, with
+//!   and without locking. C does not know this lock.
 
 mod free_space;
 mod plan;
@@ -42,7 +55,7 @@ mod store;
 mod version;
 
 pub use plan::{trailer_with, Edit, MetadataEdit};
-pub use storage::{DiskFile, FileKey, Storage};
+pub use storage::{DiskFile, FileKey, Replaced, Storage};
 pub(super) use store::{edit_of, FrameStore};
 pub(super) use version::{Mark, VersionPin};
 pub use version::{Snapshot, Version};
@@ -57,7 +70,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use storage::{FileLock, Shared};
+use storage::{Content, FileLock, Shared};
 use version::*;
 use zstd_pure_rs::common::xxhash::XXH64;
 
@@ -80,9 +93,15 @@ const KNOWN_LENGTHS: usize = 1 << 20;
 /// in C notice them.
 const LENGTH_CYCLE: u64 = 4096;
 
-const MARKER_MAGIC: &[u8; 8] = b"b2spare\x02";
+const MARKER_MAGIC: &[u8; 8] = b"b2spare\x03";
 /// Length of the marker at the end of a frame, see [`marker`].
-const MARKER: u64 = 40;
+const MARKER: u64 = 56;
+const MARKER_STAMP: usize = 32;
+
+/// Headers of chunks before a place that are looked at before it is written, at least. All
+/// that can reach this place, if the chunk size tells which ones these are.
+const NEAR: usize = 16;
+const NEAR_LIMIT: usize = 1000;
 
 #[derive(Debug)]
 pub enum FrameError {
@@ -101,9 +120,14 @@ pub enum FrameError {
     Invalid(&'static str),
     /// The edit is done, but it may be lost if the power fails.
     NotSynced(std::io::Error),
-    /// The header could not be written, and not be read or restored after that. See
-    /// [`FrameFile::refresh`].
+    /// Nobody knows which version the file has. Either the header could not be written, and
+    /// not be read or restored after that, or there is a new file that could not be opened.
+    /// See [`FrameFile::refresh`].
     Unknown(std::io::Error),
+    /// Only the first `done` of the replaced chunks are in the file, and nothing else of the
+    /// edit. The handle has this version, unless [`FrameFile::refresh`] finds another one.
+    /// Only for edits that are done in parts, see [`PART_BYTES`].
+    Unfinished { done: usize, error: Box<FrameError> },
 }
 
 impl std::fmt::Display for FrameError {
@@ -116,7 +140,10 @@ impl std::fmt::Display for FrameError {
             Self::NotInPlace(what) => write!(f, "Only possible by writing a new frame: {what}"),
             Self::Invalid(what) => write!(f, "Invalid edit: {what}"),
             Self::NotSynced(err) => write!(f, "The change may not be on the disk yet: {err}"),
-            Self::Unknown(err) => write!(f, "The frame header may be damaged: {err}"),
+            Self::Unknown(err) => write!(f, "The state of the frame is not known: {err}"),
+            Self::Unfinished { done, error } => {
+                write!(f, "Only {done} chunks were replaced: {error}")
+            }
         }
     }
 }
@@ -125,6 +152,7 @@ impl std::error::Error for FrameError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) | Self::NotSynced(err) | Self::Unknown(err) => Some(err),
+            Self::Unfinished { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -137,7 +165,8 @@ impl From<std::io::Error> for FrameError {
 }
 
 impl FrameError {
-    /// The error for the whole edit if this one came up before its last part.
+    /// The error for the whole edit if this one came up in a first step that changes nothing
+    /// that is visible.
     fn of_unfinished(self) -> Self {
         match self {
             Self::NotSynced(err) => Self::Io(err),
@@ -214,6 +243,9 @@ struct State {
     unknown_pins: Option<(u64, Vec<u64>)>,
     /// Some header write may not be on the disk.
     is_unsynced: bool,
+    /// The system did not write something to the disk. It says so only once, so what it says
+    /// later is of no use.
+    sync_failed: bool,
     /// The file goes on behind the frame for older versions, see [`FrameFile::trim`].
     is_long: bool,
 }
@@ -228,16 +260,54 @@ enum Room {
 }
 
 /// The end of a frame whose file goes on: the space up to `end` belongs to it. `was` is the
-/// size of the file when this was written, before it got longer. Both count from the start
-/// of the frame. If the file has any other size, somebody else added data.
-fn marker(frame_len: u64, was: u64, end: u64) -> Vec<u8> {
-    let mut marker = MARKER_MAGIC.to_vec();
-    for number in [frame_len, was, end] {
-        marker.extend_from_slice(&number.to_le_bytes());
+/// size of the file when this was written, before it got longer, or when it was cut after
+/// that. Both count from the start of the frame. If the file has any other size, somebody
+/// else added data.
+///
+/// A frame without chunks keeps it, for the stamp.
+struct Marker {
+    frame_len: u64,
+    was: u64,
+    end: u64,
+    stamp: Stamp,
+}
+
+impl Marker {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = MARKER_MAGIC.to_vec();
+        for number in [self.frame_len, self.was, self.end] {
+            bytes.extend_from_slice(&number.to_le_bytes());
+        }
+        bytes.extend_from_slice(&self.stamp);
+        let hash = XXH64(&bytes, 0);
+        bytes.extend_from_slice(&hash.to_le_bytes());
+        bytes
     }
-    let hash = XXH64(&marker, 0);
-    marker.extend_from_slice(&hash.to_le_bytes());
-    marker
+
+    fn parse(bytes: &[u8], frame_len: u64) -> Option<Self> {
+        let number = |at| u64::from_le_bytes(be(bytes, at));
+        let marker = Self {
+            frame_len,
+            was: number(16),
+            end: number(24),
+            stamp: be(bytes, MARKER_STAMP),
+        };
+        (marker.to_bytes() == bytes).then_some(marker)
+    }
+}
+
+/// The marker behind a frame, if the file with `size` bytes has one.
+fn marker_at<S: Storage>(
+    store: &S,
+    base: u64,
+    frame_len: u64,
+    size: u64,
+) -> Result<Option<Marker>, FrameError> {
+    if size < base + frame_len + MARKER {
+        return Ok(None);
+    }
+    let found = read_part(store, base + frame_len, MARKER)?;
+    Ok(Marker::parse(&found, frame_len))
 }
 
 impl State {
@@ -258,6 +328,7 @@ impl State {
             resting: BTreeMap::new(),
             unknown_pins: None,
             is_unsynced: true,
+            sync_failed: false,
             is_long: false,
         }
     }
@@ -265,29 +336,48 @@ impl State {
     /// Continue with what somebody else put into the file, while others still read older
     /// versions. Those find out that their chunks may be gone.
     fn replace(&mut self, version: Arc<Version>, list: Option<StoredList>) {
-        let pinned = self.pinned.iter().filter_map(|(_, old)| old.upgrade());
-        for old in pinned.chain([self.version.clone()]) {
-            old.is_lost.store(true, Ordering::SeqCst);
-        }
+        self.version.is_lost.store(true, Ordering::SeqCst);
         self.go_on_with(version, list);
+        self.lose_pinned();
     }
 
     fn go_on_with(&mut self, version: Arc<Version>, list: Option<StoredList>) {
         let old = std::mem::replace(self, Self::new(version, list));
         self.next_pin = old.next_pin;
         self.pinned = old.pinned;
+        self.unknown_pins = old.unknown_pins;
+        self.sync_failed = old.sync_failed;
         self.pin(old.version);
+    }
+
+    /// Somebody else may have changed the file since then.
+    fn lose_pinned(&mut self) {
         self.pinned
             .retain(|(_, version)| version.strong_count() > 0);
+        let pinned = self.pinned.iter();
+        let used: Vec<_> = pinned.filter_map(|(_, old)| old.upgrade()).collect();
+        for version in &used {
+            version.is_lost.store(true, Ordering::SeqCst);
+        }
+        let older = self.unknown_pins.take();
         if !self.pinned.is_empty() {
-            let used = self
-                .pinned
-                .iter()
-                .filter_map(|(_, version)| version.upgrade());
-            let end = used.map(|version| version.cbytes).max().unwrap_or(0);
-            let end = old.unknown_pins.map_or(end, |(older, _)| end.max(older));
+            let end = used.iter().map(|version| version.cbytes).max().unwrap_or(0);
+            let end = older.map_or(end, |(older, _)| end.max(older));
             self.unknown_pins = Some((end, self.pinned.iter().map(|&(pin, _)| pin).collect()));
         }
+        self.resting.clear();
+    }
+
+    /// Forget what is known about chunks of the present version, as there may be others in
+    /// their places.
+    fn distrust(&mut self) {
+        self.is_complete = self.version.offsets.is_empty();
+        self.is_probed = false;
+        self.scanned_to = 0;
+        self.space = None;
+        self.list = None;
+        self.lengths.clear();
+        self.lose_pinned();
     }
 
     /// Note who uses a version that is not the present one any more.
@@ -298,6 +388,12 @@ impl State {
             self.pinned.push((self.next_pin, weak));
         }
         self.next_pin += 1;
+    }
+
+    fn sync<S: Storage>(&mut self, store: &S) -> std::io::Result<()> {
+        let result = store.sync();
+        self.sync_failed |= result.is_err();
+        result
     }
 
     fn space(&mut self) -> &mut FreeSpace {
@@ -463,6 +559,34 @@ impl State {
         Ok(None)
     }
 
+    /// Check that no chunk before `place`, where something is going to be written, reaches
+    /// over it. Only a file that was made to do harm has chunks that overlap. The chunks
+    /// that are looked at are all if the chunk size says how long they can be, otherwise the
+    /// nearest ones.
+    fn check_before<S: Storage>(
+        &mut self,
+        store: &S,
+        base: u64,
+        place: u64,
+    ) -> Result<(), FrameError> {
+        let version = self.version.clone();
+        let places = version.by_place();
+        let first = places.partition_point(|&start| start < place);
+        let reach = version.chunksize.max(0) as u64 + BLOSC2_MAX_OVERHEAD as u64;
+        let mut next = place;
+        for (count, &start) in places[..first].iter().rev().enumerate() {
+            let is_far = version.chunksize <= 0 || place - start > reach;
+            if (count >= NEAR && is_far) || count >= NEAR_LIMIT {
+                break;
+            }
+            if start + self.length(store, base, start)? > next {
+                return Err(corrupt("chunks overlap"));
+            }
+            next = start;
+        }
+        Ok(())
+    }
+
     /// Where nothing must be written before the switch, although `space` has it: index
     /// and trailer, and the marker behind them.
     fn busy(&self) -> (u64, u64) {
@@ -548,6 +672,9 @@ struct Changes<'a> {
     header: Vec<u8>,
     /// Of the next version.
     mark: Mark,
+    /// Of the version after the switch.
+    stamp: Option<Stamp>,
+    has_chunks: bool,
 }
 
 impl<S: Storage> FrameFile<S> {
@@ -579,8 +706,17 @@ impl<S: Storage> FrameFile<S> {
         guard: Option<&FrameLockGuard>,
     ) -> Result<Arc<Version>, FrameError> {
         let mut state = lock(&shared.state);
-        if let Some(state) = state.as_ref().filter(|_| shared.is_current(guard)) {
-            if state.version.is_in(&**store, base).unwrap_or(false) {
+        // Somebody else that uses locks may have changed it and changed it back.
+        if let Some(state) = state.as_mut().filter(|_| shared.is_current(guard)) {
+            let found = state.version.presence_in(&**store, base);
+            let found = found.unwrap_or(Presence::No);
+            if found != Presence::No {
+                if found == Presence::Likely && state.version.stamp.is_some() {
+                    // Without chunks. Somebody added some and took them out, or our marker is
+                    // lost.
+                    state.distrust();
+                    shared.set_marks(vec![state.version.mark().without_end()]);
+                }
                 shared.has_looked(guard);
                 return Ok(state.version.clone());
             }
@@ -637,22 +773,24 @@ impl<S: Storage> FrameFile<S> {
         let is_present = guard
             .as_ref()
             .is_some_and(|state| Arc::ptr_eq(&state.version, &self.snapshot.version));
-        if !is_present
-            || !shared.is_current(frame_guard.as_ref())
-            || !self.store.is_current()
-            || !self.version.is_in(&*self.store, self.base)?
-        {
+        if !is_present || !shared.is_current(frame_guard.as_ref()) || !self.store.is_current() {
             return Err(FrameError::Changed);
         }
-        shared.has_looked(frame_guard.as_ref());
         let state = guard.as_mut().expect("checked before");
+        match self.version.presence_in(&*self.store, self.base)? {
+            Presence::Sure => {}
+            Presence::Likely => state.distrust(),
+            Presence::No => return Err(FrameError::Changed),
+        }
+        shared.has_looked(frame_guard.as_ref());
         state.prepare(&*self.store, self.base)?;
         change(self, state)
     }
 
     /// Change the frame. After an error the old version is still there, in the file and for
-    /// this handle, except for [`FrameError::NotSynced`]. If the replaced chunks take more
-    /// than [`PART_BYTES`], some of them may be in place already.
+    /// this handle, except for [`FrameError::NotSynced`], [`FrameError::Unknown`] and
+    /// [`FrameError::Unfinished`]. The last one is only possible if the replaced chunks take
+    /// more than [`PART_BYTES`]. The edit is checked as a whole before anything is written.
     pub fn commit(&mut self, edit: &Edit) -> Result<(), FrameError> {
         self.commit_to(edit, None)
     }
@@ -665,33 +803,57 @@ impl<S: Storage> FrameFile<S> {
     ) -> Result<(), FrameError> {
         // Others that use locks see the edit as a whole.
         let _guard = self.store.lock_frame(true)?;
-        let mut rest = edit.replaced.as_slice();
-        loop {
-            let mut bytes = 0;
-            let fitting = rest.iter().take_while(|(_, chunk)| {
-                let is_first = bytes == 0;
-                bytes += chunk.len() as u64;
-                is_first || bytes <= PART_BYTES
-            });
-            let (replaced, others) = rest.split_at(fitting.count());
-            rest = others;
+        let count = edit.replaced.len();
+        let whole = Part {
+            replaced: &edit.replaced,
+            edit: Some(edit),
+            target,
+        };
+        let is_large = count_of_part(&edit.replaced) < count;
+        // The header and trailer in the end, if the edit is not done yet.
+        let in_the_end = self.with_state(|this, state| {
+            let old = state.version.clone();
+            let plan = Plan::new(&*this.store, this.base, &old, &whole)?;
+            if is_large && plan.can_be_split(&*this.store, this.base, &old, &edit.replaced)? {
+                return Ok(Some((plan.header, plan.trailer)));
+            }
+            // Other handles do not count this one.
+            drop(old);
+            this.apply(state, &plan).map(|()| None)
+        })?;
+        let Some(in_the_end) = in_the_end else {
+            return Ok(());
+        };
+
+        let mut done = 0;
+        while done < count {
+            let end = done + count_of_part(&edit.replaced[done..]);
+            let is_last = end == count;
             let part = Part {
-                replaced,
-                edit: rest.is_empty().then_some(edit),
-                target: target.filter(|_| rest.is_empty()),
+                replaced: &edit.replaced[done..end],
+                edit: is_last.then_some(edit),
+                target: is_last.then_some(&in_the_end),
             };
-            self.with_state(|this, state| {
+            let result = self.with_state(|this, state| {
                 let plan = Plan::new(&*this.store, this.base, &state.version, &part)?;
                 this.apply(state, &plan)
-            })
-            .map_err(|err| match rest.is_empty() {
-                true => err,
-                false => err.of_unfinished(),
-            })?;
-            if rest.is_empty() {
-                return Ok(());
+            });
+            match result {
+                Ok(()) => done = end,
+                Err(err) if is_last && matches!(err, FrameError::NotSynced(_)) => return Err(err),
+                Err(err) => {
+                    if matches!(err, FrameError::NotSynced(_)) {
+                        done = end;
+                    }
+                    if done == 0 {
+                        return Err(err);
+                    }
+                    let error = Box::new(err);
+                    return Err(FrameError::Unfinished { done, error });
+                }
             }
         }
+        Ok(())
     }
 
     fn apply(&mut self, state: &mut State, plan: &Plan) -> Result<(), FrameError> {
@@ -725,24 +887,24 @@ impl<S: Storage> FrameFile<S> {
         if rest == 0 {
             return Ok(Room::Open);
         }
-        let found = read_part(&*self.store, self.base + len, rest.min(MARKER))?;
         if rest < MARKER {
             // Maybe the process was killed while it wrote the marker.
-            let start = &marker(len, 0, 0)[..found.len().min(16)];
+            let found = read_part(&*self.store, self.base + len, rest)?;
+            let start = [&MARKER_MAGIC[..], &len.to_le_bytes()].concat();
+            let start = &start[..found.len().min(16)];
             return Ok(match found.starts_with(start) {
                 true => Room::Open,
                 false => Room::UpTo(end),
             });
         }
-        let number = |at| u64::from_le_bytes(be(&found, at));
-        let (was, spare_end) = (number(16), number(24));
-        let smallest = was.min(spare_end).min(size);
-        if found != marker(len, was, spare_end) || smallest < len + MARKER {
+        let marker = marker_at(&*self.store, self.base, len, self.base + size)?;
+        let smallest = |marker: &Marker| marker.was.min(marker.end).min(size);
+        let Some(marker) = marker.filter(|marker| smallest(marker) >= len + MARKER) else {
             return Ok(Room::UpTo(end));
-        }
-        Ok(match size == was || size == spare_end {
+        };
+        Ok(match size == marker.was || size == marker.end {
             true => Room::Open,
-            false => Room::UpTo(smallest - version.header.len() as u64),
+            false => Room::UpTo(smallest(&marker) - version.header.len() as u64),
         })
     }
 
@@ -962,7 +1124,13 @@ impl<S: Storage> FrameFile<S> {
             .or_else(|| fit(tail_from))
             .ok_or(FrameError::NoRoom)?;
 
+        for &(start, _) in &taken {
+            state.check_before(store, self.base, start)?;
+        }
+        state.check_before(store, self.base, tail_at)?;
+
         let is_complete = state.is_complete;
+        let stamp = new_stamp();
         let list_end = finish_list(
             tail_at,
             old.header.len(),
@@ -973,6 +1141,7 @@ impl<S: Storage> FrameFile<S> {
                 is_complete,
                 is_probed: state.is_probed,
             },
+            &stamp,
         );
         let index_len = index.len();
         let mut tail = index;
@@ -981,12 +1150,6 @@ impl<S: Storage> FrameFile<S> {
         tail.extend_from_slice(&list_end);
         let list_len = tail.len() - index_len;
         tail.extend_from_slice(&plan.trailer);
-        let hash = hash_of_parts(&[
-            &tail[..index_len],
-            &tail[index_len..index_len + list_len],
-            &plan.trailer,
-        ]);
-
         let mut header = plan.header.clone();
         let frame_len = header_len + tail_at + tail_len as u64;
         header[FRAME_LEN..FRAME_LEN + 8].copy_from_slice(&frame_len.to_be_bytes());
@@ -998,7 +1161,7 @@ impl<S: Storage> FrameFile<S> {
             places,
             index_len as u64,
             &tail[index_len..index_len + list_len],
-            hash,
+            Some(stamp),
         );
         let changes = Changes {
             chunks,
@@ -1006,6 +1169,8 @@ impl<S: Storage> FrameFile<S> {
             tail,
             header,
             mark: version.mark(),
+            stamp: Some(stamp),
+            has_chunks: true,
         };
         let next = Next {
             version,
@@ -1072,15 +1237,22 @@ impl<S: Storage> FrameFile<S> {
             };
             header[FRAME_LEN..FRAME_LEN + 8].copy_from_slice(&frame_len.to_be_bytes());
             header[CBYTES..CBYTES + 8].copy_from_slice(&0u64.to_be_bytes());
-            let hash = hash_of_parts(&[&[], &[], &plan.trailer]);
+            let stamp = match room {
+                // Only the metadata change.
+                _ if is_empty => old.stamp,
+                Room::UpTo(end) if trailer_len == end => None,
+                _ => Some(new_stamp()),
+            };
             let trailer = plan.trailer.clone();
-            let version = Version::new(header.clone(), trailer, vec![], vec![], 0, &[], hash);
+            let version = Version::new(header.clone(), trailer, vec![], vec![], 0, &[], stamp);
             let changes = Changes {
                 chunks: Vec::new(),
                 tail_at,
                 tail,
                 header,
                 mark: version.mark(),
+                stamp,
+                has_chunks: false,
             };
             let not_synced = self.publish(state, room, changes)?;
             let lengths = Vec::new();
@@ -1115,16 +1287,32 @@ impl<S: Storage> FrameFile<S> {
         let data = base + header_len;
         let new_end = changes.tail_at + changes.tail.len() as u64;
         let new_len = header_len + new_end;
-        if self.options.sync && state.is_unsynced {
-            // The disk could still have an older version, whose chunks are overwritten now.
-            store.sync()?;
-            state.is_unsynced = false;
+        // What the file has behind the frame of a version without chunks.
+        let own_marker = |len, stamp, end| Marker {
+            frame_len: len,
+            was: len + MARKER,
+            end,
+            stamp,
+        };
+        if self.options.sync {
+            if state.sync_failed {
+                return Err(FrameError::Io(std::io::Error::other(
+                    "an earlier change may not be on the disk; close all handles of the file",
+                )));
+            }
+            if state.is_unsynced {
+                // The disk could still have an older version, whose chunks are overwritten now.
+                state.sync(store)?;
+                state.is_unsynced = false;
+            }
         }
         let mut size = store.size()? - base;
         let may_cut = room == Room::Open && !state.is_pinned_behind(old.end());
 
+        let is_header_only = changes.chunks.is_empty() && changes.tail.is_empty();
         let written = (|| -> std::io::Result<()> {
             let end = match room {
+                _ if is_header_only => new_len,
                 Room::UpTo(end) => header_len + end,
                 Room::Open => {
                     // What a killed process left. Some systems do not cut open files.
@@ -1134,20 +1322,32 @@ impl<S: Storage> FrameFile<S> {
                     let ends = changes.chunks.iter();
                     let ends = ends.map(|(at, chunk)| header_len + at + chunk.len() as u64);
                     let mut needed = ends.max().unwrap_or(0).max(new_len).max(size);
-                    if needed > new_len {
+                    if needed > new_len || !changes.has_chunks {
                         needed = needed.max(new_len + MARKER);
                     }
                     if needed > size {
                         let was = size.max(old_len + MARKER);
                         size = needed.max(was);
-                        store.write_at(&marker(old_len, was, size), base + old_len)?;
+                        let marker = Marker {
+                            frame_len: old_len,
+                            was,
+                            end: size,
+                            stamp: old.stamp.unwrap_or_default(),
+                        };
+                        store.write_at(&marker.to_bytes(), base + old_len)?;
                         store.set_size(base + size)?;
                     }
                     size
                 }
             };
             if new_len < end {
-                changes.tail.extend(marker(new_len, end, end));
+                let stamp = changes.stamp.unwrap_or_default();
+                let mut marker = own_marker(new_len, stamp, end);
+                if changes.has_chunks || room != Room::Open {
+                    // It is not cut there.
+                    marker.was = end;
+                }
+                changes.tail.extend(marker.to_bytes());
             }
             for (place, chunk) in &changes.chunks {
                 store.write_at(chunk, data + place)?;
@@ -1156,13 +1356,18 @@ impl<S: Storage> FrameFile<S> {
                 store.write_at(&changes.tail, data + changes.tail_at)?;
             }
             if self.options.sync {
-                store.sync()?;
+                state.sync(store)?;
             }
             Ok(())
         })();
         if let Err(err) = written {
-            if may_cut {
-                let _ = store.set_size(base + old_len);
+            if may_cut && !is_header_only {
+                let is_cut = store.set_size(base + old_len).is_ok();
+                if let (true, false, Some(stamp)) = (is_cut, old.has_chunks(), old.stamp) {
+                    // Without it, the next edit just does not trust what is known.
+                    let marker = own_marker(old_len, stamp, old_len + MARKER);
+                    let _ = store.write_at(&marker.to_bytes(), base + old_len);
+                }
             }
             return Err(err.into());
         }
@@ -1180,15 +1385,19 @@ impl<S: Storage> FrameFile<S> {
         let mut not_synced = None;
         state.is_unsynced = true;
         if self.options.sync {
-            not_synced = store.sync().err();
+            not_synced = state.sync(store).err();
             state.is_unsynced = not_synced.is_some();
         }
         let may_cut = room == Room::Open && !state.is_pinned_behind(new_end);
-        state.is_long = size > new_len && room == Room::Open;
+        let file_len = match (changes.has_chunks, changes.stamp) {
+            (false, Some(_)) => new_len + MARKER,
+            _ => new_len,
+        };
+        state.is_long = size > file_len && room == Room::Open;
         if state.is_long && may_cut && not_synced.is_none() {
             state.is_long = false;
             // The marker says that this is ours if it does not work.
-            let _ = store.set_size(base + new_len);
+            let _ = store.set_size(base + file_len);
         }
         Ok(not_synced)
     }
@@ -1265,6 +1474,7 @@ impl<S: Storage> FrameFile<S> {
         }
         let mut header = plan.header.clone();
         let mut tail = Vec::new();
+        let stamp = new_stamp();
         if !offsets.is_empty() {
             // As much as C wants between the last chunk and the index.
             data.resize(data.len() + MARKER as usize, 0);
@@ -1278,12 +1488,23 @@ impl<S: Storage> FrameFile<S> {
                 is_probed: true,
             };
             let cbytes = data.len() as u64;
-            let list_end = finish_list(cbytes, header.len(), &index, &[], 0, flags);
+            let list_end = finish_list(cbytes, header.len(), &index, &[], 0, flags, &stamp);
             tail.append(&mut index);
             tail.extend(list_end);
         }
         tail.extend_from_slice(&plan.trailer);
         let frame_len = (header.len() + data.len() + tail.len()) as u64;
+        // Another frame behind it is expected directly at its end.
+        if offsets.is_empty() && behind == size {
+            let end = frame_len + MARKER;
+            let marker = Marker {
+                frame_len,
+                was: end,
+                end,
+                stamp,
+            };
+            tail.extend(marker.to_bytes());
+        }
         check(around + frame_len)?;
         header[FRAME_LEN..FRAME_LEN + 8].copy_from_slice(&frame_len.to_be_bytes());
         header[CBYTES..CBYTES + 8].copy_from_slice(&(data.len() as u64).to_be_bytes());
@@ -1293,34 +1514,53 @@ impl<S: Storage> FrameFile<S> {
         content.append(&mut data);
         content.append(&mut tail);
         content.extend(read_part(&*self.store, behind, size - behind)?);
-        let store = match self.store.replace(&content, self.options.sync) {
+        // Reading it now cannot fail after the file is in place.
+        let (mut version, list) = Version::load(&Content(&content), self.base)?;
+        let replaced = match self.store.replace(&content, self.options.sync) {
             Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
                 return Err(FrameError::NoRoom);
             }
-            store => store?,
+            replaced => replaced?,
         };
-        // On systems without inodes the state may be this one, which is locked. It is
-        // replaced when the next handle finds another version in the file.
-        let store = Arc::new(store);
-        let (version, list) = Version::load(&*store, self.base)?;
-        let version = Arc::new(version);
-        let shared = Shared::of(&*store, self.base)?;
-        shared.go_on_from(&self.shared);
-        shared.set_marks(vec![version.mark()]);
-        if Arc::ptr_eq(&shared, &self.shared) {
-            // Others read the old file.
+        let store = Arc::new(replaced.store.map_err(FrameError::Unknown)?);
+        // Without knowing who else has the file, others are like another process.
+        let shared = Shared::of(&*store, self.base).unwrap_or_default();
+        let version = if Arc::ptr_eq(&shared, &self.shared) {
+            // On systems without inodes. Others go on reading the old file.
+            let version = Arc::new(version);
+            shared.set_marks(vec![version.mark()]);
             state.go_on_with(version.clone(), list);
+            state.pinned.clear();
             state.unknown_pins = None;
+            version
         } else {
-            *lock(&shared.state) = Some(State::new(version.clone(), list));
-        }
+            // Somebody can have opened the new file already, and even changed it.
+            let mut present = lock(&shared.state);
+            match &*present {
+                Some(state) if state.version.is_same(&version) => state.version.clone(),
+                Some(_) => {
+                    version.is_lost = true.into();
+                    Arc::new(version)
+                }
+                None => {
+                    let version = Arc::new(version);
+                    shared.go_on_from(&self.shared);
+                    shared.set_marks(vec![version.mark()]);
+                    *present = Some(State::new(version.clone(), list));
+                    version
+                }
+            }
+        };
         self.snapshot = Snapshot {
             store,
             base: self.base,
             version,
             shared,
         };
-        Ok(())
+        match replaced.not_synced {
+            Some(err) => Err(FrameError::NotSynced(err)),
+            None => Ok(()),
+        }
     }
 
     /// Cut off what only older versions used at the end of the file, once nobody reads them
@@ -1337,7 +1577,7 @@ impl<S: Storage> FrameFile<S> {
             let version = state.version.clone();
             let is_open = this.room(&version)? == Room::Open;
             if is_open && !state.is_pinned_behind(version.end()) {
-                this.store.set_size(this.base + version.frame_len)?;
+                this.store.set_size(this.base + version.file_len())?;
                 state.is_long = false;
             }
             Ok(())
@@ -1347,37 +1587,50 @@ impl<S: Storage> FrameFile<S> {
     /// Move chunks from the end into gaps, up to about `max_bytes`, and cut the file. Each
     /// [`PART_BYTES`] are switched at once, so this can be stopped any time. Call it again
     /// until it is done. The first calls may only look for gaps, if others wrote the file.
+    ///
+    /// Chunks only move towards the start, so this comes to an end.
     pub fn compact(&mut self, max_bytes: u64) -> Result<Compacted, FrameError> {
+        let max_bytes = max_bytes.max(1);
         let mut moved = 0;
         let mut probes = COMPACT_PROBES;
-        loop {
-            let limit = (max_bytes.saturating_sub(moved)).min(PART_BYTES);
-            if limit == 0 || probes == 0 {
-                return Ok(Compacted { moved, done: false });
-            }
-            let part =
-                self.with_state(|this, state| this.compact_part(state, limit, &mut probes))?;
-            match part {
-                Some(bytes) => moved += bytes,
-                None => return Ok(Compacted { moved, done: true }),
+        while moved < max_bytes {
+            let limit = (max_bytes - moved).min(PART_BYTES);
+            let step = self.with_state(|this, state| this.compact_part(state, limit, &mut probes));
+            match step? {
+                Step::Moved(bytes) => moved += bytes,
+                Step::Stamped => {}
+                Step::Paused => return Ok(Compacted { moved, done: false }),
+                Step::Done => return Ok(Compacted { moved, done: true }),
             }
         }
+        Ok(Compacted { moved, done: false })
     }
 
-    /// `None` if there is nothing to do.
     fn compact_part(
         &mut self,
         state: &mut State,
         limit: u64,
         probes: &mut usize,
-    ) -> Result<Option<u64>, FrameError> {
+    ) -> Result<Step, FrameError> {
+        if state.version.stamp.is_none() && state.version.offsets.len() > *probes {
+            // Looking at all chunks takes several calls, but what the first ones find is only
+            // kept for a version with a stamp.
+            state.space().begin();
+            let plan = Plan::moves(&state.version, Vec::new());
+            match self.apply_in_place(state, &plan, false, 0) {
+                Ok(()) => return Ok(Step::Stamped),
+                // Then all in this call.
+                Err(FrameError::NoRoom) => *probes = usize::MAX,
+                Err(err) => return Err(err),
+            }
+        }
         let old = state.version.clone();
         let places = old.by_place();
         if !state.is_complete {
             let first = places.partition_point(|&place| place < state.scanned_to);
             for &offset in &places[first..] {
                 if *probes == 0 {
-                    return Ok(Some(0));
+                    return Ok(Step::Paused);
                 }
                 *probes -= 1;
                 state.learn(&*self.store, self.base, offset, &[])?;
@@ -1428,17 +1681,41 @@ impl<S: Storage> FrameFile<S> {
             let is_low = old.cbytes < floor.max(data_end) + tail;
             if places.is_empty() || is_low || !floor_is_free_at(state, data_end, tail) {
                 state.space().rollback();
-                return Ok(None);
+                return Ok(Step::Done);
             }
         }
         let plan = Plan::moves(&old, chunks);
         drop(old);
         match self.apply_in_place(state, &plan, false, 0) {
-            Ok(()) => Ok(Some(bytes)),
-            Err(FrameError::NoRoom) => Ok(None),
+            // The index moves only once, as somebody may still use the space below it.
+            Ok(()) if bytes == 0 => Ok(Step::Done),
+            Ok(()) => Ok(Step::Moved(bytes)),
+            Err(FrameError::NoRoom) => Ok(Step::Done),
             Err(err) => Err(err),
         }
     }
+}
+
+/// What one part of [`FrameFile::compact`] did.
+enum Step {
+    /// Compressed bytes, not 0.
+    Moved(u64),
+    /// Only a new index with a stamp.
+    Stamped,
+    /// There are more chunks to look at than one call may do.
+    Paused,
+    Done,
+}
+
+/// How many of these chunks come into one part, see [`PART_BYTES`].
+fn count_of_part(chunks: &[(usize, Cow<'_, [u8]>)]) -> usize {
+    let mut bytes = 0;
+    let fitting = chunks.iter().take_while(|(_, chunk)| {
+        let is_first = bytes == 0;
+        bytes += chunk.len() as u64;
+        is_first || bytes <= PART_BYTES
+    });
+    fitting.count()
 }
 
 /// The version after a switch and the lengths of its new chunks.

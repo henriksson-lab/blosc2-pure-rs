@@ -49,7 +49,9 @@ fn edit_at_random(kind: Kind, seed: u64, rounds: usize, prefix: usize, no_cuttin
         model.check(&now, prefix);
         Model::live_bytes(&frame);
         if !no_cutting && !before.items.is_empty() {
-            assert_eq!(now.len() as u64, prefix as u64 + frame.frame_len());
+            // Without chunks, the stamp of the version is behind the frame.
+            let extra = if model.items.is_empty() { 56 } else { 0 };
+            assert_eq!(now.len() as u64, prefix as u64 + frame.frame_len() + extra);
         }
         let log = store.faults.lock().unwrap().log.take();
         for (state, switches) in log.map_or(vec![], |log| {
@@ -167,6 +169,8 @@ fn failed_writes_keep_the_old_version() {
                 }
                 let result = frame.commit(&edit);
                 store.faults.lock().unwrap().fail_in = None;
+                // Not after an error of that, see `a_failed_sync_is_not_forgotten`.
+                frame.options.sync = false;
                 let mut expected = match &result {
                     Ok(()) => after,
                     Err(FrameError::Io(_)) => model.clone(),

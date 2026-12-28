@@ -53,14 +53,52 @@ pub trait Storage: Send + Sync + Sized {
     fn reopen(&self) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
     }
-    /// Put a new file with `content` in the place of this one, all or nothing.
-    fn replace(&self, content: &[u8], sync: bool) -> io::Result<Self> {
+    /// Put a new file with `content` in the place of this one, all or nothing. An error
+    /// means that the old one is still there.
+    fn replace(&self, content: &[u8], sync: bool) -> io::Result<Replaced<Self>> {
         let _ = (content, sync);
         Err(io::ErrorKind::Unsupported.into())
     }
     /// Handles with the same key know about each other. `None`: there are no others.
     fn key(&self) -> io::Result<Option<FileKey>> {
         Ok(None)
+    }
+}
+
+/// The outcome if a new file is in place.
+#[derive(Debug)]
+pub struct Replaced<S> {
+    /// The new file. An error means that it cannot be opened.
+    pub store: io::Result<S>,
+    /// The old file could come back if the power fails.
+    pub not_synced: Option<io::Error>,
+}
+
+/// A file that is only in memory yet.
+pub(super) struct Content<'a>(pub &'a [u8]);
+
+impl Storage for Content<'_> {
+    fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<()> {
+        let start = usize::try_from(pos).ok();
+        let part = start.and_then(|start| self.0.get(start..)?.get(..buf.len()));
+        buf.copy_from_slice(part.ok_or(io::ErrorKind::UnexpectedEof)?);
+        Ok(())
+    }
+
+    fn write_at(&self, _buf: &[u8], _pos: u64) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.0.len() as u64)
+    }
+
+    fn set_size(&self, _size: u64) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -288,23 +326,58 @@ impl Storage for DiskFile {
         Self::open_locked(&self.path, self.writable, self.frame_lock.clone())
     }
 
-    fn replace(&self, content: &[u8], sync: bool) -> io::Result<Self> {
+    /// Permissions stay, and the owner and group if this user may set them. Extended
+    /// attributes and access control lists get lost, and other hard links keep the old file.
+    fn replace(&self, content: &[u8], sync: bool) -> io::Result<Replaced<Self>> {
         let target = resolve_symlink(&self.path);
         let (staging, mut file) = ContiguousFrameStagingFile::create(&target)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{fchown, MetadataExt};
+            let (old, new) = (self.file.metadata()?, file.metadata()?);
+            if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
+                let is_same = fchown(&file, Some(old.uid()), Some(old.gid())).is_ok()
+                    || fchown(&file, None, Some(old.gid())).is_ok();
+                if is_same {
+                    // Changing the owner can take permissions away.
+                    let _ = file.set_permissions(old.permissions());
+                }
+            }
+        }
         file.write_all(content)?;
         if sync {
             file.sync_all()?;
         }
+        // Opened before it gets its name, since somebody can replace it again at once.
+        // Other systems may not rename open files.
+        #[cfg(unix)]
+        let opened = Some(Self {
+            file: File::options()
+                .read(true)
+                .write(self.writable)
+                .open(staging.path())?,
+            path: self.path.clone(),
+            writable: self.writable,
+            frame_lock: self.frame_lock.clone(),
+        });
+        #[cfg(not(unix))]
+        let opened = None;
         drop(file);
         staging.publish(&target)?;
+        #[allow(unused_mut)]
+        let mut not_synced = None;
         #[cfg(unix)]
         if sync {
             // The new name is on the disk only after this.
             if let Some(parent) = target.parent() {
-                File::open(parent)?.sync_all()?;
+                let synced = File::open(parent).and_then(|parent| parent.sync_all());
+                not_synced = synced.err();
             }
         }
-        self.reopen()
+        Ok(Replaced {
+            store: opened.map_or_else(|| self.reopen(), Ok),
+            not_synced,
+        })
     }
 
     fn key(&self) -> io::Result<Option<FileKey>> {

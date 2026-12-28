@@ -1,9 +1,11 @@
 //! Frames in memory that can fail, and a model of what they should hold.
 #![allow(dead_code)]
 
+pub mod random;
+
 use blosc2_pure_rs::compress::{self, CParams, DParams};
 use blosc2_pure_rs::schunk::frame_file::{
-    trailer_with, Edit, FrameError, FrameFile, MetadataEdit, Storage,
+    trailer_with, Edit, FrameError, FrameFile, MetadataEdit, Replaced, Storage,
 };
 use blosc2_pure_rs::schunk::{Metalayer, Schunk};
 use std::borrow::Cow;
@@ -68,6 +70,11 @@ pub struct Faults {
     pub short: usize,
     pub no_cutting: bool,
     pub no_replacing: bool,
+    /// After the new file is in place.
+    pub no_reopening: bool,
+    pub replace_not_synced: Option<io::Error>,
+    /// How many calls to sync succeed until one fails.
+    pub sync_fails_in: Option<usize>,
     pub bytes_read: u64,
     pub bytes_written: u64,
 }
@@ -154,6 +161,17 @@ impl Storage for Memory {
     }
 
     fn sync(&self) -> io::Result<()> {
+        let mut faults = self.faults.lock().unwrap();
+        match faults.sync_fails_in {
+            Some(0) => {
+                // The system tells it only once.
+                faults.sync_fails_in = None;
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Some(left) => faults.sync_fails_in = Some(left - 1),
+            None => {}
+        }
+        drop(faults);
         self.change(Op::Sync)
     }
 
@@ -169,7 +187,7 @@ impl Storage for Memory {
         })
     }
 
-    fn replace(&self, content: &[u8], _sync: bool) -> io::Result<Self> {
+    fn replace(&self, content: &[u8], _sync: bool) -> io::Result<Replaced<Self>> {
         if self.faults.lock().unwrap().no_replacing {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -178,9 +196,17 @@ impl Storage for Memory {
         if let Some(log) = &mut self.faults.lock().unwrap().log {
             log.push(Op::Replace(content.to_vec()));
         }
-        Ok(Self {
+        let mut faults = self.faults.lock().unwrap();
+        let store = Self {
             file,
             ..self.clone()
+        };
+        Ok(Replaced {
+            store: match faults.no_reopening {
+                true => Err(io::ErrorKind::PermissionDenied.into()),
+                false => Ok(store),
+            },
+            not_synced: faults.replace_not_synced.take(),
         })
     }
 }

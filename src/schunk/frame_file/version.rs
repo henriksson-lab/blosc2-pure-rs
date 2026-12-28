@@ -2,7 +2,7 @@
 
 use super::free_space::{FreeSpace, LIMIT};
 use super::storage::{read_file_at, Shared, Storage};
-use super::{corrupt, FrameError, FrameFile};
+use super::{corrupt, marker_at, FrameError, FrameFile, Marker, MARKER, MARKER_STAMP};
 use crate::constants::*;
 use crate::header::ChunkHeader;
 use crate::schunk::frame::{self, FrameChunkSpec};
@@ -28,13 +28,60 @@ const BLOCKSIZE: usize = 53;
 pub(super) const CHUNKSIZE: usize = 58;
 pub(super) const HAS_VLMETA: usize = 68;
 
-const LIST_MAGIC: &[u8; 8] = b"b2free\0\x02";
+const LIST_MAGIC: &[u8; 8] = b"b2free\0\x03";
 /// Length of what follows the pairs of the list of free space.
-pub(super) const LIST_END: usize = 32;
+pub(super) const LIST_END: usize = 48;
+/// Where the stamp is in it.
+const LIST_STAMP: usize = 24;
 /// Set in the flags of the list if there may be more gaps than it says.
 const LIST_IS_INCOMPLETE: u32 = 1;
 /// Set if looking for more was of no use.
 const LIST_IS_PROBED: u32 = 2;
+
+/// Parts of a file that are longer than this must not have a hole of this size.
+const DENSE_STEP: u64 = 16 << 20;
+/// Index entries of stored chunks for each byte of a compressed index, at most. Evenly
+/// spaced chunks compress to less than a hundredth.
+const MAX_INDEX_RATIO: u64 = 512;
+
+/// Different for every version that this crate writes, also by other processes. Only the
+/// metadata can change while it stays, see [`super`].
+pub(super) type Stamp = [u8; 16];
+
+pub(super) fn new_stamp() -> Stamp {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let half = |which: u8| {
+        // The system gives each process other keys. A forked one has the same keys and
+        // count, but another ID.
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u8(which);
+        hasher.write_u64(count);
+        #[cfg(any(unix, windows))]
+        {
+            hasher.write_u32(std::process::id());
+            let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            hasher.write_u128(time.map_or(0, |time| time.as_nanos()));
+        }
+        hasher.finish()
+    };
+    let mut stamp = [0; 16];
+    stamp[..8].copy_from_slice(&half(0).to_le_bytes());
+    stamp[8..].copy_from_slice(&half(1).to_le_bytes());
+    stamp
+}
+
+/// What a file has of a version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Presence {
+    /// It is there, and nobody has changed chunks since it was read or written.
+    Sure,
+    /// All that says where chunks are is the same, but other chunks could be there. C
+    /// leaves no stamp.
+    Likely,
+    No,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ListFlags {
@@ -60,33 +107,55 @@ pub struct Version {
     /// The offsets of stored chunks in ascending order, each one once.
     by_place: OnceLock<Vec<u64>>,
     pub(super) index_len: u64,
-    /// Length of the list of free space.
-    pub(super) list_len: u64,
-    /// Hash of index, list and trailer.
-    pub(super) tail_hash: u64,
-    /// The hash at the end of the list, if there is one.
-    list_hash: [u8; 8],
+    /// The end of the list of free space, with a hash of all before it.
+    list_end: Vec<u8>,
+    /// Hash of index and trailer, if there is no list.
+    tail_hash: u64,
+    /// `None` if C wrote it last.
+    pub(super) stamp: Option<Stamp>,
+    mark: Mark,
     /// Somebody else changed the frame after this version, and may have used its space.
     pub(super) is_lost: AtomicBool,
 }
 
+/// Bytes before the trailer that belong to a [`Mark`]: stamp and hash of the list, or the end
+/// of the index.
+const MARK_END: usize = 24;
+
 /// Few bytes that tell whether a version is still in the file. The header alone would not
-/// do: after thousands of edits the same one can come again. The list has a hash of the index
-/// in it, but C writes no lists.
+/// do: after thousands of edits the same one can come again. The stamp cannot. C writes none;
+/// then this has the end of the index, which is better than nothing.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::schunk) struct Mark {
     header: Arc<[u8]>,
-    /// Where the hash of the list is, counted from the start of the frame.
-    list: Option<(u64, [u8; 8])>,
+    /// The other bytes, and where they are, counted from the start of the frame.
+    end: Option<(u64, Arc<[u8]>)>,
 }
 
 impl Mark {
-    pub(super) fn new(header: &[u8], trailer_len: usize, list_hash: Option<[u8; 8]>) -> Self {
-        let end = u64::from_be_bytes(be(header, FRAME_LEN)) - trailer_len as u64;
+    fn new(header: &[u8], end: Option<(u64, &[u8])>) -> Self {
         Self {
             header: header.into(),
-            list: list_hash.map(|hash| (end - 8, hash)),
+            end: end.map(|(pos, end)| (pos, end.into())),
         }
+    }
+
+    /// Of a frame without chunks.
+    fn of_empty(header: &[u8], stamp: Option<Stamp>) -> Self {
+        let at = u64::from_be_bytes(be(header, FRAME_LEN)) + MARKER_STAMP as u64;
+        Self::new(header, stamp.as_ref().map(|stamp| (at, &stamp[..])))
+    }
+
+    /// `end` is the end of what is before the trailer.
+    fn of_chunks(header: &[u8], trailer_len: u64, end: &[u8]) -> Self {
+        let trailer = u64::from_be_bytes(be(header, FRAME_LEN)) - trailer_len;
+        let end = end.last_chunk::<MARK_END>();
+        Self::new(header, end.map(|end| (trailer - MARK_END as u64, &end[..])))
+    }
+
+    /// For a frame without chunks whose stamp is lost.
+    pub(super) fn without_end(self) -> Self {
+        Self { end: None, ..self }
     }
 
     /// False if it cannot be read.
@@ -95,7 +164,17 @@ impl Mark {
         read: impl Fn(&mut [u8], u64) -> std::io::Result<()>,
         base: u64,
     ) -> bool {
-        is_at(&self.header, self.list, |buf, pos| read(buf, base + pos))
+        // This runs after each chunk that is read, so it does not allocate, as the header
+        // can have large metalayers.
+        let is_part = |pos: u64, expected: &[u8]| {
+            let mut found = [0; 4096];
+            let found = &mut found[..expected.len()];
+            read(found, base + pos).is_ok() && found == expected
+        };
+        let mut parts = (0..).step_by(4096).zip(self.header.chunks(4096));
+        let end = self.end.as_ref();
+        parts.all(|(pos, part)| is_part(pos, part))
+            && end.is_none_or(|(pos, end)| is_part(*pos, end))
     }
 
     pub(in crate::schunk) fn is_in_file(&self, file: &File, base: u64) -> bool {
@@ -113,40 +192,23 @@ impl Mark {
         };
         let start = read(0, HEADER_MIN as u64)?;
         let header_len = u64::try_from(i32::from_be_bytes(be(&start, 11))).ok()?;
+        let header_len = header_len.max(HEADER_MIN as u64);
         let frame_len = u64::from_be_bytes(be(&start, FRAME_LEN));
-        let header = read(0, header_len.max(HEADER_MIN as u64))?;
+        let header = read(0, header_len)?;
         let end = read(
             frame_len.checked_sub(TRAILER_END as u64)?,
             TRAILER_END as u64,
         )?;
-        let trailer_len = u32::from_be_bytes(be(&end, 1));
-        let trailer = frame_len.checked_sub(trailer_len.into())?;
-        let list = trailer
-            .checked_sub(LIST_END as u64)
-            .and_then(|at| read(at, LIST_END as u64))
-            .filter(|list| list.starts_with(LIST_MAGIC));
-        Some(Self {
-            header: header.into(),
-            list: list.map(|list| (trailer - 8, hash_of_list(&list))),
-        })
+        let trailer_len = u64::from(u32::from_be_bytes(be(&end, 1)));
+        let trailer = frame_len.checked_sub(trailer_len)?;
+        if trailer <= header_len {
+            let marker = read(frame_len, MARKER);
+            let marker = marker.and_then(|marker| Marker::parse(&marker, frame_len));
+            return Some(Self::of_empty(&header, marker.map(|marker| marker.stamp)));
+        }
+        let end = read(trailer.checked_sub(MARK_END as u64)?, MARK_END as u64)?;
+        Some(Self::of_chunks(&header, trailer_len, &end))
     }
-}
-
-/// Whether the bytes of a [`Mark`] are there. This runs after each chunk that is read, so it
-/// does not allocate, as the header can have large metalayers.
-fn is_at(
-    header: &[u8],
-    list: Option<(u64, [u8; 8])>,
-    read: impl Fn(&mut [u8], u64) -> std::io::Result<()>,
-) -> bool {
-    let is_part = |pos: u64, expected: &[u8]| {
-        let mut found = [0; 4096];
-        let found = &mut found[..expected.len()];
-        read(found, pos).is_ok() && found == expected
-    };
-    let mut parts = (0..).step_by(4096).zip(header.chunks(4096));
-    parts.all(|(pos, part)| is_part(pos, part))
-        && list.is_none_or(|(pos, hash)| is_part(pos, &hash))
 }
 
 /// List of free space as stored.
@@ -188,13 +250,29 @@ pub(super) fn hash_of_parts(parts: &[&[u8]]) -> u64 {
     XXH64(&hashes, 0)
 }
 
-/// The last 8 bytes of a list, which hash what the list is for.
-fn hash_of_list(list: &[u8]) -> [u8; 8] {
-    list.last_chunk().copied().unwrap_or_default()
+/// Like [`read_part`], but do not fill the memory with holes of a file that only pretends
+/// to be large.
+fn read_dense<S: Storage>(store: &S, pos: u64, len: u64) -> Result<Vec<u8>, FrameError> {
+    if len <= DENSE_STEP {
+        return read_part(store, pos, len);
+    }
+    let mut data = Vec::new();
+    let mut done = 0;
+    while done < len {
+        let part = read_part(store, pos + done, (len - done).min(DENSE_STEP))?;
+        if part.len() as u64 == DENSE_STEP && part.iter().all(|&byte| byte == 0) {
+            return Err(corrupt("a hole instead of the index or metadata"));
+        }
+        data.try_reserve(part.len())
+            .map_err(|_| FrameError::Io(std::io::ErrorKind::OutOfMemory.into()))?;
+        done += part.len() as u64;
+        data.extend(part);
+    }
+    Ok(data)
 }
 
 fn list_hash(cbytes: u64, header_len: usize, index: &[u8], pairs: &[u8], numbers: &[u8]) -> u64 {
-    let mut bound = Vec::with_capacity(48);
+    let mut bound = Vec::with_capacity(64);
     bound.extend_from_slice(&cbytes.to_le_bytes());
     bound.extend_from_slice(&(header_len as u64).to_le_bytes());
     bound.extend_from_slice(&XXH64(index, 0).to_le_bytes());
@@ -227,6 +305,7 @@ pub(super) fn finish_list(
     pairs: &[u8],
     count: usize,
     flags: ListFlags,
+    stamp: &Stamp,
 ) -> Vec<u8> {
     let mut end = LIST_MAGIC.to_vec();
     end.extend_from_slice(&(count as u32).to_le_bytes());
@@ -240,7 +319,8 @@ pub(super) fn finish_list(
     }
     end.extend_from_slice(&bits.to_le_bytes());
     end.extend_from_slice(&[0; 4]);
-    let hash = list_hash(cbytes, header_len, index, pairs, &end[8..24]);
+    end.extend_from_slice(stamp);
+    let hash = list_hash(cbytes, header_len, index, pairs, &end[8..40]);
     end.extend_from_slice(&hash.to_le_bytes());
     end
 }
@@ -286,6 +366,10 @@ impl StoredList {
     }
 }
 
+fn end_of_list(list: &[u8]) -> Vec<u8> {
+    list[list.len().saturating_sub(LIST_END)..].to_vec()
+}
+
 impl Version {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -295,9 +379,13 @@ impl Version {
         by_place: Vec<u64>,
         index_len: u64,
         list: &[u8],
-        tail_hash: u64,
+        stamp: Option<Stamp>,
     ) -> Self {
         Self {
+            mark: match offsets.is_empty() {
+                true => Mark::of_empty(&header, stamp),
+                false => Mark::of_chunks(&header, trailer.len() as u64, list),
+            },
             frame_len: u64::from_be_bytes(be(&header, FRAME_LEN)),
             nbytes: i64::from_be_bytes(be(&header, NBYTES)),
             cbytes: match offsets.is_empty() {
@@ -310,25 +398,15 @@ impl Version {
             offsets,
             by_place: by_place.into(),
             index_len,
-            list_len: list.len() as u64,
-            tail_hash,
-            list_hash: hash_of_list(list),
+            list_end: end_of_list(list),
+            tail_hash: 0,
+            stamp,
             is_lost: AtomicBool::new(false),
         }
     }
 
     pub(super) fn mark(&self) -> Mark {
-        let hash = (self.list_len > 0).then_some(self.list_hash);
-        Mark::new(&self.header, self.trailer.len(), hash)
-    }
-
-    /// Whether the [`Self::mark`] is in `file`.
-    fn is_marked_in(&self, file: &File, base: u64) -> bool {
-        let end = self.frame_len() - self.trailer.len() as u64;
-        let list = (self.list_len > 0).then(|| (end - 8, self.list_hash));
-        is_at(&self.header, list, |buf, pos| {
-            read_file_at(file, buf, base + pos)
-        })
+        self.mark.clone()
     }
 
     /// Read the frame at `base`, while other processes may change it.
@@ -341,7 +419,8 @@ impl Version {
             // It belongs together if the header is still the same afterwards. The parts of
             // the version before the present one are never overwritten by us.
             if let Ok((version, _)) = &result {
-                if read_part(store, base, version.header.len() as u64)? == version.header {
+                let header = read_part(store, base, version.header.len() as u64)?;
+                if header == version.header && version.has_stamp(store, base)? != Some(false) {
                     return result;
                 }
             } else if attempt == 3 {
@@ -387,7 +466,7 @@ impl Version {
         if header[FLAGS] & 0x0f > BLOSC2_VERSION_FRAME_FORMAT || header[26] != 0 {
             return Err(corrupt("not a contiguous frame of a known version"));
         }
-        header.extend(read_part(
+        header.extend(read_dense(
             store,
             base + HEADER_MIN as u64,
             header_len - HEADER_MIN as u64,
@@ -423,13 +502,12 @@ impl Version {
 
         if nbytes == 0 {
             // C has the trailer here whatever `cbytes` says.
-            let trailer = read_part(store, base + header_len, trailer_len)?;
+            let trailer = read_dense(store, base + header_len, trailer_len)?;
             if trailer[0] != 0x94 {
                 return Err(corrupt("no data, but no trailer behind the header"));
             }
-            let hash = hash_of_parts(&[&[], &[], &trailer]);
-            let mut version = Self::new(header, trailer, vec![], vec![], 0, &[], hash);
-            version.frame_len = frame_len;
+            let stamp = marker_at(store, base, frame_len, size)?.map(|marker| marker.stamp);
+            let version = Self::new(header, trailer, vec![], vec![], 0, &[], stamp);
             return Ok((version, None));
         }
 
@@ -440,7 +518,7 @@ impl Version {
             .and_then(|end| end.checked_sub(cbytes))
             .filter(|&len| len >= BLOSC_MIN_HEADER_LENGTH as u64 && len <= i32::MAX as u64)
             .ok_or_else(|| corrupt("no room for the index"))?;
-        let trailer = read_part(store, base + frame_len - trailer_len, trailer_len)?;
+        let trailer = read_dense(store, base + frame_len - trailer_len, trailer_len)?;
         if trailer[0] != 0x94 {
             return Err(corrupt("invalid trailer"));
         }
@@ -453,8 +531,9 @@ impl Version {
         }
         let index_len = index_len as u64;
         let rest = BLOSC_MIN_HEADER_LENGTH as u64;
-        index.extend(read_part(store, index_pos + rest, index_len - rest)?);
-        let most_stored = usize::try_from(cbytes / rest).unwrap_or(usize::MAX);
+        index.extend(read_dense(store, index_pos + rest, index_len - rest)?);
+        let most_stored = (cbytes / rest).min(index_len.saturating_mul(MAX_INDEX_RATIO));
+        let most_stored = usize::try_from(most_stored).unwrap_or(usize::MAX);
         let raw = frame::decompress_offsets(&index, most_stored).map_err(FrameError::Corrupt)?;
         if raw.len() % 8 != 0 {
             return Err(corrupt("invalid index"));
@@ -492,7 +571,18 @@ impl Version {
             &index,
             offsets.len(),
         )?;
-        let hash = hash_of_parts(&[&index, &stored, &trailer]);
+        let list_end = end_of_list(&stored);
+        let tail_hash = match list {
+            Some(_) => 0,
+            None => hash_of_parts(&[&index, &trailer]),
+        };
+        // Nothing but the index if C wrote it.
+        let end = read_part(
+            store,
+            base + frame_len - trailer_len - MARK_END as u64,
+            MARK_END as u64,
+        )?;
+        let mark = Mark::of_chunks(&header, trailer_len, &end);
         let version = Self {
             header,
             trailer,
@@ -503,9 +593,10 @@ impl Version {
             offsets,
             by_place: OnceLock::new(),
             index_len,
-            list_len: stored.len() as u64,
-            tail_hash: hash,
-            list_hash: hash_of_list(&stored),
+            mark,
+            tail_hash,
+            stamp: list.as_ref().map(|_| be(&list_end, LIST_STAMP)),
+            list_end,
             is_lost: AtomicBool::new(false),
         };
         Ok((version, list))
@@ -534,9 +625,9 @@ impl Version {
         if !is_possible {
             return none;
         }
-        let mut stored = read_part(store, pos, pairs_len)?;
-        let hash = list_hash(cbytes, header_len, index, &stored, &end[8..24]);
-        if hash.to_le_bytes() != end[24..] {
+        let mut stored = read_dense(store, pos, pairs_len)?;
+        let hash = list_hash(cbytes, header_len, index, &stored, &end[8..40]);
+        if hash.to_le_bytes() != end[40..] {
             return none;
         }
         let list = StoredList {
@@ -551,28 +642,91 @@ impl Version {
         Ok((Some(list), stored))
     }
 
+    /// Where the stamp is, counted from the start of the frame. The rest of a version with
+    /// a stamp is as it was if this is there, and the header.
+    pub(in crate::schunk) fn stamp_at(&self) -> Option<(u64, Stamp)> {
+        let at = match self.offsets.is_empty() {
+            true => self.frame_len + MARKER_STAMP as u64,
+            false => self.list_end_at() + LIST_STAMP as u64,
+        };
+        self.stamp.map(|stamp| (at, stamp))
+    }
+
+    /// Whether both were the same state of one file.
+    pub(super) fn is_same(&self, other: &Self) -> bool {
+        self.stamp == other.stamp && self.header == other.header && self.trailer == other.trailer
+    }
+
+    pub(super) fn has_chunks(&self) -> bool {
+        !self.offsets.is_empty()
+    }
+
+    fn list_end_at(&self) -> u64 {
+        self.frame_len - self.trailer.len() as u64 - LIST_END as u64
+    }
+
+    /// `None` if there is none to look for.
+    fn has_stamp<S: Storage>(&self, store: &S, base: u64) -> Result<Option<bool>, FrameError> {
+        let Some((at, stamp)) = self.stamp_at() else {
+            return Ok(None);
+        };
+        let is_long = store.size()? >= base + at + stamp.len() as u64;
+        let is_there = is_long && read_part(store, base + at, stamp.len() as u64)? == stamp;
+        Ok(Some(is_there))
+    }
+
+    /// Length of the file if the frame starts it and nothing else is in there.
+    pub(super) fn file_len(&self) -> u64 {
+        match self.offsets.is_empty() && self.stamp.is_some() {
+            true => self.frame_len + MARKER,
+            false => self.frame_len,
+        }
+    }
+
     /// Whether the file still has this version. Edits can leave the header as it is, for
     /// example when C only changes the order.
-    pub(super) fn is_in<S: Storage>(&self, store: &S, base: u64) -> Result<bool, FrameError> {
-        if store.size()? < base + self.frame_len {
-            return Ok(false);
+    pub(super) fn presence_in<S: Storage>(
+        &self,
+        store: &S,
+        base: u64,
+    ) -> Result<Presence, FrameError> {
+        if store.size()? < base + self.frame_len
+            || read_part(store, base, self.header.len() as u64)? != self.header
+        {
+            return Ok(Presence::No);
         }
-        if read_part(store, base, self.header.len() as u64)? != self.header {
-            return Ok(false);
-        }
-        let start = base + self.header.len() as u64;
         let trailer_len = self.trailer.len() as u64;
-        let (index, list, trailer) = if self.offsets.is_empty() {
-            (vec![], vec![], read_part(store, start, trailer_len)?)
-        } else {
-            let index = start + self.cbytes;
-            (
-                read_part(store, index, self.index_len)?,
-                read_part(store, index + self.index_len, self.list_len)?,
-                read_part(store, base + self.frame_len - trailer_len, trailer_len)?,
-            )
+        let trailer_at = match self.offsets.is_empty() {
+            true => base + self.header.len() as u64,
+            false => base + self.frame_len - trailer_len,
         };
-        Ok(hash_of_parts(&[&index, &list, &trailer]) == self.tail_hash)
+        if self.offsets.is_empty() {
+            let is_same = read_part(store, trailer_at, trailer_len)? == self.trailer;
+            return Ok(match self.has_stamp(store, base)? {
+                _ if !is_same => Presence::No,
+                Some(true) => Presence::Sure,
+                _ => Presence::Likely,
+            });
+        }
+        if self.stamp.is_some() {
+            let end = read_part(
+                store,
+                base + self.list_end_at(),
+                LIST_END as u64 + trailer_len,
+            )?;
+            let (list_end, trailer) = end.split_at(LIST_END);
+            return Ok(match list_end == self.list_end && trailer == self.trailer {
+                true => Presence::Sure,
+                false => Presence::No,
+            });
+        }
+        let index_at = base + self.header.len() as u64 + self.cbytes;
+        let index = read_part(store, index_at, self.index_len)?;
+        let trailer = read_part(store, trailer_at, trailer_len)?;
+        Ok(match hash_of_parts(&[&index, &trailer]) == self.tail_hash {
+            true => Presence::Likely,
+            false => Presence::No,
+        })
     }
 
     pub(super) fn by_place(&self) -> &[u64] {
@@ -761,14 +915,14 @@ impl VersionPin {
     /// `base`, are those of the version. Every change by this process is fine, but after one
     /// by somebody else nobody knows.
     pub fn is_intact(&self, file: &File, base: u64) -> bool {
-        if self.version.is_marked_in(file, base) {
+        if self.version.mark.is_in_file(file, base) {
             return true;
         }
         // Nobody in this process changes the header now.
         let state = super::lock(&self.shared.state);
         let is_present = state
             .as_ref()
-            .is_some_and(|state| state.version.is_marked_in(file, base));
+            .is_some_and(|state| state.version.mark.is_in_file(file, base));
         is_present && !self.version.is_lost.load(Ordering::SeqCst)
     }
 }

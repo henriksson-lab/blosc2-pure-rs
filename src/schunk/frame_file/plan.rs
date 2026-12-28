@@ -314,7 +314,11 @@ impl<'a> Plan<'a> {
             0 => 0,
             _ => old.nbytes,
         };
-        let added: i64 = sizes.iter().sum();
+        let too_large = || FrameError::Invalid("too much data for a frame");
+        let total = sizes
+            .iter()
+            .try_fold(0i64, |sum, &size| sum.checked_add(size));
+        let added = total.ok_or_else(too_large)?;
         let (chunksize_after, nbytes) = match (part.target, regular) {
             (Some((header, _)), _) => (
                 i64::from(i32::from_be_bytes(be(header, CHUNKSIZE))),
@@ -322,7 +326,12 @@ impl<'a> Plan<'a> {
             ),
             (None, Some(sizes)) => sizes,
             (None, None) if count_after == 0 => (i64::from(old.chunksize), 0),
-            (None, None) => (0, old_total - removed_size + added),
+            (None, None) => (
+                0,
+                (old_total - removed_size)
+                    .checked_add(added)
+                    .ok_or_else(too_large)?,
+            ),
         };
         if part.target.is_some() && nbytes == 0 {
             // There can be chunks without data, but C takes the frame for an empty one.
@@ -405,6 +414,40 @@ impl<'a> Plan<'a> {
             plan.header[FLAGS] = flags;
         }
         Ok(plan)
+    }
+
+    /// Whether chunks in `replaced` can be switched one after another, that is, whether all
+    /// frames in between are as good as `self`, which is what `old` becomes in the end.
+    pub fn can_be_split<S: Storage>(
+        &self,
+        store: &S,
+        base: u64,
+        old: &Version,
+        replaced: &[(usize, Cow<'_, [u8]>)],
+    ) -> Result<bool, FrameError> {
+        if self.header.len() != old.header.len() {
+            return Ok(false);
+        }
+        let first = old.offsets.iter().find(|&&offset| is_stored(offset));
+        let has_vlblocks = match first {
+            Some(&offset) if old.header[FLAGS] & FRAME_VL_BLOCKS != 0 => {
+                old.header_at(store, base, offset)?.vl_blocks()
+            }
+            _ => false,
+        };
+        let chunksize = i64::from(old.chunksize.max(0));
+        let last_size = old.nbytes - (old.offsets.len() as i64 - 1) * chunksize;
+        for (idx, chunk) in replaced {
+            let old_size = match idx + 1 == old.offsets.len() {
+                true => last_size,
+                false => chunksize,
+            };
+            let (size, is_vlblocks) = check_new_chunk(chunk)?;
+            if is_vlblocks != has_vlblocks || (chunksize > 0 && size != old_size) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn set_metadata(&mut self, edit: &MetadataEdit) -> Result<(), FrameError> {

@@ -1,5 +1,6 @@
 //! [`FrameFile`] as what keeps the chunks of a super-chunk.
 
+use super::version::Presence;
 use super::{lock, DiskFile, Edit, FileLock, FrameError, FrameFile, Snapshot};
 use crate::constants::*;
 use crate::header::ChunkHeader;
@@ -21,6 +22,7 @@ impl From<FrameError> for StoreError {
             FrameError::Changed => Self::Changed,
             FrameError::NoRoom => Self::NoRoom,
             FrameError::Unknown(err) | FrameError::NotSynced(err) => Self::Io(err),
+            FrameError::Unfinished { error, .. } => (*error).into(),
             err => Self::Io(invalid(err.to_string())),
         }
     }
@@ -122,7 +124,11 @@ impl Snapshot<DiskFile> {
     /// Whether the file is in its place and has this version.
     pub(in crate::schunk) fn is_present(&self) -> bool {
         use super::Storage;
-        self.store.is_current() && self.version.is_in(&*self.store, self.base).unwrap_or(false)
+        self.store.is_current()
+            && !matches!(
+                self.version.presence_in(&*self.store, self.base),
+                Ok(Presence::No) | Err(_)
+            )
     }
 
     /// Keep other processes that ask for the lock from changing the file.
@@ -141,7 +147,7 @@ impl Snapshot<DiskFile> {
 
     /// Whether [`FrameFile`] was the last to change the frame.
     pub(in crate::schunk) fn has_free_list(&self) -> bool {
-        self.version.list_len > 0
+        self.version.stamp.is_some()
     }
 }
 

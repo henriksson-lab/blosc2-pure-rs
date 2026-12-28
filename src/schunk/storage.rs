@@ -447,6 +447,11 @@ impl ContiguousFrameStagingFile {
         ))
     }
 
+    #[cfg(unix)]
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Put the file in place. Returns its identity, which renaming does not change.
     pub(super) fn publish(mut self, target: &Path) -> std::io::Result<Option<FileIdentity>> {
         let metadata = std::fs::metadata(&self.path)?;
