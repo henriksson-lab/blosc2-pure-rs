@@ -10,6 +10,7 @@ use blosc2_pure_rs::compress::{
     vlcompress, CContext, CParams, DContext, DParams, PrefilterParams,
 };
 use blosc2_pure_rs::constants::*;
+use blosc2_pure_rs::schunk::Schunk;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 fn noise(len: usize) -> Vec<u8> {
@@ -436,6 +437,42 @@ fn reused_contexts_give_the_same_chunks() {
                 assert!(context.compress(&first).unwrap() == expected);
                 assert!(decompress_with_threads(&expected, 1).unwrap() == first);
             }
+        }
+    }
+}
+
+/// From test_schunk_large_typesize.c: such chunks have a typesize of 1 in the header.
+#[test]
+fn schunk_items_larger_than_a_header_typesize() {
+    const NITEMS: usize = 500;
+    for typesize in [255usize, 256, 1000] {
+        for clevel in [0, 5] {
+            let cparams = CParams {
+                typesize: typesize as i32,
+                clevel,
+                ..Default::default()
+            };
+            let mut schunk = Schunk::new(cparams, DParams::default());
+            let mut data: Vec<u8> = (0..2 * NITEMS * typesize)
+                .map(|i| (i % 251) as u8)
+                .collect();
+            for part in data.chunks(NITEMS * typesize) {
+                schunk.append_buffer(part).unwrap();
+            }
+            for (start, stop) in [(0, 1), (17, 18), (498, 503), (0, 2 * NITEMS)] {
+                let items = schunk.get_slice_items(start, stop).unwrap();
+                assert!(items == data[start * typesize..stop * typesize]);
+            }
+            let coords = [999, 3, 500, 3];
+            let expected: Vec<u8> = coords
+                .iter()
+                .flat_map(|&i| data[i as usize * typesize..][..typesize].to_vec())
+                .collect();
+            assert!(schunk.get_sparse_items(&coords).unwrap() == expected);
+            let new = vec![7; 5 * typesize];
+            schunk.set_slice_items(498, 503, &new).unwrap();
+            data[498 * typesize..503 * typesize].copy_from_slice(&new);
+            assert!(schunk.get_slice_items(0, 2 * NITEMS).unwrap() == data);
         }
     }
 }
