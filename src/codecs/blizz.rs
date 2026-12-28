@@ -185,26 +185,37 @@ fn skip_bitshuffle_with<const TYPESIZE: usize>(
     !blosclz::probe_passes(&sample[..TAIL], i32::from(clevel), state)
 }
 
-/// Whether enough of the byte deltas are zero, from a sample of every plane.
-fn suits_delta(src: &[u8], planes: usize, clevel: u8) -> bool {
+/// Whether enough of the byte deltas are zero, from a sample of every plane. `src` is not
+/// shuffled yet.
+fn suits_delta(src: &[u8], typesize: usize, clevel: u8) -> bool {
     let budget = match clevel {
         0..=3 => 256,
         4..=5 => 512,
         _ => 1024,
     };
-    let stride = src.len() / planes;
-    let sample = src.len().min(budget) / planes;
+    let sample = src.len().min(budget) / typesize;
     if sample < 2 {
         return false;
     }
-    let zeros: usize = (0..planes)
-        .map(|plane| {
-            let plane = &src[plane * stride..][..sample];
-            let pairs = plane.iter().zip(&plane[1..]);
-            usize::from(plane[0] == 0) + pairs.filter(|(a, b)| a == b).count()
-        })
-        .sum();
-    zeros * 8 >= sample * planes
+    // Two items fit in the budget.
+    let mut previous = &[0; 512][..typesize];
+    let mut zeros = 0;
+    for item in src.chunks_exact(typesize).take(sample) {
+        zeros += item.iter().zip(previous).filter(|(a, b)| a == b).count();
+        previous = item;
+    }
+    zeros * 8 >= sample * typesize
+}
+
+/// Shuffle `src` and store the byte deltas of that in `deltas`. Returns whether `shuffled`
+/// has the shuffled bytes then.
+fn shuffle_to_deltas(typesize: usize, src: &[u8], shuffled: &mut [u8], deltas: &mut [u8]) -> bool {
+    if filters::shuffle_bytedelta(typesize, src, deltas) {
+        return false;
+    }
+    filters::shuffle(typesize, src, shuffled);
+    filters::bytedelta_forward(typesize, shuffled, deltas);
+    true
 }
 
 /// Counts from four windows of 64 bytes, so that one run does not decide for a whole plane.
@@ -881,12 +892,12 @@ fn compress_in(
         && prefers_direct_planes(src, typesize)
         && skip_bitshuffle(src, typesize, 1, state)
     {
-        filters::shuffle(typesize, src, shuffled);
-        let delta = suits_delta(shuffled, typesize, clevel);
+        let delta = suits_delta(src, typesize, clevel);
         let (bytes, scratch) = if delta {
-            filters::bytedelta_forward(typesize, shuffled, deltas);
+            shuffle_to_deltas(typesize, src, shuffled, deltas);
             (deltas, shuffled)
         } else {
+            filters::shuffle(typesize, src, shuffled);
             (shuffled, deltas)
         };
         let n = pack_planes(bytes, typesize, &mut dest[1..], state, scratch);
@@ -899,24 +910,19 @@ fn compress_in(
 
     let shuffled = &mut workspace.shuffled[..len];
     let deltas = &mut workspace.deltas[..len];
+    let mut delta = layout != BLOSC_BITSHUFFLE && suits_delta(src, typesize, clevel);
+    let mut is_shuffled = true;
     match layout {
+        BLOSC_SHUFFLE if delta => {
+            is_shuffled = shuffle_to_deltas(typesize, src, shuffled, deltas);
+        }
         BLOSC_SHUFFLE => filters::shuffle(typesize, src, shuffled),
         BLOSC_BITSHUFFLE => {
             filters::bitshuffle_with_scratch(typesize, src, shuffled, Some(deltas));
         }
+        _ if delta => filters::bytedelta_forward(typesize, src, deltas),
         _ => {}
     }
-    // Which buffer has the bytes to encode: `deltas` with `delta`, else `transposed`.
-    let transposed: &[u8] = if layout == BLOSC_NOSHUFFLE {
-        src
-    } else {
-        shuffled
-    };
-    let mut delta = layout != BLOSC_BITSHUFFLE && suits_delta(transposed, typesize, clevel);
-    if delta {
-        filters::bytedelta_forward(typesize, transposed, deltas);
-    }
-    let filtered = if delta { &*deltas } else { transposed };
 
     // Sparse data can do without the LZ pass, if the layout it needs is there already.
     let sampled = clevel >= 5
@@ -933,9 +939,13 @@ fn compress_in(
     };
     if sparse && (if sparse_delta { delta } else { typesize > 1 }) {
         let (bytes, tag) = if sparse_delta {
-            (filtered, tag(MODE_LZ, layout, true))
+            (&*deltas, tag(MODE_LZ, layout, true))
         } else {
-            (transposed, BLOSC_SHUFFLE)
+            if !is_shuffled {
+                filters::shuffle(typesize, src, shuffled);
+                is_shuffled = true;
+            }
+            (&*shuffled, BLOSC_SHUFFLE)
         };
         let n = try_separated(trial, state, bytes, dest, cap - 1, tag, true);
         if n > 0 {
@@ -943,6 +953,13 @@ fn compress_in(
         }
     }
 
+    let filtered = if delta {
+        &*deltas
+    } else if layout == BLOSC_NOSHUFFLE {
+        src
+    } else {
+        &*shuffled
+    };
     // `best` is the size of the payload in `dest`. Later attempts have to be smaller.
     let n = blosclz::compress_extended(i32::from(inner), filtered, &mut dest[1..], state);
     let mut best = n.max(0) as usize;
@@ -995,7 +1012,8 @@ fn compress_in(
 
     let shuffled = &mut workspace.shuffled[..len];
     let deltas = &mut workspace.deltas[..len];
-    if layout == BLOSC_BITSHUFFLE && typesize > 1 {
+    let needs_shuffled = layout == BLOSC_BITSHUFFLE || (sparse && !sparse_delta && !is_shuffled);
+    if needs_shuffled && typesize > 1 {
         filters::shuffle(typesize, src, shuffled);
     }
     if sparse {
@@ -1027,7 +1045,7 @@ fn compress_in(
                 BLOSC_SHUFFLE
             };
             let bytes = if typesize == 1 { src } else { &*shuffled };
-            delta = suits_delta(bytes, typesize, 9);
+            delta = suits_delta(src, typesize, 9);
             if delta {
                 filters::bytedelta_forward(typesize, bytes, deltas);
             }
@@ -1164,11 +1182,16 @@ fn decompress_in(
         return Some(());
     }
     if delta {
-        decode_payload(tag, src, dest, typesize, shuffled)?;
-        filters::bytedelta_backward(typesize, dest, shuffled);
-    } else {
         decode_payload(tag, src, shuffled, typesize, dest)?;
+        if filters::unshuffle_bytedelta(typesize, shuffled, dest) {
+            return Some(());
+        }
+        let deltas = grown(&mut workspace.deltas, dest.len());
+        filters::bytedelta_backward(typesize, shuffled, deltas);
+        filters::unshuffle(typesize, deltas, dest);
+        return Some(());
     }
+    decode_payload(tag, src, shuffled, typesize, dest)?;
     if layout == BLOSC_BITSHUFFLE {
         let scratch = grown(&mut workspace.deltas, dest.len());
         filters::bitunshuffle_with_scratch(typesize, shuffled, dest, Some(scratch));
