@@ -34,7 +34,7 @@ fn the_environment_does_not_change_the_index() {
     // In a file, where the changes are made in place.
     let mut schunk = Schunk::open(&path).unwrap();
     let chunk = schunk.chunk(1).unwrap().to_vec();
-    schunk.replace_compressed_chunk(1, &chunk).unwrap();
+    schunk.update_chunk(1, &chunk).unwrap();
     schunk
         .reorder_chunks(&(0..NCHUNKS as i64).rev().collect::<Vec<_>>())
         .unwrap();

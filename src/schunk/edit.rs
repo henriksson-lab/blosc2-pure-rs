@@ -533,7 +533,7 @@ impl Schunk {
     ///
     /// The chunk is stored byte-for-byte after validating its Blosc header and
     /// regular/VL-block consistency with the existing super-chunk.
-    pub fn replace_compressed_chunk(&mut self, nchunk: i64, chunk: &[u8]) -> Result<i64, Error> {
+    pub fn update_chunk(&mut self, nchunk: i64, chunk: &[u8]) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         let (idx, cbytes) = self.check_replacement(nchunk, chunk)?;
         self.replace_one_chunk(idx, chunk[..cbytes].to_vec().into())
@@ -551,7 +551,7 @@ impl Schunk {
 
     /// Replace a chunk with an already-compressed chunk, transferring ownership
     /// of the supplied allocation after validation.
-    pub fn replace_compressed_chunk_owned(
+    pub fn update_compressed_chunk_owned(
         &mut self,
         nchunk: i64,
         chunk: impl Into<ChunkBytes>,
@@ -567,17 +567,16 @@ impl Schunk {
     /// This safe slice adapter cannot take ownership of `chunk`, so `copy=false`
     /// stores an owned copy to preserve C API success semantics without tying
     /// schunk storage to borrowed memory.
-    /// Use [`Schunk::replace_compressed_chunk_owned`] or
+    /// Use [`Schunk::update_compressed_chunk_owned`] or
     /// [`blosc2_schunk_update_chunk_owned`] when ownership transfer is required.
-    pub fn update_compressed_chunk_c(&mut self, nchunk: i64, chunk: &[u8], copy: bool) -> i64 {
+    pub fn update_chunk_c(&mut self, nchunk: i64, chunk: &[u8], copy: bool) -> i64 {
         let _ = copy;
-        self.replace_compressed_chunk(nchunk, chunk)
-            .unwrap_or_else(|err| {
-                i64::from(schunk_chunk_mutation_error_code(
-                    err,
-                    BLOSC2_ERROR_CHUNK_UPDATE,
-                ))
-            })
+        self.update_chunk(nchunk, chunk).unwrap_or_else(|err| {
+            i64::from(schunk_chunk_mutation_error_code(
+                err,
+                BLOSC2_ERROR_CHUNK_UPDATE,
+            ))
+        })
     }
 
     /// Overwrite a byte slice spanning one or more chunks.
@@ -1069,7 +1068,7 @@ mod tests {
             },
         )
         .unwrap();
-        schunk.replace_compressed_chunk(0, &zstd_first).unwrap();
+        schunk.update_chunk(0, &zstd_first).unwrap();
 
         let raw_copied = schunk
             .copy_schunk_with_params(src_cparams.clone(), DParams::default())
@@ -1638,7 +1637,7 @@ mod tests {
         );
         assert_eq!(schunk.append_chunk(&chunk), Ok(1));
         assert_eq!(schunk.insert_chunk(0, &chunk), Ok(2));
-        assert_eq!(schunk.replace_compressed_chunk(1, &chunk), Ok(2));
+        assert_eq!(schunk.update_chunk(1, &chunk), Ok(2));
         assert_eq!(schunk.decompress_chunk(0).unwrap(), vec![0u8; 16]);
         assert_eq!(schunk.decompress_chunk(1).unwrap(), vec![0u8; 16]);
     }
@@ -1661,10 +1660,7 @@ mod tests {
         let replacement = compress::compress_chunk(b"replacement", &CParams::default()).unwrap();
         let mut replacement_with_tail = replacement.clone();
         replacement_with_tail.extend_from_slice(b"ignored replacement tail");
-        assert_eq!(
-            schunk.replace_compressed_chunk(1, &replacement_with_tail),
-            Ok(2)
-        );
+        assert_eq!(schunk.update_chunk(1, &replacement_with_tail), Ok(2));
         assert_eq!(schunk.chunk(1).unwrap(), replacement.as_slice());
         assert_eq!(schunk.decompress_chunk(1).unwrap(), b"replacement");
     }
@@ -1680,7 +1676,7 @@ mod tests {
         assert!(schunk.insert_chunk(0, &invalid_chunk).is_err());
 
         schunk.append_chunk(&valid_chunk).unwrap();
-        assert!(schunk.replace_compressed_chunk(0, &invalid_chunk).is_err());
+        assert!(schunk.update_chunk(0, &invalid_chunk).is_err());
     }
 
     #[test]
@@ -1895,7 +1891,7 @@ mod tests {
             let blocks = &vl_blocks(&data)[..];
             let buffers = [&data[..]; 3];
             let change = |schunk: &mut Schunk, name: &str| match name {
-                "replace" => schunk.replace_compressed_chunk(20, chunk),
+                "replace" => schunk.update_chunk(20, chunk),
                 "insert" => schunk.insert_chunk(20, chunk),
                 "delete" => schunk.delete_chunk(20),
                 "delete last" => schunk.delete_chunk(last as i64),

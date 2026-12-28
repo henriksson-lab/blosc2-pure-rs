@@ -157,9 +157,7 @@ fn run_seed(seed: u64, dir: &Path) {
                 let data = &model[idx];
                 match rng.below(2) {
                     0 => schunk.update_buffer(idx as i64, data).unwrap(),
-                    _ => schunk
-                        .replace_compressed_chunk(idx as i64, &compressed(data))
-                        .unwrap(),
+                    _ => schunk.update_chunk(idx as i64, &compressed(data)).unwrap(),
                 };
             }
             3 if nchunks > 0 => {
@@ -419,7 +417,7 @@ fn changed_chunks_from_an_owned_frame_are_kept() {
         expected[idx] = noise(9);
         let mut schunk = open();
         let chunk = compressed(&expected[idx]);
-        schunk.replace_compressed_chunk(idx as i64, &chunk).unwrap();
+        schunk.update_chunk(idx as i64, &chunk).unwrap();
         assert_eq!(chunks_of(&schunk), expected);
         assert!(!is_same_frame(&schunk));
         let other = (idx + 1) % model.len();

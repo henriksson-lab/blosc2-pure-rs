@@ -146,7 +146,7 @@ Compared with `372328d`. There is no compatibility layer.
 | `blosc2_schunk_get_chunk_ref` | `blosc2_schunk_get_chunk`, which gives `ChunkBytes` |
 | `to_contiguous_frame()`, `chunk_offsets()`, `b2nd_to_cframe`, `blosc2_schunk_to_buffer_vec` | the same, but they return a `Result`, since reading a chunk can fail |
 | `blosc2_schunk_get_slice_nchunks`, `blosc2_get_slice_nchunks`, `b2nd_get_slice_nchunks` | the same, with an `i64` as the first value |
-| `append_`, `insert_` and `replace_compressed_chunk_owned(Vec<u8>)` | also take `ChunkBytes`. A plain `vec.into()` as the argument no longer compiles |
+| `append_`, `insert_` and `update_compressed_chunk_owned(Vec<u8>)` | also take `ChunkBytes`. A plain `vec.into()` as the argument no longer compiles |
 | `CParams` | new field `prefilter_full_write`. Use `..Default::default()` |
 | `BLOSC2_MAX_DIM` (8) | `B2ND_MAX_DIM` (16) |
 | `BLOSC_LAST_CODEC` was 6 | 7, because Blizz is codec 6 |

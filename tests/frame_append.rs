@@ -967,14 +967,14 @@ fn bytes_after_a_chunk_are_not_saved() {
                 [&chunk[..], &[9; 13]].concat()
             };
             let chunk = longer(&schunk);
-            schunk.replace_compressed_chunk(idx, &chunk).unwrap();
+            schunk.update_chunk(idx, &chunk).unwrap();
             for seed in 6..8 {
                 chunks.push(noise(seed, CHUNK));
                 schunk.append_buffer(chunks.last().unwrap()).unwrap();
                 check(&schunk, &path, 0, &chunks);
             }
             let chunk = longer(&schunk);
-            schunk.replace_compressed_chunk_owned(idx, chunk).unwrap();
+            schunk.update_compressed_chunk_owned(idx, chunk).unwrap();
             assert!(schunk.delete_chunk(3).unwrap() > 0);
             chunks.remove(3);
             check(&schunk, &path, 0, &chunks);

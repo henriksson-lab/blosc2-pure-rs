@@ -405,7 +405,7 @@ pub fn blosc2_schunk_append_buffer_c(schunk: &mut Schunk, data: &[u8], nbytes: i
     blosc2_schunk_append_buffer(schunk, data)
 }
 
-/// C-name adapter for [`Schunk::update_compressed_chunk_c`].
+/// C-name adapter for [`Schunk::update_chunk_c`].
 ///
 /// A borrowed Rust slice cannot transfer ownership, so `copy=false` is modeled
 /// by storing an owned copy. Use [`blosc2_schunk_update_chunk_owned`] for the
@@ -416,10 +416,10 @@ pub fn blosc2_schunk_update_chunk(
     chunk: &[u8],
     copy: bool,
 ) -> i64 {
-    schunk.update_compressed_chunk_c(nchunk, chunk, copy)
+    schunk.update_chunk_c(nchunk, chunk, copy)
 }
 
-/// C-name owned-transfer adapter for [`Schunk::replace_compressed_chunk_owned`].
+/// C-name owned-transfer adapter for [`Schunk::update_compressed_chunk_owned`].
 ///
 /// This is the Rust API that models C `copy=false` ownership transfer. The
 /// borrowed-slice [`blosc2_schunk_update_chunk`] adapter copies for
@@ -427,7 +427,7 @@ pub fn blosc2_schunk_update_chunk(
 /// schunk/free path.
 pub fn blosc2_schunk_update_chunk_owned(schunk: &mut Schunk, nchunk: i64, chunk: Vec<u8>) -> i64 {
     schunk
-        .replace_compressed_chunk_owned(nchunk, chunk)
+        .update_compressed_chunk_owned(nchunk, chunk)
         .unwrap_or_else(|err| {
             i64::from(schunk_chunk_mutation_error_code(
                 err,
@@ -436,7 +436,7 @@ pub fn blosc2_schunk_update_chunk_owned(schunk: &mut Schunk, nchunk: i64, chunk:
         })
 }
 
-/// C-style explicit-size adapter for [`Schunk::update_compressed_chunk_c`].
+/// C-style explicit-size adapter for [`Schunk::update_chunk_c`].
 pub fn blosc2_schunk_update_chunk_c(
     schunk: &mut Schunk,
     nchunk: i64,

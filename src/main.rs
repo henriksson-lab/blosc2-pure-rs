@@ -852,7 +852,7 @@ mod tests {
         let mut damaged = schunk.chunk(1).unwrap().into_vec();
         let start = i32::from_le_bytes(damaged[32..36].try_into().unwrap()) as usize;
         damaged[start..start + 4].copy_from_slice(&i32::MAX.to_le_bytes());
-        schunk.replace_compressed_chunk(1, &damaged).unwrap();
+        schunk.update_chunk(1, &damaged).unwrap();
         std::fs::write(&output, b"old destination").unwrap();
 
         let err = write_decompressed_chunks_direct(&schunk, &output).unwrap_err();

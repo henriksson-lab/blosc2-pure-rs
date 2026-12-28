@@ -393,7 +393,7 @@ The scheme of `372328d` stays: new files with new IDs, index replaced by rename,
 ### Order of steps, each with all tests green
 1. **Split `schunk.rs`** (22,079 lines) into modules: chunks, frame format, contiguous file, sparse directory, lazy reading, C-style functions, tests. Only moves.
 2. **One way to read:** `chunk(idx)`, `chunk_header(idx)`, `nchunks()`. Replace the reading uses of `.chunks`. The field stays.
-3. **Make the field private.** Tests that edit it directly use `replace_compressed_chunk` or a `cfg(test)` helper. Remove the code that
+3. **Make the field private.** Tests that edit it directly use `update_chunk` or a `cfg(test)` helper. Remove the code that
    looks for direct edits, and the tests of that code.
 4. **`Arc` table for all**, also without views. `chunks_from_table` and its copies go away.
 5. **`ChunkEdit` and one `apply()`** for all changes, with totals by differences. Files are still written the old way behind it.

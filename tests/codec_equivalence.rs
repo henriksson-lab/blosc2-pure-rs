@@ -726,7 +726,7 @@ fn test_zfp_b2nd_padded_edge_blocks_from_c_decode() {
         // Only decoding is compared: in precision mode the encoders can differ in the
         // last bit of a value for this data.
         for (idx, chunk) in c_chunks.iter().enumerate() {
-            let replaced = array.schunk.replace_compressed_chunk(idx as i64, chunk);
+            let replaced = array.schunk.update_chunk(idx as i64, chunk);
             assert_eq!(replaced, Ok(4));
         }
         assert_eq!(

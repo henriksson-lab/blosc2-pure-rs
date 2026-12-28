@@ -1780,7 +1780,7 @@ mod tests {
             assert_unchanged_after_failure(&schunk, &expected);
 
             let (mut schunk, expected) = make_schunk();
-            assert!(schunk.replace_compressed_chunk(0, &raw_chunk).is_err());
+            assert!(schunk.update_chunk(0, &raw_chunk).is_err());
             assert_unchanged_after_failure(&schunk, &expected);
 
             let (mut schunk, expected) = make_schunk();
@@ -2083,7 +2083,7 @@ mod tests {
         let changes: [fn(&mut Schunk); 3] = [
             |_| {},
             |s| {
-                s.replace_compressed_chunk(2, &s.chunk(0).unwrap()).unwrap();
+                s.update_chunk(2, &s.chunk(0).unwrap()).unwrap();
             },
             |s| {
                 s.append_chunk(&s.chunk(0).unwrap()).unwrap();

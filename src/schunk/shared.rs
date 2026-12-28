@@ -669,7 +669,7 @@ mod tests {
         assert_eq!(schunk.decompress_chunk(0).unwrap(), vec![9, 9]);
 
         let chunk = compress::compress_chunk(&[7, 7], &cparams).unwrap();
-        schunk.replace_compressed_chunk(1, &chunk).unwrap();
+        schunk.update_chunk(1, &chunk).unwrap();
         assert_eq!(sibling.decompress_chunk(1).unwrap(), vec![7, 7]);
         sibling.update_buffer(1, &[6, 6]).unwrap();
         assert_eq!(schunk.decompress_chunk(1).unwrap(), vec![6, 6]);

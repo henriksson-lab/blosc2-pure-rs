@@ -1358,10 +1358,7 @@ mod tests {
             |schunk| {
                 let mut other = schunk_with_typesize(1);
                 other.append_buffer(&mixed_data(400)).unwrap();
-                assert_eq!(
-                    schunk.update_compressed_chunk_c(1, &other.stored_chunks()[0], true),
-                    4
-                );
+                assert_eq!(schunk.update_chunk_c(1, &other.stored_chunks()[0], true), 4);
             },
             |schunk| assert!(schunk.set_slice(350, &mixed_data(500)).is_ok()),
             |schunk| {

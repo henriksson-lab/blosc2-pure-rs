@@ -168,7 +168,7 @@ other = "pipeline_backward"
 other_path = "c-blosc2/blosc/blosc2.c"
 
 [[entries]]
-rust = "replace_compressed_chunk"
+rust = "update_chunk"
 rust_path = "src/schunk/edit.rs"
 rust_class = "Schunk"
 other = "blosc2_schunk_update_chunk"

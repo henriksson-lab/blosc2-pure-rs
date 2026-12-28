@@ -220,7 +220,7 @@ fn recode_chunk(array: &mut B2ndArray, idx: i64) -> Vec<u8> {
     params.compcode = BLOSC_ZSTD;
     let chunk = compress(&data, &params).unwrap();
     assert_ne!(chunk, array.schunk.chunk(idx).unwrap());
-    array.schunk.replace_compressed_chunk(idx, &chunk).unwrap();
+    array.schunk.update_chunk(idx, &chunk).unwrap();
     chunk
 }
 
@@ -288,10 +288,10 @@ fn damaged_chunks_leave_the_first_array_alone() {
             let mut second = array(&[20, 16], cparams());
             let mut chunk = second.schunk.chunk(3).unwrap().into_vec();
             let short = &chunk[..chunk.len() - 1];
-            assert!(second.schunk.replace_compressed_chunk(3, short).is_err());
+            assert!(second.schunk.update_chunk(3, short).is_err());
             // Another uncompressed size, smaller or larger.
             chunk = compress(&vec![1; [128, 512][damage]], &second.schunk.cparams).unwrap();
-            second.schunk.replace_compressed_chunk(3, &chunk).unwrap();
+            second.schunk.update_chunk(3, &chunk).unwrap();
             assert!(first.concatenate_in_place(&second, 1).is_err());
             assert!(first.concatenate(&second, 1).is_err());
             assert_eq!(first.shape(), before.0);

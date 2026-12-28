@@ -481,9 +481,7 @@ fn random_changes_agree_in_memory_on_disk_and_with_c() {
                     4 if count > 0 => schunk.reorder_chunks(&order),
                     5 => schunk.set_slice(start, slice),
                     6 => schunk.append_buffers(&[&new, &new]).map(|_| ()),
-                    7 if count > 0 => schunk
-                        .replace_compressed_chunk(idx as i64, &edited)
-                        .map(|_| ()),
+                    7 if count > 0 => schunk.update_chunk(idx as i64, &edited).map(|_| ()),
                     8 => {
                         let _ = schunk.try_remove_vlmetalayer("vl").unwrap();
                         schunk.add_vlmetalayer("vl", &new)
@@ -890,7 +888,7 @@ fn updates_of_a_few_bits_are_saved() {
             2 => schunk.set_slice(step % 3 * LEN, new).unwrap(),
             _ => {
                 let chunk = stored(std::slice::from_ref(new)).chunk(0).unwrap();
-                let count = schunk.update_compressed_chunk_c(step as i64 % 3, &chunk, true);
+                let count = schunk.update_chunk_c(step as i64 % 3, &chunk, true);
                 assert_eq!(count, 3);
             }
         }

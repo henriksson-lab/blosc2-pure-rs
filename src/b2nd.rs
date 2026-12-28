@@ -8184,10 +8184,7 @@ mod tests {
             },
         )
         .unwrap();
-        array
-            .schunk
-            .replace_compressed_chunk(0, &replacement)
-            .unwrap();
+        array.schunk.update_chunk(0, &replacement).unwrap();
         let raw_copy = array.copy_array().unwrap();
         assert_eq!(raw_copy.schunk.chunk(0).unwrap(), replacement.as_slice());
         assert_eq!(raw_copy.to_dense_buffer().unwrap(), raw_data);
@@ -8763,10 +8760,7 @@ mod tests {
                 .schunk
                 .chunk(0)
                 .unwrap();
-        array
-            .schunk
-            .replace_compressed_chunk(0, &replacement)
-            .unwrap();
+        array.schunk.update_chunk(0, &replacement).unwrap();
         assert_eq!(array.to_dense_buffer().unwrap(), vec![9, 8, 3, 4]);
         assert_eq!(squeezed.to_dense_buffer().unwrap(), vec![9, 8, 3, 4]);
 
@@ -9852,7 +9846,7 @@ mod tests {
         let replacement = crate::compress::compress_chunk(data, &alt_cparams).unwrap();
         array
             .schunk
-            .replace_compressed_chunk(nchunk as i64, &replacement)
+            .update_chunk(nchunk as i64, &replacement)
             .unwrap();
         replacement
     }
