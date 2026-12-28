@@ -52,11 +52,11 @@ Not checked by C: overlaps, gaps, order, and `cbytes` against the sum of the chu
   Without it, every append would leave a gap as large as the index.
 - **Free list**, directly before the trailer:
 
-      compressed pairs of u64 | "b2free\0\2" | count u32 | length of the pairs u32 | flags u32 | 0 u32 | XXH64
+      compressed pairs of u64 | "b2free\0\3" | count u32 | length of the pairs u32 | flags u32 | 0 u32 | stamp 16 bytes | XXH64
 
   All numbers are little-endian. A pair is the distance from the end of the gap before, and the length. Flag 1: there can be
   gaps that are not listed. Flag 2: reading headers to find more was of no use. The hash covers `cbytes`, `header_len`, the hash
-  of the index, the hash of the pairs, and the fields before it. The space from the last chunk to the index
+  of the index, the hash of the pairs, and the fields before it. The stamp is explained in "Knowing a version again". The space from the last chunk to the index
   is not listed, as it follows from the other fields. Gaps below 1/16 of the mean chunk are left out.
 - **Spare**: only there after a kill, or if other data follow the frame. See "Data behind the frame".
 - **`frame_len` is one more than before, modulo 4096.** Up to 4095 bytes before the index are used for that. Open readers
@@ -88,9 +88,10 @@ and the file does not grow. In the 1 TB file the length went in a cycle of three
 
 "Free" is what the present version does not use. What an edit frees is only free for the next one.
 
-0. Compare header, index, trailer and file identity with what we know. If they differ, somebody else changed the file: an error, and
-   the caller reads the index again. The header alone is not enough, as a reorder by C leaves it as it was. This reads the
-   index once per edit, which the prototype did not do. On Unix the file is locked (`flock`) during the edit, against other writers of this crate.
+0. Compare header, end of the list (with the stamp), trailer and file identity with what we know. If they differ, somebody else changed
+   the file: an error, and the caller reads the index again. If C wrote the frame last, there is no stamp; then the whole index is
+   compared, and lengths and gaps that were known are forgotten. On Unix the file is locked (`flock`) during the edit, against other
+   writers of this crate.
 1. Read the 32-byte headers of the replaced or deleted chunk and of the chunk stored before it. Everything between the end
    of that neighbour and the start of the next stored chunk is free after the switch. This also finds gaps that were not listed.
 2. Choose a place for the new chunk, see "Allocator". Special chunks (zeros, NaN, uninit) need none.
@@ -113,6 +114,25 @@ and the file does not grow. In the 1 TB file the length went in a cycle of three
 Adding or removing a fixed metalayer changes `header_len`, on which all offsets depend. C refuses it once there are chunks.
 We should do the same for file-backed frames, or it would be a rewrite of 1 TB.
 
+### Knowing a version again
+Between two edits we keep the lengths of chunks and the free space in memory. Header, index and list alone do not show that these are
+still true: another process can replace a chunk several times until all of them are byte for byte as before, with a longer chunk in the
+same place. So every version that we write gets a stamp of 16 bytes from random keys, process ID, time and a counter. It is at the end of the
+list, and a list is always written, also an empty one. A frame without chunks has no list; its stamp is in the spare marker, which stays
+behind the frame then (the file is 56 bytes longer than the frame). If such a frame is rewritten in front of other data there is no marker,
+since another frame may be expected directly at its end; then we trust nothing, as after C.
+
+Claim: if header, stamp and trailer are those that we know, no chunk has moved or grown since then.
+- Our edits write a new stamp whenever chunks change, before the switch, and never an old one. So the last switch was the one that
+  wrote this stamp. Only the metadata of a frame without chunks change without a new stamp, and they are in the header.
+- C writes a new index with the trailer directly behind it whenever it changes, moves or reorders chunks. The end of the list is then not in
+  front of the trailer any more, and nothing in C puts it back. Changes of metalayers keep the list and all chunks. They show in header or trailer.
+  In a frame without chunks, a new chunk of C or at least its index overwrites the marker, and C cuts the file at the end of the frame.
+- C 3.9 and later write chunks before the index in begin/end updates. If C is killed in between, the stamp is still there and the file is
+  damaged by C. A chunk can then reach over the place of others that the old index has, but we take none of these places for free.
+- An edit of ours that was killed or failed before its switch only wrote to free space.
+- A copy of the file that is written back holds the chunks from when it had this stamp.
+
 ### The header write
 - Bytes 16-46: `frame_len` (16-23), flags, `nbytes` (30-37), `cbytes` (39-46): 31 bytes. Up to byte 61 if the chunk size
   changes (fixed to variable). With b2nd, up to the end of the shape.
@@ -129,11 +149,13 @@ We should do the same for file-backed frames, or it would be a rewrite of 1 TB.
 Without `fsync` the disk may get the header before the index. Also, space freed by a version must not be used
 before that version's header is on the disk. For full safety: `fdatasync` before and after step 7. Slow (two flushes per edit), so an option.
 C's `flush` (M7) is the natural place for it.
+After a failed flush the system does not try again and reports success the next time. So every later edit with `sync` is refused until all
+handles of the file in this process are closed.
 
 ### Data behind the frame
 C cuts the file at the end of the frame on each edit, and so destroys other frames behind it (seen in both versions). We must not.
-But after a kill there may be left-overs of ours. The spare marker tells the difference: 40 bytes
-`"b2spare\2" | frame_len | size of the file before | end of the spare space | hash`, at the end of the frame. Both sizes count from the
+But after a kill there may be left-overs of ours. The spare marker tells the difference: 56 bytes
+`"b2spare\3" | frame_len | size of the file before | end of the spare space | stamp | hash`, at the end of the frame. Both sizes count from the
 start of the frame.
 
 - Nothing behind the frame, or a valid marker and the file has one of its two sizes, or the file ends within the marker: ours, may grow.
@@ -152,6 +174,7 @@ no version uses. So before 7 the old version is complete, after it the new one.
 - 100 real `kill -9` during 9,829 edits (on tmpfs): old version 98 times, new version 2 times, never anything else.
 - Rust version (`tests/frame_file.rs`, `tests/frame_file_c.rs`): the same with regular, variable-size and VL-block chunks, b2nd shapes,
   frames at an offset, and each write failing once or for good. Read by C 3.1.5 and `9f8723d1`, about 3,000 states each.
+- `tests/frame_file_random.rs`: random edits by up to three "processes" that do not know each other, with snapshots, faults and kills.
 - 1 TB of offsets, 1 million chunks at uneven places, after 9 of our edits: both C versions read every chunk right.
 
 ## Free space
@@ -392,15 +415,15 @@ Python prototype, sizes are what counts. The read column includes about 100 byte
 ### The Rust version
 Test `an_edit_of_a_file_of_1_tb` (`--release -- --ignored --nocapture`, about 2 GB in `BLOSC2_BIG_DIR`), on tmpfs and a machine that others
 used too, so times vary. "Reads" and "writes" are without the new chunk. The first edit after opening also sorts the offsets
-and reads up to 16 headers.
+and reads up to 32 headers. The last run was with a load of about 20.
 
 | frame | open | an edit reads | writes | first edit | later updates | deletes, appends |
 |---|---|---|---|---|---|---|
-| 1 million chunks, even places | 9-21 ms, 43 KB | 44 KB | 44 KB | 47-66 ms | 16-25 ms | 22-28 ms |
-| 1 million chunks, uneven places | 9-11 ms, 3.1 MB | 3.1 MB | 3.1 MB | 49-52 ms | 22 ms | 25-39 ms |
-| the same with 500,000 listed gaps | 8-13 ms, 6.1 MB | 6.1 MB | 6.1 MB | 110-153 ms | 38-47 ms | not measured |
+| 1 million chunks, even places | 9-21 ms, 43 KB | 0.3-0.9 KB | 44 KB | 47-66 ms | 16-25 ms | 17-33 ms |
+| 1 million chunks, uneven places | 9-16 ms, 3.1 MB | 0.3-1.3 KB | 3.1 MB | 49-64 ms | 22-33 ms | 25-45 ms |
+| the same with 500,000 listed gaps | 7-13 ms, 6.1 MB | 0.7-1.3 KB | 6.1 MB | 110-274 ms | 38-93 ms | not measured |
 
-- The writes are as in the prototype. The reads are larger, since each edit compares the index in the file with the known one.
+- The writes are as in the prototype. If C wrote the frame last, the next edit also reads and compares the whole index.
 - An append also reads as much as it writes for the chunk, because the test reads it back.
 - The aim of 30 ms per edit is met for updates with few gaps, but not always for deletes and appends, the first edit of a handle, or 500,000 gaps.
   Compressing the index takes 9-15 ms of it, the rest is mostly copying tables of 8 MB.
