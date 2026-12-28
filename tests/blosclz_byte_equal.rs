@@ -4,6 +4,7 @@
 //! The library does not export C's BloscLZ functions, so this takes the streams out of chunks
 //! with a single block.
 use blosc2_pure_rs::codecs::blosclz;
+use blosc2_pure_rs::compress::{compress, CParams};
 use blosc2_pure_rs::constants::*;
 mod common;
 use common::ffi;
@@ -204,4 +205,68 @@ fn blosclz_accepts_the_same_damaged_streams_as_c() {
         }
     }
     assert!(accepted > 700, "{accepted}");
+}
+
+#[test]
+fn blosclz_chunks_match_c_for_all_ways_to_split() {
+    let _b = common::Blosc2::new();
+    if !c_has_this_version() {
+        return;
+    }
+    let mut random = Random(3);
+    for (name, data) in datasets(&mut random) {
+        for clevel in [1, 3, 5, 8, 9] {
+            for typesize in [1, 2, 4, 8, 16] {
+                for blocksize in [4 << 10, 32 << 10, 64 << 10, 256 << 10] {
+                    for splitmode in [
+                        BLOSC_ALWAYS_SPLIT,
+                        BLOSC_NEVER_SPLIT,
+                        BLOSC_AUTO_SPLIT,
+                        BLOSC_FORWARD_COMPAT_SPLIT,
+                    ] {
+                        let cparams = CParams {
+                            compcode: BLOSC_BLOSCLZ,
+                            clevel,
+                            typesize,
+                            blocksize,
+                            splitmode,
+                            filters: [0, 0, 0, 0, 0, BLOSC_SHUFFLE],
+                            nthreads: 1,
+                            ..Default::default()
+                        };
+                        let chunk = compress(&data, &cparams).unwrap();
+                        let mut expected = vec![0u8; data.len() + 4096 + BLOSC2_MAX_OVERHEAD];
+                        // SAFETY: the pointers and lengths come from live slices.
+                        let len = unsafe {
+                            let mut c_cparams = ffi::blosc2_get_blosc2_cparams_defaults();
+                            c_cparams.compcode = BLOSC_BLOSCLZ;
+                            c_cparams.clevel = clevel;
+                            c_cparams.typesize = typesize;
+                            c_cparams.blocksize = blocksize;
+                            c_cparams.splitmode = splitmode;
+                            c_cparams.filters = cparams.filters;
+                            c_cparams.nthreads = 1;
+                            let cctx = ffi::blosc2_create_cctx(c_cparams);
+                            assert!(!cctx.is_null());
+                            let len = ffi::blosc2_compress_ctx(
+                                cctx,
+                                data.as_ptr().cast(),
+                                data.len() as i32,
+                                expected.as_mut_ptr().cast(),
+                                expected.len() as i32,
+                            );
+                            ffi::blosc2_free_ctx(cctx);
+                            len
+                        };
+                        assert!(len > 0, "{len}");
+                        assert!(
+                            chunk == expected[..len as usize],
+                            "{name}: {} and {len} bytes, {cparams:?}",
+                            chunk.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
