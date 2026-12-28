@@ -424,6 +424,28 @@ fn c_chunk(cparams: &CParams, src: &[u8]) -> Vec<u8> {
     chunk
 }
 
+/// C uses one thread for these, whose limit for the output changes what Blizz stores.
+#[test]
+fn threads_do_not_change_chunks_of_one_block_and_a_rest() {
+    let Some(_guard) = c_with_blizz() else { return };
+    let mut random = Random(seed());
+    for round in 0..3000 {
+        let typesize = random.pick(&TYPESIZES);
+        let blocksize = typesize * (1 + random.below(4000 / typesize));
+        let len = blocksize + 1 + random.below(blocksize);
+        let src = mixed_data(&mut random, len, typesize);
+        let mut cparams = cparams(1 + (round % 9) as u8, typesize, blocksize);
+        cparams.nthreads = 3;
+        let expected = c_chunk(&cparams, &src);
+        let mut chunk = vec![0; expected.len().max(len + OVERHEAD)];
+        let context = CContext::new(cparams);
+        let written = context.compress_chunk_into(&src, &mut chunk).unwrap();
+        let name =
+            format!("round {round}, {len} bytes, blocks of {blocksize}, items of {typesize}");
+        assert_same(&chunk[..written], &expected, &name);
+    }
+}
+
 #[test]
 fn threads_and_items_work_both_ways() {
     let Some(_guard) = c_with_blizz() else { return };

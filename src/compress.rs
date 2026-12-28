@@ -4871,7 +4871,11 @@ fn compress_chunk_impl(
     let mut blocks_in_slots = Vec::new();
 
     // The parallel path keeps a slot per block, which is too much memory for tiny blocks.
-    let pool = if output_limit.is_some() && has_many_tiny_blocks(blocksize, nblocks) {
+    let too_many_slots = output_limit.is_some() && has_many_tiny_blocks(blocksize, nblocks);
+    // The output of Blizz depends on how much room is left, which is only known if the
+    // blocks before are finished. C has one thread up to here, and no limit with several.
+    let needs_limit = is_blizz && nbytes as usize / blocksize <= 1;
+    let pool = if too_many_slots || needs_limit {
         None
     } else {
         thread_pool_for_jobs(cparams.nthreads, nblocks)
