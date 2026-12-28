@@ -377,8 +377,8 @@ M6	a2e22a6c	2026-11-05	port	Compress chunks for frames into a reused buffer in t
 M6	26f367e1	2026-11-05	port	Share the chunk buffer policy with b2nd; clearer names and error codes		b2nd.c blosc-private.h schunk.c	open
 M6	57f90db5	2026-11-05	port	Close the holes of a slice write once, not once per chunk		b2nd.c blosc2.h frame.c frame.h schunk.c	open
 M6	17269dac	2026-11-05	speed	Give every slice being read its own share of the read-ahead threads		blosc2.h prefetch.c	open
-M6	8ee6db46	2026-11-05	n/a	Keep the shared thread pools usable in a fork()ed child		blosc2.c	skipped: n/a, fork() and C's thread pools
-M6	fa29efc0	2026-11-05	n/a	Hold the reader cache lock across fork(); document fork() and threads		blosc2.c blosc2.h frame.c	skipped: n/a, fork()
+M6	8ee6db46	2026-11-05	port	Keep the shared thread pools usable in a fork()ed child		blosc2.c	ported (2414be7); a child gets new pools, tests/fork.rs
+M6	fa29efc0	2026-11-05	port	Hold the reader cache lock across fork(); document fork() and threads		blosc2.c blosc2.h frame.c	ported (2414be7); a child also gets new locks for frame files
 M6	72d1786d	2026-11-06	docs/build	Add an example for blosc2_schunk_insert_buffer() and update_buffer()			open
 M6	4b0a63c7	2026-11-06	docs/build	Add an example for blosc2_schunk_begin_updates() and end_updates()			open
 M6	402b4f55	2026-11-05	port	Keep prefilters and postfilters away from vlmetalayer content		b2nd.c blosc2.h schunk.c	open
