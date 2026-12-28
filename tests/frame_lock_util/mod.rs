@@ -121,7 +121,7 @@ fn is_sparse(path: &Path) -> bool {
 
 /// Write version `tag` of all chunks, in steps, but as one change for all who lock.
 pub fn rewrite(path: &Path, frame: &mut Option<FrameFile>, tag: u32) {
-    if is_sparse(path) || tag % 2 == 0 {
+    if is_sparse(path) || tag & 1 == 0 {
         let mut schunk = Schunk::open_with(path, 0, LOCKING).unwrap();
         let _guard = schunk.frame_lock().unwrap().exclusive().unwrap();
         schunk.refresh().unwrap();
@@ -146,7 +146,7 @@ pub fn rewrite(path: &Path, frame: &mut Option<FrameFile>, tag: u32) {
 }
 
 pub fn append(path: &Path, frame: &mut Option<FrameFile>, tag: u32, at_start: bool) {
-    if is_sparse(path) || tag % 2 == 0 {
+    if is_sparse(path) || tag & 1 == 0 {
         let mut schunk = Schunk::open_with(path, 0, LOCKING).unwrap();
         let _guard = schunk.frame_lock().unwrap().exclusive().unwrap();
         schunk.refresh().unwrap();

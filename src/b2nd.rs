@@ -1689,7 +1689,7 @@ pub fn b2nd_set_slice_cbuffer(
             array,
         ))
     });
-    done.unwrap_or_else(|_| BLOSC2_ERROR_INVALID_PARAM)
+    done.unwrap_or_else(b2nd_array_error_code)
 }
 
 fn b2nd_set_slice_cbuffer_now(
@@ -1736,7 +1736,7 @@ pub fn b2nd_set_slice_cbuffer_c(
             array,
         ))
     });
-    done.unwrap_or_else(|_| BLOSC2_ERROR_INVALID_PARAM)
+    done.unwrap_or_else(b2nd_array_error_code)
 }
 
 fn b2nd_set_slice_cbuffer_c_now(

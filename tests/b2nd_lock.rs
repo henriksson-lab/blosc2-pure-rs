@@ -36,7 +36,7 @@ fn bytes(item: i32, count: usize) -> Vec<u8> {
 }
 
 fn items(bytes: &[u8]) -> Vec<i32> {
-    let items = bytes.chunks_exact(4);
+    let items = bytes.chunks(4);
     items
         .map(|item| i32::from_le_bytes(item.try_into().unwrap()))
         .collect()
