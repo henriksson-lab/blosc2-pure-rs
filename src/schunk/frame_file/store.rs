@@ -1,7 +1,8 @@
 //! [`FrameFile`] as what keeps the chunks of a super-chunk.
 
+use super::storage::Storage;
 use super::version::Presence;
-use super::{lock, DiskFile, Edit, FileLock, FrameError, FrameFile, Snapshot};
+use super::{lock, Compacted, DiskFile, Edit, FileLock, FrameError, FrameFile, Snapshot};
 use crate::compress::{MaskOf, StoredChunk};
 use crate::header::ChunkHeader;
 use crate::schunk::change::{Change, ChunkBytes, StoreError};
@@ -13,7 +14,7 @@ use crate::schunk::read_ahead::Reads;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 impl From<FrameError> for StoreError {
     fn from(err: FrameError) -> Self {
@@ -80,15 +81,7 @@ impl FrameStore {
         change: &Change<'_>,
         edit: &Edit<'_>,
     ) -> Result<Snapshot<DiskFile>, FrameError> {
-        let mut frame = lock(&self.frame);
-        if !frame.store.is_writable() {
-            let options = frame.options;
-            *frame = FrameFile::with_storage(frame.store.for_writing()?, frame.base)?;
-            frame.options = options;
-        }
-        if !Arc::ptr_eq(&frame.version, &old.version) {
-            return Err(FrameError::Changed);
-        }
+        let mut frame = self.frame_to_change(old)?;
         let header = frame::build_header(&change.info, 0);
         let trailer = frame::build_trailer(&change.info);
         #[cfg(test)]
@@ -102,6 +95,35 @@ impl FrameStore {
         }
         frame.commit_to(edit, Some(&(header, trailer)))?;
         Ok(frame.snapshot())
+    }
+
+    fn frame_to_change(
+        &self,
+        old: &Snapshot<DiskFile>,
+    ) -> Result<MutexGuard<'_, FrameFile<DiskFile>>, FrameError> {
+        let mut frame = lock(&self.frame);
+        if !frame.store.is_writable() {
+            let options = frame.options;
+            *frame = FrameFile::with_storage(frame.store.for_writing()?, frame.base)?;
+            frame.options = options;
+        }
+        match Arc::ptr_eq(&frame.version, &old.version) {
+            true => Ok(frame),
+            false => Err(FrameError::Changed),
+        }
+    }
+
+    /// See [`FrameFile::compact`]. Also after an error there can be a new version, as this
+    /// takes several steps.
+    pub(in crate::schunk) fn compact(
+        &self,
+        old: &Snapshot<DiskFile>,
+        max_bytes: u64,
+    ) -> Result<(Snapshot<DiskFile>, Result<Compacted, FrameError>), FrameError> {
+        let mut frame = self.frame_to_change(old)?;
+        let _guard = frame.store.lock_frame(true)?;
+        let result = frame.compact(max_bytes);
+        Ok((frame.snapshot(), result))
     }
 
     /// See [`FrameFile::trim`].

@@ -35,8 +35,8 @@ use crate::constants::{
 use crate::filters::filter_can_be_lossy;
 use crate::header::ChunkHeader;
 use crate::schunk::{
-    blosc2_schunk_to_buffer, ChunkBytes, FrameStorage, Schunk, SchunkBuilder, StdioParams,
-    PARTLY_WRITTEN,
+    blosc2_schunk_to_buffer, ChunkBytes, Compacted, FrameStorage, Schunk, SchunkBuilder,
+    StdioParams, PARTLY_WRITTEN,
 };
 use crate::utils::normalized_path;
 use build::{build_array, schunk_for_array, BuildError, NewFile, Part, StoredChunks};
@@ -4576,6 +4576,14 @@ impl B2ndArray {
     pub fn end_updates(&mut self) -> Result<(), &'static str> {
         let seen = self.schunk.refreshes();
         let result = self.schunk.end_updates();
+        self.follow_schunk(seen)?;
+        result
+    }
+
+    /// Give free space in the file back to the system, see [`Schunk::compact`].
+    pub fn compact(&mut self, max_bytes: u64) -> Result<Compacted, &'static str> {
+        let seen = self.schunk.refreshes();
+        let result = self.schunk.compact(max_bytes);
         self.follow_schunk(seen)?;
         result
     }

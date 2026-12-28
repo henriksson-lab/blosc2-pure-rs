@@ -351,3 +351,134 @@ fn others_that_lock_wait_for_the_end() {
     });
     assert!(other.decompress_chunk(1).unwrap() == new);
 }
+
+fn size_of(path: &Path) -> u64 {
+    std::fs::metadata(path).unwrap().len()
+}
+
+/// Chunks that do not compress.
+fn noise(count: usize) -> Vec<Vec<u8>> {
+    let mut rng = Rng(7);
+    let mut chunk = || (0..CHUNK).map(|_| rng.below(256) as u8).collect();
+    (0..count).map(|_| chunk()).collect()
+}
+
+#[test]
+fn compacting_gives_the_space_of_removed_chunks_back() {
+    #[cfg(feature = "_ffi")]
+    let _blosc2 = common::Blosc2::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let mut chunks = noise(2000);
+    create(&path, false, &chunks);
+    let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+    let old = Schunk::open(path.to_str().unwrap()).unwrap();
+    let old_chunks = chunks.clone();
+    for _ in 0..1500 {
+        schunk.delete_chunk(100).unwrap();
+        chunks.remove(100);
+    }
+    let needed = 500 * (CHUNK as u64 + 40);
+    assert!(size_of(&path) > 3 * needed);
+    // The space of chunks that `old` can still read is not given back.
+    schunk.compact(u64::MAX).unwrap();
+    assert!(chunks_of(&old) == old_chunks);
+    drop(old);
+    let step = schunk.compact(20_000).unwrap();
+    assert!(step.moved <= 40_000 && !step.done, "{step:?}");
+    assert!(chunks_of(&schunk) == chunks);
+    let before = size_of(&path);
+    let rest = schunk.compact(u64::MAX).unwrap();
+    assert!(rest.done && rest.moved > 0, "{rest:?}");
+    let after = size_of(&path);
+    assert!(after < before && after < needed + needed / 10, "{after}");
+    let again = schunk.compact(u64::MAX).unwrap();
+    assert!(again.done && again.moved == 0, "{again:?}");
+    assert!(chunks_of(&schunk) == chunks);
+    // It can still be changed.
+    schunk.append_buffer(&old_chunks[500]).unwrap();
+    chunks.push(old_chunks[500].clone());
+    assert!(chunks_of(&schunk) == chunks);
+    drop(schunk);
+    assert!(chunks_of(&Schunk::open(path.to_str().unwrap()).unwrap()) == chunks);
+    #[cfg(feature = "_ffi")]
+    check_with_c(&path, &chunks);
+}
+
+#[test]
+fn large_updates_leave_no_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let mut chunks = noise(1000);
+    create(&path, false, &chunks);
+    let whole = size_of(&path);
+    let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+    schunk.begin_updates().unwrap();
+    for (idx, chunk) in noise(1300).into_iter().skip(1000).enumerate() {
+        schunk.update_chunk((idx * 3) as i64, &chunk).unwrap();
+        chunks[idx * 3] = chunk;
+    }
+    schunk.end_updates().unwrap();
+    assert!(size_of(&path) < whole + whole / 10, "{}", size_of(&path));
+    assert!(chunks_of(&schunk) == chunks);
+}
+
+#[test]
+fn there_is_nothing_to_compact_without_a_contiguous_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let chunks = noise(20);
+    create(&path, true, &chunks);
+    let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+    schunk.delete_chunk(0).unwrap();
+    let mut in_memory = schunk.copy_schunk().unwrap();
+    for schunk in [&mut schunk, &mut in_memory] {
+        let compacted = schunk.compact(u64::MAX).unwrap();
+        assert!(compacted.done && compacted.moved == 0);
+        assert!(chunks_of(schunk) == chunks[1..]);
+    }
+}
+
+#[test]
+fn compacting_an_array_and_writing_what_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("array");
+    let meta = B2ndMeta::new(vec![4000], vec![100], vec![50], "<i4", 0).unwrap();
+    let array = B2ndArray::zeros(meta, cparams(4), DParams::default()).unwrap();
+    array.save(&path).unwrap();
+    let mut array = B2ndArray::open(&path).unwrap();
+    let data = noise(20).concat();
+    array.set_slice(&[0], &[4000], &data).unwrap();
+    array.begin_updates().unwrap();
+    array.resize(vec![1000]).unwrap();
+    // This writes what waits.
+    array.compact(u64::MAX).unwrap();
+    assert!(B2ndArray::open(&path).unwrap().shape() == [1000]);
+    assert!(size_of(&path) < 6000, "{}", size_of(&path));
+    array.end_updates().unwrap();
+    assert!(array.get_slice(&[0], &[1000]).unwrap() == data[..4000]);
+}
+
+/// Saving and copying have the changes that are not written yet.
+#[test]
+fn copies_have_changes_that_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    for is_sparse in [false, true] {
+        let path = dir.path().join(format!("frame {is_sparse}"));
+        let mut chunks = noise(5);
+        create(&path, is_sparse, &chunks[..4]);
+        let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+        schunk.begin_updates().unwrap();
+        schunk.append_buffer(&chunks[4]).unwrap();
+        schunk.delete_chunk(1).unwrap();
+        chunks.remove(1);
+        assert!(chunks_of(&schunk.copy_schunk().unwrap()) == chunks);
+        assert!(chunks_of(&schunk.clone()) == chunks);
+        let saved = dir.path().join(format!("saved {is_sparse}"));
+        schunk.to_file(saved.to_str().unwrap()).unwrap();
+        assert!(chunks_of(&Schunk::open(saved.to_str().unwrap()).unwrap()) == chunks);
+        schunk.end_updates().unwrap();
+        assert!(chunks_of(&schunk) == chunks);
+        assert!(chunks_of(&Schunk::open(path.to_str().unwrap()).unwrap()) == chunks);
+    }
+}

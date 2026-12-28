@@ -251,6 +251,10 @@ safe on its own, so it can have a limit and be stopped any time. `FrameFile::com
 headers per call to find gaps. It does not move a chunk that fits into no gap further down, so some space can stay unused. One chunk move per index write is slow for many
 chunks; move about 64 MB per switch.
 
+`Schunk::compact(max_bytes)` and `B2ndArray::compact(max_bytes)` are for users. Single edits never move other chunks: they use the gaps of
+earlier ones, so a frame has space for some chunks more than it needs, however many edits there were. `end_updates` compacts by itself if it wrote
+at least 1/8 of the frame, and moves no more bytes than it wrote.
+
 ## What C can safely do with such a file
 Tested with both versions, random sequences of all operations, alternating with ours, every chunk checked after every operation, also through
 `blosc2_schunk_copy` and `blosc2_schunk_from_buffer`.
@@ -368,7 +372,8 @@ struct FreeSpace { by_place: BTreeMap<u64, u64>, by_size: BTreeSet<(u64, u64)>, 
 ### Large edits need a decision
 Space freed within an edit is not free yet. Overwriting a whole 1 TB array in one atomic edit would need 1 TB more. I propose: `set_slice` and
 similar calls switch after every 64 MB of chunks, so each part is atomic but not the whole (C does it chunk by chunk). For
-begin/end updates (M6): the index is written once at the end, or earlier when freed space reaches 1/16 of the frame, at least 1 GB.
+begin/end updates (`updates.rs`, C `57f90db5`): new chunks wait in memory, and chunks and index are written once at the end, or earlier when 48 MB wait. C writes
+the index with each change instead, and closes the gaps at the end. If writing fails, the schunk goes back to what the file has.
 
 ### Sparse directories
 The scheme of `372328d` stays: new files with new IDs, index replaced by rename, old files removed last. Since step 9:
@@ -380,7 +385,9 @@ The scheme of `372328d` stays: new files with new IDs, index replaced by rename,
 - "The largest ID is never used again": when a delete would free it, any remaining chunk gets a new name by a hard link, or a copy, and the old name goes with the switch.
 - When this process puts a new directory in place, older versions keep up to 64 MB of chunks in memory. With more, reading them is an error.
 - After a change by another process, a chunk file only counts if it is older than our index, because C uses the largest ID again. Else there is an error.
-- With locking on, the number in the lock file tells whether to compare the index. C writes it in place, and two changes shortly after each other can leave the same size and time.
+- Identity, size and time of two versions of the index can be the same: ext4 uses an inode again at once, and its clock stands still for some milliseconds.
+  So each index of a change in place has a random stamp (24 bytes between offsets and trailer, "b2sindex" and 16 bytes), which C ignores and drops when it changes the frame.
+  The content of the index is compared, with or without locking. With locking on, the same number in the lock file saves reading it.
 - Over 64 MB the directory is never written again, except when all chunks are new or IDs near 2^32 are used up. Without locks on the file system it is changed in place then.
 
 ### Order of steps, each with all tests green
@@ -399,7 +406,7 @@ The scheme of `372328d` stays: new files with new IDs, index replaced by rename,
 9. **Sparse directories** the same way.
 10. **Merge `LazySchunk`**, pins, `compact()`, and cost tests at 1 MB, 1 GB and 1 TB.
 
-Steps 1 to 9 are done.
+Steps 1 to 9 are done, and `compact()` of step 10.
 
 Steps 1-5 change no files on disk. After 7 the writing goal is reached, after 8 the memory goal.
 

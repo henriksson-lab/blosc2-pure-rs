@@ -149,6 +149,26 @@ impl ContiguousFrame {
         self.source.clone()
     }
 
+    /// See [`Schunk::compact`]. Also returns what the frame is now, whether or not this went
+    /// well.
+    pub(super) fn compact(
+        &self,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<(Self, Result<Compacted, &'static str>), &'static str> {
+        let compact = || {
+            let mut options = std::fs::OpenOptions::new();
+            let (file, _change) = open_frame_file_for_change(path, options.read(true))?;
+            let _lock = lock_frame_for_writing(&file);
+            let compacted = self.store.compact(&self.snapshot, max_bytes);
+            let _ = std::fs::metadata(path).map(|m| FileIdentity::of_written(&m));
+            compacted.map_err(StoreError::from)
+        };
+        let (snapshot, result) = compact().map_err(message_of)?;
+        let result = result.map_err(|err| message_of(err.into()));
+        Ok((self.with_snapshot(snapshot), result))
+    }
+
     pub(super) fn is_same_version(&self, other: &Self) -> bool {
         self.snapshot.is_same_version(&other.snapshot)
     }
@@ -318,7 +338,11 @@ pub(super) fn store_frame(
             Ok(Stored::Sparse(Arc::new(stored)))
         }
     });
-    written.map_err(|err| match err {
+    written.map_err(message_of)
+}
+
+fn message_of(err: StoreError) -> &'static str {
+    match err {
         StoreError::Locked => FRAME_LOCKED,
         StoreError::Changed => FRAME_CHANGED,
         StoreError::NoRoom => NO_ROOM,
@@ -328,7 +352,7 @@ pub(super) fn store_frame(
         StoreError::PartlyWritten => PARTLY_WRITTEN,
         StoreError::Unreadable(err) => err,
         StoreError::Io(_) => "Failed to write attached frame",
-    })
+    }
 }
 
 /// Write only what is new, see [`frame_file`].

@@ -70,6 +70,7 @@ use self::chunk_checks::*;
 use self::commit::*;
 use self::contents::*;
 pub use self::follow::LockableSchunk;
+pub use self::frame_file::Compacted;
 pub(crate) use self::frame_lock::sidecar_path;
 use self::frame_lock::wait_for_frame;
 pub use self::frame_lock::{FrameLock, FrameLockGuard, StdioParams};

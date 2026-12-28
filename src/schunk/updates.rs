@@ -3,11 +3,16 @@
 
 use super::*;
 
+/// The gaps of a frame are closed after updates that wrote at least this part of it.
+const WORTH_COMPACTING: u64 = 8;
+
 /// The changes of a frame since [`Schunk::begin_updates`].
 #[derive(Default)]
 pub(super) struct Updates {
     /// How many times more it was begun than ended.
     open: usize,
+    /// Of new chunks that were written.
+    written: usize,
     waiting: Option<Waiting>,
     /// Given back after the changes are written.
     _guard: Option<FrameLockGuard>,
@@ -85,7 +90,9 @@ impl Schunk {
         Ok(())
     }
 
-    /// Write the changes since [`Self::begin_updates`].
+    /// Write the changes since [`Self::begin_updates`]. If they are a large part of a
+    /// contiguous frame, this also does [`Self::compact`], as far as it moves no more than was
+    /// written.
     pub fn end_updates(&mut self) -> Result<(), &'static str> {
         let _claim = self.begin_write()?;
         let is_last = {
@@ -99,6 +106,15 @@ impl Schunk {
             return Ok(());
         }
         let result = self.write_updates();
+        let written = {
+            let state = lock_recovering(&self.backing.state);
+            state.updates.as_ref().map_or(0, |updates| updates.written) as u64
+        };
+        if result.is_ok() && written > 0 && written >= self.cbytes.max(0) as u64 / WORTH_COMPACTING
+        {
+            // The changes are done, whether or not this works.
+            let _ = self.compact_frame(written);
+        }
         // Dropping the guard takes other locks.
         let updates = lock_recovering(&self.backing.state).updates.take();
         drop(updates);
@@ -189,16 +205,10 @@ impl Schunk {
         drop(contents);
         match result {
             Ok(stored) => {
-                self.cbytes = stored.data_cbytes() as i64;
-                let mut state = lock_recovering(&self.backing.state);
-                let mut contents = std::mem::take(&mut state.contents);
-                Arc::make_mut(&mut contents).move_to(stored.source());
-                state.contents = contents;
-                state.stored = Some(stored.clone());
-                drop(state);
-                if let Stored::InPlace(frame) = stored {
-                    frame.trim();
+                if let Some(updates) = &mut lock_recovering(&self.backing.state).updates {
+                    updates.written += waiting.bytes;
                 }
+                self.move_to(stored);
                 Ok(())
             }
             Err(err) => {
@@ -206,6 +216,74 @@ impl Schunk {
                 // Somebody else can have changed it.
                 let _ = self.follow_file();
                 Err(err)
+            }
+        }
+    }
+
+    /// The chunks are the same as before, but `stored` has them now.
+    fn move_to(&mut self, stored: Stored) {
+        self.cbytes = stored.data_cbytes() as i64;
+        let mut state = lock_recovering(&self.backing.state);
+        let mut contents = std::mem::take(&mut state.contents);
+        Arc::make_mut(&mut contents).move_to(stored.source());
+        state.contents = contents;
+        state.stored = Some(stored.clone());
+        drop(state);
+        if let Stored::InPlace(frame) = stored {
+            // The old chunks were in use until now.
+            frame.trim();
+        }
+    }
+
+    /// Give free space in the file of an attached contiguous frame back to the system. For
+    /// this, chunks from the end are moved into gaps, about `max_bytes` of them at most.
+    /// `u64::MAX` does everything at once. The frame is right all the time, also if the
+    /// process is killed, and there is no second copy of the file.
+    ///
+    /// This is seldom needed. New chunks use the gaps that others left, so a frame that is
+    /// only edited or grows has space for some chunks more than it needs, however many edits
+    /// there were. It is worth it
+    /// - after deleting many chunks or shrinking an array, if the frame is not going to grow
+    ///   again,
+    /// - after replacing many chunks by smaller ones,
+    /// - before the file is copied or archived.
+    ///
+    /// Gaps that are smaller than any chunk at the end stay. Other handles of the frame in this
+    /// process that still read older chunks keep their space until they are dropped or
+    /// changed; call this again then. Do not use it while C or other processes read the
+    /// frame, unless all of them use locking: chunks they are reading may be overwritten,
+    /// as with any change.
+    ///
+    /// The first call for a file that was written by C reads the header of each chunk, or
+    /// about 10,000 of them per call. For a schunk in memory or a sparse frame there is
+    /// nothing to do.
+    pub fn compact(&mut self, max_bytes: u64) -> Result<Compacted, &'static str> {
+        let _claim = self.begin_write()?;
+        self.write_updates()?;
+        self.compact_frame(max_bytes)
+    }
+
+    fn compact_frame(&mut self, max_bytes: u64) -> Result<Compacted, &'static str> {
+        let mut compacted = Compacted {
+            moved: 0,
+            done: true,
+        };
+        loop {
+            let (Some(path), Some(Stored::InPlace(stored))) = (
+                self.frame_on_disk().map(|frame| frame.path.clone()),
+                self.stored_frame(),
+            ) else {
+                return Ok(compacted);
+            };
+            let (now, result) = stored.compact(&path, max_bytes - compacted.moved)?;
+            drop(stored);
+            self.move_to(Stored::InPlace(now));
+            let step = result?;
+            compacted.done = step.done;
+            compacted.moved += step.moved;
+            // The space that chunks have left is free now, also for the index.
+            if step.moved == 0 || compacted.moved >= max_bytes {
+                return Ok(compacted);
             }
         }
     }
