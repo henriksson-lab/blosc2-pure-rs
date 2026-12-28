@@ -26,9 +26,9 @@ use crate::constants::{
     BLOSC2_ERROR_INVALID_INDEX, BLOSC2_ERROR_INVALID_PARAM, BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED,
     BLOSC2_ERROR_METALAYER_NOT_FOUND, BLOSC2_ERROR_NULL_POINTER, BLOSC2_ERROR_SUCCESS,
     BLOSC2_ERROR_WRITE_BUFFER, BLOSC2_MAXBLOCKSIZE, BLOSC2_MAX_BUFFERSIZE, BLOSC2_MAX_METALAYERS,
-    BLOSC2_SPECIAL_NAN, BLOSC2_SPECIAL_UNINIT, BLOSC2_SPECIAL_ZERO, BLOSC_BITSHUFFLE,
+    BLOSC2_SPECIAL_NAN, BLOSC2_SPECIAL_UNINIT, BLOSC2_SPECIAL_ZERO, BLOSC_BITSHUFFLE, BLOSC_BLIZZ,
     BLOSC_CODEC_NDLZ, BLOSC_CODEC_ZFP_FIXED_ACCURACY, BLOSC_CODEC_ZFP_FIXED_PRECISION,
-    BLOSC_CODEC_ZFP_FIXED_RATE, BLOSC_SHUFFLE, BLOSC_ZSTD,
+    BLOSC_CODEC_ZFP_FIXED_RATE, BLOSC_SHUFFLE,
 };
 use crate::filters::filter_can_be_lossy;
 use crate::header::ChunkHeader;
@@ -4660,7 +4660,7 @@ fn cparams_raw_copy_compatible(src: &CParams, dst: &CParams) -> bool {
 /// Whether compressing data and reading it back may give other data. Nothing is known
 /// about codecs and filters registered by the user.
 fn cparams_can_be_lossy(cparams: &CParams) -> bool {
-    let is_lossless = cparams.compcode <= BLOSC_ZSTD || cparams.compcode == BLOSC_CODEC_NDLZ;
+    let is_lossless = cparams.compcode <= BLOSC_BLIZZ || cparams.compcode == BLOSC_CODEC_NDLZ;
     let mut filters = cparams.filters.iter();
     !is_lossless || filters.any(|&filter| filter_can_be_lossy(filter))
 }
