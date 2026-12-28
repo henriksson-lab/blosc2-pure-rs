@@ -6,6 +6,7 @@ Blosc2 is a block-oriented compressor optimized for binary data such as numerica
 
 **Beware that translation is immature technology. Check that this crate works on your data to avoid data loss**
 
+* 2026-12-28: Now follows C-Blosc2 commit `9f8723d1`, two commits after 3.10.1. New: the Blizz codec, files that are changed in place, file locking, read-ahead. See [What is new](#what-is-new)
 * 2026-08-01: CI added
 * 2026-06-21: Tested on new zstd
 * 2026-06-14: More audit. Possibly converged. Some differences in speed stem from dependencies that need to be fixed
@@ -27,13 +28,34 @@ Blosc2 is a block-oriented compressor optimized for binary data such as numerica
   * Behavior is not guaranteed to be the same as the original version. Be sure to specify the git commit hash of the Rust translation
   * If you like our translations, feel free to also cite [our preprint](https://doi.org/10.48550/arXiv.2608.13029)
 
+## Which C-Blosc2 this follows
+
+C-Blosc2 commit [`9f8723d1`](https://github.com/Blosc/c-blosc2/commit/9f8723d1) of 2026-12-21, two commits after release 3.10.1. Before that it was
+`22e744e0`, seven commits after 3.0.0.rc1. [`docs/upstream-migration/commits.tsv`](docs/upstream-migration/commits.tsv) says for each of the 551
+commits in between whether it was ported. Files can be exchanged with C-Blosc2 in both directions, but **do not use the Delta
+filter if C-Blosc2 before 3.4.1 has to read your files**: it can return wrong data without an error. See
+[`COMPATIBILITY.md`](docs/upstream-migration/COMPATIBILITY.md).
+
+## What is new
+
+- **Blizz**, a codec for numbers that chooses its own filters
+- **Files of any size can be edited**: chunks stay on disk, and a change writes only what is new
+- **File locking** like C-Blosc2, for several programs that use a file at the same time
+- **Less reading**: slices read only the blocks they need, and threads can read ahead
+- New functions: `Schunk::insert_buffer`, `flush`, `refresh`, `chunk_range`, `get_sparse_items`, `B2ndArray::select_sparse` and `read_slice_into`, single blocks of
+  variable-length chunks, and chunks that C-Blosc 1.x can read
+- BloscLZ 2.7.2, and automatic block sizes like in current C-Blosc2
+
+Code for earlier versions needs small changes, see [Changes of the API](docs/upstream-migration/COMPATIBILITY.md#changes-of-the-api).
+
 ## Features
 
 - **6 high-level codecs**: BloscLZ and Blizz (ported from C), LZ4, LZ4HC, Zlib, Zstd — all pure Rust
 - **4 high-level filters**: Shuffle, Bitshuffle, Delta, Truncated Precision
 - **Plugin codec/filter IDs**: Lower-level constants and registration APIs support NDLZ, ZFP, BYTEDELTA, INT_TRUNC, NDCELL, and NDMEAN paths.
-- **Frame format**: Compatible with C-Blosc2 `.b2frame` files (read and write)
-- **Lazy frame reads**: File-backed `LazySchunk` loads compressed chunks on demand
+- **Frame format**: Compatible with C-Blosc2 `.b2frame` files and sparse directories (read and write)
+- **Large files**: `Schunk`, `B2ndArray` and `LazySchunk` load compressed chunks on demand, and files are changed in place
+- **File locking**: Optional, with the same lock files as C-Blosc2
 - **Partial reads**: Slices read only the blocks they need from large chunks
 - **Read-ahead**: `blosc2_set_prefetch` or the environment variable `BLOSC_PREFETCH=<threads>` let threads read the next chunks of a slice, for network file systems and SSDs. Off by default, as in C-Blosc2
 - **VL-block chunks**: Pure-Rust variable-length block chunks with split/block decompression
@@ -45,9 +67,6 @@ Blosc2 is a block-oriented compressor optimized for binary data such as numerica
 ## Current Limitations
 
 - B2ND arrays have up to 16 dimensions, as in C-Blosc2. Array operations are tested against a simple dense model rather than by a port of every C-Blosc2 B2ND test.
-- Changes to a `Schunk` or `B2ndArray` opened from a file or a sparse directory are written back at once. Files are changed in place, so only new chunks, the index and the metadata are written, however large the file is. Other hard links to the file show the change, like with C-Blosc2. A new file for the whole frame is only needed in few cases, such as when other data follow the frame and leave no room; this is an error if the file has more than 64 MB or other hard links. A file or directory without the permission to write to it is not changed. `LazySchunk` is read-only.
-- In a sparse directory, only new and changed chunks and the index file are written on Unix. Chunks stay in their files, and opening does not read them. An updated chunk gets a new chunk ID, so a `Schunk` or `B2ndArray` that was opened before in the same process can go on reading its old chunks, whose files are removed after that. In another process, and for a `LazySchunk`, reading a removed chunk is an error; `refresh` goes on with the present ones. On other systems this is only so for appended chunks and for more than 64 MB; every other change writes the whole directory again.
-- Processes that change the same sparse directory use a lock on its index file (Unix only). A change gives an error if another process holds it for about 10 seconds. Without support for locks the whole directory is written, unless it has more than 64 MB. Some network file systems only lock out processes on the same machine. C-Blosc2 and older versions of this crate do not know the lock, so they must not change a directory at the same time.
 - NDMEAN cannot restore blocks that are smaller than its cell in the first dimension and larger in a later one. C-Blosc2 writes such arrays but cannot read them; here writing them is an error, unless no chunk needs the filter for reading.
 - As in C-Blosc2, writing gives an error for NDCELL with elements over 255 bytes, and for NDMEAN with elements that are not 4 or 8 bytes.
 - Views with added dimensions change the block shape that plugins see. Such views of ZFP arrays, and of some NDCELL and NDMEAN arrays, give errors when read; those of NDLZ arrays can be read but usually not written. C-Blosc2 gives wrong data for some ZFP views.
@@ -64,11 +83,84 @@ Default Cargo features statically enable the ported C global plugin algorithms:
 but leaves those built-in algorithms unavailable. There is no dynamic plugin
 loader.
 - The `*_c` helpers are Rust-shaped C-name compatibility adapters, not `extern "C"` ABI exports. Full C ABI compatibility would require a separate pointer-ownership and struct-layout layer.
-- These parts of the C API have no counterpart: user-defined I/O (`blosc2_register_io_cb`), tuners (`blosc2_register_tuner`), and a custom thread pool (`blosc2_set_threads_callback`). Files are read and written with the Rust standard library.
-- Frames are never mapped into memory, so `BLOSC2_IO_FILESYSTEM_MMAP`, `blosc2_stdio_mmap` and `BLOSC_PREFETCH_POPULATE` have no counterpart. If another process cuts a mapped file, the kernel kills the reader, and memory that others can change is no valid `&[u8]`. C-Blosc2 has mapping off by default too; there it made slices of cached files 1.0 to 1.5 times faster than its default. For slow storage there is `blosc2_set_prefetch`.
-- A `Schunk` or `B2ndArray` opened from a contiguous frame keeps this file open as long as it exists, so `BLOSC_MAX_CACHED_READERS` has no counterpart. `LazySchunk` and sparse frames open files only while they read.
+- These parts of the C API have no counterpart:
+  - Own functions for files (`blosc2_register_io_cb`), tuners (`blosc2_register_tuner`) and own thread pools (`blosc2_set_threads_callback`).
+  - Files mapped into memory (`BLOSC2_IO_FILESYSTEM_MMAP`, `blosc2_stdio_mmap`, `BLOSC_PREFETCH_POPULATE`). If another process cuts a mapped file, the kernel
+    kills the reader, and memory that others can change is no valid `&[u8]`. C-Blosc2 has mapping off by default too; there it made slices of cached files 1.0 to
+    1.5 times faster than its default. For slow storage there is `blosc2_set_prefetch`.
+  - Putting many changes into one (`blosc2_schunk_begin_updates`, `blosc2_schunk_end_updates`), and `blosc2_schunk_compact`. Each call is one change.
+  - `blosc2_decompress_ctx` for a lazy chunk. Use the functions of `LazySchunk`.
+  - The environment variables `BLOSC_TRACE`, `BLOSC_INFO`, `BTUNE_TRADEOFF` and `BLOSC_MAX_CACHED_READERS`.
 - B2ND does not currently model C's internal `chunk_cache_s`; this is treated as a performance gap rather than a correctness requirement until profiling shows otherwise.
 - Rust-generated frames target format compatibility with C-Blosc2, not byte-for-byte identical output for every offsets chunk or special-value encoding strategy.
+
+## Large files, and several programs
+
+A `Schunk` or `B2ndArray` that is opened from a file or a sparse directory reads only the index and the metadata. Chunks are read when they are used.
+Changes are written at once and in place: only the new chunks, the index and the metadata, however large the file is.
+
+```rust
+use blosc2_pure_rs::compress::{CParams, DParams};
+use blosc2_pure_rs::schunk::{Schunk, StdioParams};
+
+let dir = tempfile::tempdir().unwrap();
+let path = dir.path().join("data.b2frame");
+let mut schunk = Schunk::new(CParams::default(), DParams::default());
+schunk.append_buffer(&[1; 1000]).unwrap();
+schunk.append_buffer(&[2; 1000]).unwrap();
+schunk.to_file(path.to_str().unwrap()).unwrap();
+
+// Two handles of the file, as if they were in two programs
+let params = StdioParams { locking: true };
+let mut writer = Schunk::open_with(&path, 0, params).unwrap();
+let mut reader = Schunk::open_with(&path, 0, params).unwrap();
+
+writer.set_slice(500, &[3; 1000]).unwrap();
+writer.append_buffer(&[4; 1000]).unwrap();
+writer.flush().unwrap(); // on the disk now, also after a power failure
+
+assert_eq!(reader.get_slice(499, 2).unwrap(), [1, 3]);
+assert_eq!(reader.nchunks(), 2); // totals and metalayers need refresh()
+assert!(reader.refresh().unwrap());
+assert_eq!(reader.nchunks(), 3);
+```
+
+**What is atomic.** If the program is killed or a write fails, the file has the old or the new version.
+
+- A change with more than 48 MB of new compressed chunks is done in parts. Each part is complete in the file, but the whole change is not atomic, and other
+  programs can see the parts.
+- C-Blosc2 has no such protection: a file can be damaged if C-Blosc2 is killed while it changes it.
+- A power failure can damage the file, unless `flush()` was called after the last change.
+
+**Several programs.** Turn on locking if one program changes a file that others have open, in all of them: with `StdioParams { locking: true }`, or for all
+files with the environment variable `BLOSC_LOCKING=1`. C-Blosc2 since 3.2.0 uses the same lock files, called `data.b2frame.b2lock`, or `.b2lock` in a sparse directory.
+
+- Locking is off by default, as in C-Blosc2, and only protects from programs that use it too.
+- Without it, a handle shows the version that it knows until `refresh()` or its next change. If a chunk was overwritten, reading it is an error.
+  If one of the programs uses C-Blosc2, it can also give wrong data without an error.
+- There is no time limit for waiting. If a program needs the locks of several files, it should always take them in the same order.
+- Use the same path everywhere: programs that open a file through different links do not lock each other out.
+- C-Blosc2 does not support locking on NFS. On Linux it may work there; it was not tested.
+- WebAssembly has no locks.
+
+**After `fork()`**, a child process can go on using this crate. It gets new threads, and has none of the locks of its parent.
+
+**Free space.** Space of replaced and deleted chunks is used again by later changes. With long random editing, 2 to 10% of the file stayed unused, and
+more if it has few chunks (17 to 19% with 300 chunks). `cbytes` and `frame_len` include this space. `save` writes a new file without it. C-Blosc2 reads
+and changes such files, but does not use the space again. If it replaces a chunk by one of another size, it moves everything behind it.
+
+**When a file cannot be changed in place.** Some changes need a new file for the whole frame, for example if metalayers are added, or if other data
+follow the frame and leave no room. This is an error if the frame has more than 64 MB, or if the file has other hard links.
+
+**Sparse directories.** On Unix, only new chunks and the index are written. On other systems this holds for appended chunks and above 64 MB; other changes write
+the whole directory again. A replaced chunk gets a new file, and the old one is removed when nothing in this process uses it any more. In another process,
+reading a removed chunk is an error until `refresh()`. Programs with this crate also lock the index file while they change a directory (Unix only), and get an error
+if that lock is not free after about 10 seconds. C-Blosc2 does not know that lock, so use `BLOSC_LOCKING=1` together with it.
+
+**Slow storage.** `blosc2_set_prefetch` or the environment variable `BLOSC_PREFETCH=4` lets four threads read the next chunks of a slice. This helps on network
+file systems and SSDs, and makes a single hard disk slower. It is off by default.
+
+[`LARGE-FILES.md`](docs/upstream-migration/LARGE-FILES.md) has the design and measurements with a file of 1 TB.
 
 ## Installation
 
@@ -127,11 +219,16 @@ Options:
 - `--filter-meta`: Filter metadata byte. For `truncprec`, this is the retained precision in bits. Default: `0`
 - `--use-dict`: Enable codec dictionary training for supported codecs (`lz4`, `lz4hc`, `zstd`). Default: disabled.
 
+`blizz` runs without a filter unless one is given, because it chooses filters itself; other filters than `nofilter` are an error.
+
 Chunk-size guidance: keep the default for general file compression unless you have workload-specific measurements showing a better setting.
 
 ## Real-data Rust vs C-Blosc2 benchmarks
 
-Original benchmark baseline: the vendored `c-blosc2/` source is commit
+**These results are older than the update to C-Blosc2 `9f8723d1`.** Since then BloscLZ, the shuffle filters, the automatic
+block sizes and the LZ4 levels have changed, in both libraries.
+
+Original benchmark baseline: the C-Blosc2 source was commit
 `22e744e03c9e` (`git describe`: `v3.0.0.rc1-7-g22e744e0`).
 
 Latest rerun for the rustification benchmark roll-up: 2026-07-14 at Rust repo
@@ -156,7 +253,7 @@ tools/bench_against_c_blosc2.py \
 The script builds `target/release/blosc2` with the `cli` feature and builds a
 small C helper from `tools/c_blosc2_file_bench.c`. It uses
 `c-blosc2/build-ref/blosc/libblosc2.a` when present, otherwise it attempts a
-local CMake build of the vendored `c-blosc2/` tree. Pass `--rust-bin` or
+local CMake build of the C-Blosc2 source in `c-blosc2/`, which is not part of this repository. Pass `--rust-bin` or
 `--c-helper` to benchmark prebuilt binaries.
 
 Profiles:
@@ -412,6 +509,9 @@ These are local measurements, not universal truths. They are included to show th
 current translation status on one machine and should be rerun for your own data,
 compiler flags, CPU, storage, and call pattern.
 
+All tables below are from June 2026 and **older than the update to C-Blosc2 `9f8723d1`**, see
+[What is new](#what-is-new). They compare with C-Blosc2 `22e744e0` or the version in the `blosc2-rs` crate.
+
 ### Real-data CLI Check
 
 Latest direct CLI checks from June 12, 2026 used a 60.3 MB real-data byte corpus
@@ -488,11 +588,34 @@ Current reading:
 - All rows decode to identical bytes.
 - For serious tuning, rerun individual cases with `BLOSC2_COMPARE_ITERS=...`, `BLOSC2_COMPARE_CASE=...`, and `BLOSC2_COMPARE_THREADS=...`.
 
+### Blizz
+
+Blizz is for numbers. It looks at each block and chooses between shuffle, bit shuffle and byte differences, so set `typesize` and no filters:
+
+```rust
+use blosc2_pure_rs::compress::{compress, decompress, CParams};
+use blosc2_pure_rs::constants::*;
+
+let data: Vec<u8> = (0..10000u32).flat_map(|i| i.to_le_bytes()).collect();
+let cparams = CParams {
+    compcode: BLOSC_BLIZZ,
+    typesize: 4,
+    filters: [BLOSC_NOFILTER; BLOSC2_MAX_FILTERS],
+    ..Default::default()
+};
+let chunk = compress(&data, &cparams).unwrap();
+assert_eq!(decompress(&chunk).unwrap(), data);
+```
+
+Filters, prefilters, dictionaries, split blocks and Blosc1 chunks are errors with Blizz. **C-Blosc2 before 3.10 cannot read it.** C-Blosc2 calls its
+version 1.0.0beta1, so the format may still change there.
+
 ## Codec Comparison
 
 | Codec | Speed | Compression | Best for |
 |-------|-------|-------------|----------|
 | BloscLZ | Fast | Moderate | General purpose |
+| Blizz | Not measured here | Not measured here | Numbers, if all readers have C-Blosc2 3.10 or this crate |
 | LZ4 | Fastest | Moderate | Speed-critical |
 | LZ4HC | Slow | Good | High-compression LZ4 variant (pure Rust) |
 | Zlib | Slow | Good | Compatibility with zlib/deflate users |
@@ -533,7 +656,8 @@ required, prefer LZ4 for speed or Zstd for stronger compression.
 The full test suite cross-checks against C-Blosc2 via FFI and requires cmake,
 libclang, and C-Blosc2 sources. The `_ffi` feature uses `BLOSC2_C_SOURCE_DIR`
 when set, or the repo-local `c-blosc2/` directory otherwise. Packaged crates do
-not vendor that C source tree.
+not vendor that C source tree. The sources should be of the version named [above](#which-c-blosc2-this-follows); with
+others, some comparisons are skipped.
 
 ```bash
 BLOSC2_C_SOURCE_DIR=/path/to/c-blosc2 cargo test --all-features
