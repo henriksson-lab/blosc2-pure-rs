@@ -5662,7 +5662,9 @@ impl Schunk {
             data_cbytes += stored.len() as u64;
             data.push(stored);
         }
-        if sparse && next_id > u64::from(u32::MAX) + 1 {
+        if sparse
+            && (next_id > u64::from(u32::MAX) + 1 || !frame::sparse_ids_fit(&offsets, data_cbytes))
+        {
             return Ok(None);
         }
         let (header, tail) = frame::header_and_tail(self, &offsets, data_cbytes, sparse);
@@ -8616,6 +8618,9 @@ pub mod frame {
     /// Chunks that were changed have to be marked with [`NEW_SPARSE_CHUNK`]. Only those
     /// that were edited directly are found by their [`chunk_fingerprint`].
     ///
+    /// If [`sparse_ids_fit`] does not hold, everything is written. The frame then has fewer
+    /// bytes than its largest ID, so this costs little.
+    ///
     /// Chunk files are never overwritten: a new chunk gets a new ID, also in place of
     /// another one. As the largest ID never gets smaller, none is used a second time as
     /// long as the directory exists. So a reader with an old index gets the right chunk
@@ -8697,6 +8702,10 @@ pub mod frame {
             new_chunks.push((id, stored));
         }
 
+        if !sparse_ids_fit(&offsets, data_cbytes) {
+            // The IDs start from zero again in a new directory.
+            return Ok(None);
+        }
         let (header, tail) = header_and_tail(schunk, &offsets, data_cbytes, true);
         let new_chunks = new_chunks.iter().map(|(id, chunk)| (*id, chunk));
         let removed: Vec<u64> = unused.into_keys().collect();
@@ -9442,6 +9451,18 @@ pub mod frame {
         (next_id <= u64::from(u32::MAX) + 1).then_some(normalized)
     }
 
+    /// Whether C opens a sparse frame with these IDs and `data_cbytes` of compressed data.
+    /// Since 3.0.0 it checks IDs as if they were positions in a contiguous frame. Only
+    /// small frames that were changed often have larger ones. IDs counted from zero
+    /// always fit, as each chunk has a header.
+    pub(super) fn sparse_ids_fit(offsets: &[u64], data_cbytes: u64) -> bool {
+        offsets
+            .iter()
+            .filter(|&&offset| special_type_from_offset(offset).is_none())
+            .max()
+            .is_none_or(|max| max + BLOSC_EXTENDED_HEADER_LENGTH as u64 <= data_cbytes)
+    }
+
     /// Chunk file IDs (or special offsets) that a sparse frame of `schunk` gets:
     /// the present ones if they can be reused, otherwise counted from zero.
     pub(super) fn sparse_offsets(schunk: &Schunk) -> Vec<u64> {
@@ -9449,7 +9470,8 @@ pub mod frame {
             .frame_offsets
             .as_ref()
             .and_then(|offsets| normalized_sparse_offsets(schunk, offsets))
-            .map(|ids| ids.into_iter().map(unmarked_sparse_offset).collect());
+            .map(|ids| ids.into_iter().map(unmarked_sparse_offset).collect())
+            .filter(|ids: &Vec<u64>| sparse_ids_fit(ids, frame_data_cbytes(schunk) as u64));
         kept.unwrap_or_else(|| {
             let special_typesize = special_offset_typesize(schunk, derive_frame_chunksize(schunk));
             let mut ids = 0u64..;

@@ -240,6 +240,8 @@ fn single_changes_only_write_what_changed() {
 #[test]
 fn chunk_ids_are_not_used_again() {
     let _others = OTHER_WRITES.write().unwrap_or_else(|err| err.into_inner());
+    #[cfg(feature = "_ffi")]
+    let _blosc2 = common::Blosc2::new();
     let dir = tempfile::tempdir().unwrap();
     for (idx, reopen) in [false, true].into_iter().enumerate() {
         let path = dir.path().join(format!("frame{idx}"));
@@ -273,6 +275,44 @@ fn chunk_ids_are_not_used_again() {
             check(&path, &chunks);
             let kept: Vec<_> = opened.iter().map(|(l, c)| check_old(l, c)).collect();
             assert!(*kept.last().unwrap() >= 3, "{kept:?}");
+        }
+    }
+}
+
+/// C refuses sparse frames with IDs above the compressed size, less a chunk header.
+#[test]
+fn small_frames_changed_often_stay_readable_by_c() {
+    let _others = OTHER_WRITES.read().unwrap_or_else(|err| err.into_inner());
+    #[cfg(feature = "_ffi")]
+    let _blosc2 = common::Blosc2::new();
+    let dir = tempfile::tempdir().unwrap();
+    for (idx, reopen) in [false, true].into_iter().enumerate() {
+        let path = dir.path().join(format!("frame{idx}"));
+        let mut chunks: Vec<_> = (0..60).map(|idx| data(idx, 8)).collect();
+        schunk_of(&chunks).write_sparse_frame_dir(&path).unwrap();
+        let mut schunk = open(&path);
+        for step in 0..200 {
+            match step {
+                // The last chunk that is left has the largest ID.
+                0..59 => {
+                    chunks.remove(0);
+                    schunk.delete_chunk(0).unwrap();
+                }
+                59..160 => {
+                    chunks[0] = data(100 + step, 8);
+                    schunk.update_chunk(0, &chunks[0]).unwrap();
+                }
+                _ => {
+                    chunks.push(data(100 + step, 8));
+                    schunk.append_buffer(chunks.last().unwrap()).unwrap();
+                }
+            }
+            if reopen {
+                schunk = open(&path);
+            }
+            check(&path, &chunks);
+            let max_id = schunk_ids(&path).max().unwrap();
+            assert!(max_id + 32 <= schunk.cbytes as u64, "step {step}");
         }
     }
 }
