@@ -19,6 +19,7 @@ use crate::codecs;
 use crate::constants::*;
 use crate::filters;
 use crate::header::ChunkHeader;
+use crate::per_process::PerProcess;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -45,7 +46,7 @@ static GLOBAL_DELTA: AtomicBool = AtomicBool::new(false);
 /// Worker pools with their thread count, the most recently used one last.
 type ThreadPools = Vec<(i16, Arc<rayon::ThreadPool>)>;
 
-static THREAD_POOLS: Mutex<ThreadPools> = Mutex::new(Vec::new());
+static THREAD_POOLS: PerProcess<Mutex<ThreadPools>> = PerProcess::new(Mutex::default);
 /// Cached pools keep their idle threads, so only a few are worth keeping.
 const MAX_CACHED_THREAD_POOLS: usize = 4;
 const MEMCPY_PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
@@ -81,7 +82,7 @@ fn lock_thread_pools(cache: &Mutex<ThreadPools>) -> MutexGuard<'_, ThreadPools> 
 
 /// Drop the cached thread pools and the buffers that the calling thread keeps.
 pub(crate) fn free_cached_resources() {
-    lock_thread_pools(&THREAD_POOLS).clear();
+    lock_thread_pools(THREAD_POOLS.get()).clear();
     // They are gone already if this is called while the thread ends.
     let _ = DECOMPRESS_SCRATCH.try_with(RefCell::take);
     let _ = COMPRESS_SCRATCH.try_with(RefCell::take);
@@ -162,7 +163,10 @@ pub(crate) fn thread_pool_for_jobs(
     requested: i16,
     jobs: usize,
 ) -> Option<(Arc<rayon::ThreadPool>, i16)> {
-    thread_pool_for_jobs_from(&THREAD_POOLS, requested, jobs)
+    if jobs <= 1 || requested <= 1 {
+        return None;
+    }
+    thread_pool_for_jobs_from(THREAD_POOLS.get(), requested, jobs)
 }
 
 fn thread_pool_for_jobs_from(
@@ -14753,9 +14757,9 @@ pub(crate) mod tests {
 
     #[test]
     fn test_free_cached_resources_clears_thread_pool_cache() {
-        let pool_a = thread_pool_from(&THREAD_POOLS, 3).expect("expected cached thread pool");
+        let pool_a = thread_pool_from(THREAD_POOLS.get(), 3).expect("expected cached thread pool");
         free_cached_resources();
-        let pool_b = thread_pool_from(&THREAD_POOLS, 3).expect("expected fresh thread pool");
+        let pool_b = thread_pool_from(THREAD_POOLS.get(), 3).expect("expected fresh thread pool");
         assert!(!Arc::ptr_eq(&pool_a, &pool_b));
     }
 

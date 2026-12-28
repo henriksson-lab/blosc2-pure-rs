@@ -1,6 +1,7 @@
 //! Identity, locks, and names of frame files and directories.
 
 use super::*;
+use crate::per_process::PerProcess;
 
 /// When a file or directory was created, if that is known. Other processes can replace
 /// it by a new one that gets its inode. Changing it in place, renaming it and changing
@@ -101,8 +102,8 @@ impl FileIdentity {
 }
 
 /// Files and directories that a [`LazySchunk`] was opened from, by device and inode.
-static WATCHED_FRAMES: Mutex<std::collections::BTreeMap<(u64, u64), Weak<FrameWatch>>> =
-    Mutex::new(std::collections::BTreeMap::new());
+static WATCHED_FRAMES: PerProcess<Mutex<std::collections::BTreeMap<(u64, u64), Weak<FrameWatch>>>> =
+    PerProcess::new(Mutex::default);
 
 /// Shared by all [`LazySchunk`]s of one file or directory.
 #[derive(Debug)]
@@ -114,7 +115,7 @@ struct FrameWatch {
 
 impl Drop for FrameWatch {
     fn drop(&mut self) {
-        let mut watched = lock_recovering(&WATCHED_FRAMES);
+        let mut watched = lock_recovering(WATCHED_FRAMES.get());
         if watched
             .get(&self.file)
             .is_some_and(|watch| watch.strong_count() == 0)
@@ -144,7 +145,7 @@ impl FrameVersion {
     /// replaced or is held open.
     pub(super) fn of(metadata: &std::fs::Metadata) -> Self {
         let file = inode_of(metadata);
-        let mut watched = lock_recovering(&WATCHED_FRAMES);
+        let mut watched = lock_recovering(WATCHED_FRAMES.get());
         let watch = watched.get(&file).and_then(Weak::upgrade);
         let watch = watch.unwrap_or_else(|| {
             let is_gone = AtomicBool::new(false);
@@ -179,7 +180,7 @@ impl FrameVersion {
     pub(super) fn publish(metadata: &std::fs::Metadata) {
         if cfg!(unix) {
             let file = inode_of(metadata);
-            let watch = lock_recovering(&WATCHED_FRAMES).remove(&file);
+            let watch = lock_recovering(WATCHED_FRAMES.get()).remove(&file);
             if let Some(watch) = watch.and_then(|watch| watch.upgrade()) {
                 watch.is_gone.store(true, Ordering::SeqCst);
             }
@@ -221,20 +222,25 @@ pub(super) fn sframe_write_error(err: std::io::Error) -> &'static str {
     }
 }
 
+/// Number of locks of each kind below.
+const LOCKS: usize = 64;
+
 /// Locks for contiguous frame files, chosen by inode. Whoever changes a file in
 /// place writes; whoever reads its metadata, or a whole frame, reads. Replacing
 /// a file needs none of these, since the old one stays as it is.
-static FRAME_FILE_LOCKS: [RwLock<()>; 64] = [const { RwLock::new(()) }; 64];
+static FRAME_FILE_LOCKS: PerProcess<[RwLock<()>; LOCKS]> =
+    PerProcess::new(|| [const { RwLock::new(()) }; LOCKS]);
 
 /// Locks for changing a contiguous frame file while keeping what else is in it,
 /// in place or by replacing it. They are taken before [`FRAME_FILE_LOCKS`].
-static FRAME_FILE_WRITERS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+static FRAME_FILE_WRITERS: PerProcess<[Mutex<()>; LOCKS]> =
+    PerProcess::new(|| [const { Mutex::new(()) }; LOCKS]);
 
 /// Index of the locks of a file.
 fn frame_file_slot(file: &std::fs::File) -> usize {
     let identity = file.metadata().ok().and_then(|m| FileIdentity::of(&m));
     let inode = identity.map_or(0, |identity| identity.file.1);
-    (inode % FRAME_FILE_LOCKS.len() as u64) as usize
+    (inode % LOCKS as u64) as usize
 }
 
 /// Fail unless `metadata` is that of a regular file. Opening a FIFO waits for a writer,
@@ -271,7 +277,7 @@ pub(super) fn open_frame_file_for_change(
             check_is_regular_file(&metadata)?;
         }
         let file = options.open(path)?;
-        let guard = lock_recovering(&FRAME_FILE_WRITERS[frame_file_slot(&file)]);
+        let guard = lock_recovering(&FRAME_FILE_WRITERS.get()[frame_file_slot(&file)]);
         let id = |m: std::fs::Metadata| FileIdentity::of(&m).map(|identity| identity.file);
         let opened = id(file.metadata()?);
         if std::fs::metadata(path).is_ok_and(|metadata| id(metadata) == opened) {
@@ -283,14 +289,14 @@ pub(super) fn open_frame_file_for_change(
 
 /// Keep others from reading `file` while it is changed in place.
 pub(super) fn lock_frame_for_writing(file: &std::fs::File) -> RwLockWriteGuard<'static, ()> {
-    FRAME_FILE_LOCKS[frame_file_slot(file)]
+    FRAME_FILE_LOCKS.get()[frame_file_slot(file)]
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Keep `file` from being changed in place by another thread.
 pub(super) fn lock_frame_for_reading(file: &std::fs::File) -> RwLockReadGuard<'static, ()> {
-    FRAME_FILE_LOCKS[frame_file_slot(file)]
+    FRAME_FILE_LOCKS.get()[frame_file_slot(file)]
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -298,11 +304,13 @@ pub(super) fn lock_frame_for_reading(file: &std::fs::File) -> RwLockReadGuard<'s
 /// Locks for sparse frame directories, chosen by path since replacing one takes two
 /// renames. Whoever replaces or adds files writes; whoever reads files, reads. No
 /// codec, filter or other callback may run meanwhile.
-static SFRAME_LOCKS: [RwLock<()>; 64] = [const { RwLock::new(()) }; 64];
+static SFRAME_LOCKS: PerProcess<[RwLock<()>; LOCKS]> =
+    PerProcess::new(|| [const { RwLock::new(()) }; LOCKS]);
 
 /// Locks for whole changes of sparse frames, from reading what else is in the index
 /// file on. They are taken before [`SFRAME_LOCKS`].
-static SFRAME_WRITERS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+static SFRAME_WRITERS: PerProcess<[Mutex<()>; LOCKS]> =
+    PerProcess::new(|| [const { Mutex::new(()) }; LOCKS]);
 
 /// Index of the locks of a sparse frame directory. It is the same for all paths to
 /// it, also while the directory is being replaced and does not exist.
@@ -321,19 +329,19 @@ pub(super) fn sframe_slot(dir: &Path) -> usize {
     };
     let mut hasher = DefaultHasher::new();
     resolved.unwrap_or(dir).hash(&mut hasher);
-    (hasher.finish() % SFRAME_LOCKS.len() as u64) as usize
+    (hasher.finish() % LOCKS as u64) as usize
 }
 
 /// Keep the files of a sparse frame from being changed by another thread.
 pub(super) fn lock_sframe_for_reading(slot: usize) -> RwLockReadGuard<'static, ()> {
-    SFRAME_LOCKS[slot]
+    SFRAME_LOCKS.get()[slot]
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Keep others from using the files of a sparse frame while they are changed.
 pub(super) fn lock_sframe_for_writing(slot: usize) -> RwLockWriteGuard<'static, ()> {
-    SFRAME_LOCKS[slot]
+    SFRAME_LOCKS.get()[slot]
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -427,7 +435,7 @@ thread_local! {
 /// process may be waited for after that.
 pub(super) fn lock_sframe_writers(slot: usize) -> (MutexGuard<'static, ()>, Duration) {
     let start = Instant::now();
-    let guard = lock_recovering(&SFRAME_WRITERS[slot]);
+    let guard = lock_recovering(&SFRAME_WRITERS.get()[slot]);
     let left = SFRAME_LOCK_TIMEOUT.saturating_sub(start.elapsed());
     (guard, left.max(SFRAME_LOCK_MIN_TIMEOUT))
 }
