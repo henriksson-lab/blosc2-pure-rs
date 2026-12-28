@@ -4899,20 +4899,25 @@ fn compress_chunk_impl(
         let output_addr = output.as_mut_ptr() as usize;
         let block_metas: Vec<OnceLock<Result<ParallelBlockMeta, &'static str>>> =
             (0..nblocks).map(|_| OnceLock::new()).collect();
+        // As in decompression, threads take the next block when they are done with one.
+        let next_block = AtomicUsize::new(0);
         pool.in_place_scope(|scope| {
             let threads_usize = threads as usize;
             for worker_idx in 0..threads_usize {
                 let block_metas = &block_metas;
                 let slot_offsets = &slot_offsets;
                 let slot_lens = &slot_lens;
-                let range_start = nblocks * worker_idx / threads_usize;
-                let range_end = nblocks * (worker_idx + 1) / threads_usize;
+                let next_block = &next_block;
                 scope.spawn(move |_| {
                     with_compress_scratch(
                         cparams,
                         blocksize,
                         |buf1, buf2, compress_buf, prefilter_buf| {
-                            for block_idx in range_start..range_end {
+                            loop {
+                                let block_idx = next_block.fetch_add(1, Ordering::Relaxed);
+                                if block_idx >= nblocks {
+                                    break;
+                                }
                                 let start = block_idx * blocksize;
                                 let end = (start + blocksize).min(nbytes as usize);
                                 let is_leftover =
@@ -8735,8 +8740,8 @@ fn decompress_chunk_into_with_header(
             },
         )?;
     } else if let Some((pool, threads)) = thread_pool_for_jobs(dparams.nthreads, nblocks) {
-        // Parallel decompression (no delta filter). Match C's static schedule
-        // for the common unmasked case; keep dynamic scheduling for maskout.
+        // Parallel decompression (no delta filter). Threads take the next block when they
+        // are done with one, because blocks and cores differ in speed.
         let next_block = AtomicUsize::new(0);
         let output_addr = output.as_mut_ptr() as usize;
         let first_err = std::sync::Mutex::new(None::<&'static str>);
@@ -8755,11 +8760,10 @@ fn decompress_chunk_into_with_header(
                                 let is_leftover = block_idx == nblocks - 1 && bsize < blocksize;
                                 // SAFETY: `output` has `nbytes` bytes, stays borrowed
                                 // until the scope ends and is not used inside it. Blocks
-                                // do not overlap, and each goes to one job only: the
-                                // ranges below are disjoint, and so are the values of
-                                // the counter. The bytes can be uninitialized only with
-                                // a built-in codec and no postfilter, and those write
-                                // the block before reading it.
+                                // do not overlap, and each goes to one job only, as the
+                                // values of the counter differ. The bytes can be
+                                // uninitialized only with a built-in codec and no
+                                // postfilter, and those write the block before reading it.
                                 let block_out = unsafe {
                                     std::slice::from_raw_parts_mut(
                                         (output_addr as *mut u8).add(block_start),
@@ -8779,29 +8783,20 @@ fn decompress_chunk_into_with_header(
                                     dparams,
                                     scratch1,
                                     scratch2,
-                                    rayon::current_thread_index().unwrap_or(0) as i32,
+                                    worker_idx as i32,
                                     layout.block_limits[block_idx],
                                 )
                             };
 
-                            if maskout.is_none() {
-                                let blocks_per_thread = nblocks.div_ceil(threads as usize);
-                                let start = worker_idx * blocks_per_thread;
-                                let end = (start + blocks_per_thread).min(nblocks);
-                                for block_idx in start..end {
-                                    decompress_one(block_idx)?;
+                            loop {
+                                let block_idx = next_block.fetch_add(1, Ordering::Relaxed);
+                                if block_idx >= nblocks {
+                                    break;
                                 }
-                            } else {
-                                loop {
-                                    let block_idx = next_block.fetch_add(1, Ordering::Relaxed);
-                                    if block_idx >= nblocks {
-                                        break;
-                                    }
-                                    if block_is_masked(maskout, block_idx) {
-                                        continue;
-                                    }
-                                    decompress_one(block_idx)?;
+                                if block_is_masked(maskout, block_idx) {
+                                    continue;
                                 }
+                                decompress_one(block_idx)?;
                             }
                             Ok(())
                         };
