@@ -384,7 +384,7 @@ M6	4b0a63c7	2026-11-06	docs/build	Add an example for blosc2_schunk_begin_updates
 M6	402b4f55	2026-11-05	port	Keep prefilters and postfilters away from vlmetalayer content		b2nd.c blosc2.h schunk.c	open
 M6	b5d24a03	2026-11-05	n/a	Drop the unused idle_cv of the shared thread pools		blosc2.c	open
 M6	a9fe8f23	2026-11-05	n/a	Give bitshuffle a scratch buffer instead of allocating one per block		bitshuffle-altivec.c bitshuffle-altivec.h bitshuffle-avx2.c bitshuffle-avx2.h bitshuffle-avx512.c bitshuffle-avx512.h	open
-M6	a5855830	2026-11-05	merge	Merge whole trailing dimensions in orthogonal selection copies		b2nd.c	open
+M6	a5855830	2026-11-05	speed	Merge whole trailing dimensions in orthogonal selection copies		b2nd.c	open
 M6	33543d0b	2026-11-06	speed	prefetch: check only the needed blocks of partly read chunks for residency		prefetch.c	open
 M6	4ab03ea2	2026-11-06	n/a	Do not free never-set chunk pointers when copying a damaged frame		frame.c	open
 M6	91a73e83	2026-11-06	n/a	Free the context on every error path of blosc2_create_cctx()		blosc2.c	open

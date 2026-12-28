@@ -441,6 +441,13 @@ other = "blosc2_schunk_get_slice_buffer"
 other_path = "c-blosc2/blosc/schunk.c"
 
 [[entries]]
+rust = "get_sparse_items"
+rust_path = "src/schunk.rs"
+rust_class = "Schunk"
+other = "blosc2_schunk_get_sparse_buffer"
+other_path = "c-blosc2/blosc/schunk.c"
+
+[[entries]]
 rust = "set_slice_items"
 rust_path = "src/schunk.rs"
 rust_class = "Schunk"
@@ -636,6 +643,12 @@ other_path = "c-blosc2/blosc/b2nd.c"
 rust = "b2nd_get_slice_cbuffer"
 rust_path = "src/b2nd.rs"
 other = "b2nd_get_slice_cbuffer"
+other_path = "c-blosc2/blosc/b2nd.c"
+
+[[entries]]
+rust = "b2nd_get_sparse_cbuffer"
+rust_path = "src/b2nd.rs"
+other = "b2nd_get_sparse_cbuffer"
 other_path = "c-blosc2/blosc/b2nd.c"
 
 [[entries]]
