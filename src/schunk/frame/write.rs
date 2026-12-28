@@ -40,7 +40,7 @@ impl<'a> FrameParts<'a> {
     }
 
     /// Reads no more than the header of a chunk, except for special ones, which are small.
-    fn place(&self, chunk: EditedChunk<'_>) -> Result<ChunkPlace, &'static str> {
+    fn place(&self, chunk: EditedChunk<'_>) -> Result<ChunkPlace, Error> {
         let special_typesize = self.info.special_typesize();
         if let EditedChunk::Old(idx) = chunk {
             let header = self.contents.chunk_header(idx)?;
@@ -973,7 +973,9 @@ mod tests {
         );
         assert_eq!(
             schunk.set_slice(0, b"RED"),
-            Err("Cannot set byte slices on VL-block chunks")
+            Err(Error::NotAllowed(
+                "Cannot set byte slices on VL-block chunks"
+            ))
         );
         assert_eq!(schunk.decompress_vlblock(0, 0).unwrap(), b"red\0");
         assert_eq!(schunk.decompress_vlblock(0, 1).unwrap(), b"green-green\0");
@@ -1011,7 +1013,7 @@ mod tests {
         regular.append_buffer(b"regular").unwrap();
         assert_eq!(
             regular.decompress_vlblock(0, 0),
-            Err("Schunk does not contain VL-block chunks")
+            Err(Error::NotAllowed("Schunk does not contain VL-block chunks"))
         );
 
         let dir = tempfile::tempdir().unwrap();

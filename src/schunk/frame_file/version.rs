@@ -2,7 +2,9 @@
 
 use super::free_space::{FreeSpace, LIMIT};
 use super::storage::{read_file_at, Shared, Storage};
-use super::{corrupt, marker_at, FrameError, FrameFile, Marker, MARKER, MARKER_STAMP};
+use super::{
+    corrupt, corrupt_part, marker_at, FrameError, FrameFile, Marker, MARKER, MARKER_STAMP,
+};
 use crate::compress::{self, MaskOf, StoredChunk, FIRST_READ};
 use crate::constants::*;
 use crate::header::ChunkHeader;
@@ -667,7 +669,7 @@ impl Version {
         index.extend(read_dense(store, index_pos + rest, index_len - rest)?);
         let most_stored = (cbytes / rest).min(index_len.saturating_mul(MAX_INDEX_RATIO));
         let most_stored = usize::try_from(most_stored).unwrap_or(usize::MAX);
-        let raw = frame::decompress_offsets(&index, most_stored).map_err(FrameError::Corrupt)?;
+        let raw = frame::decompress_offsets(&index, most_stored).map_err(corrupt_part)?;
         if raw.len() % 8 != 0 {
             return Err(corrupt("invalid index"));
         }
@@ -884,7 +886,7 @@ impl Version {
     pub(super) fn special_chunk_of(&self, mark: u64, nbytes: i64) -> Result<Vec<u8>, FrameError> {
         let size = usize::try_from(nbytes).unwrap_or(0);
         frame::special_chunk_from_offset(mark, 0, 1, nbytes, size, self.blocksize(), &self.spec())
-            .map_err(FrameError::Corrupt)
+            .map_err(corrupt_part)
     }
 
     /// Where the frame ends, counted like the offsets.
@@ -956,13 +958,13 @@ impl Version {
     }
 
     pub fn metalayers(&self) -> Result<Vec<Metalayer>, FrameError> {
-        frame::parse_metalayers(&self.header).map_err(FrameError::Corrupt)
+        frame::parse_metalayers(&self.header).map_err(corrupt_part)
     }
 
     pub fn vlmetalayers(&self) -> Result<Vec<Metalayer>, FrameError> {
         let has_vlmeta = self.header[HAS_VLMETA] == 0xc3;
         let parsed = frame::parse_vlmetalayers(&self.trailer, has_vlmeta);
-        Ok(parsed.map_err(FrameError::Corrupt)?.layers)
+        Ok(parsed.map_err(corrupt_part)?.layers)
     }
 
     /// Header of the chunk stored at `offset`.
@@ -982,8 +984,7 @@ impl Version {
     fn parse_header(&self, start: &[u8], room: u64) -> Result<ChunkHeader, FrameError> {
         let header = frame::read_frame_chunk_header(start)
             .map_err(|_| corrupt("invalid header of a chunk"))?;
-        frame::validate_embedded_chunk_header(&header, &self.spec())
-            .map_err(FrameError::Corrupt)?;
+        frame::validate_embedded_chunk_header(&header, &self.spec()).map_err(corrupt_part)?;
         if header.cbytes as u64 > room {
             return Err(corrupt("a chunk is longer than the data"));
         }
@@ -1096,7 +1097,7 @@ impl<S: Storage> Snapshot<S> {
             self.blocksize(),
             &self.spec(),
         )
-        .map_err(FrameError::Corrupt)
+        .map_err(corrupt_part)
     }
 
     /// Keep others that use locks from changing the frame, or from reading it, too. `None` if

@@ -323,7 +323,10 @@ fn lazy_open_checks_the_size_of_stored_chunks_with_a_dictionary_flag() {
     std::fs::write(&path, &frame).unwrap();
     assert!(Schunk::from_contiguous_frame(&frame).is_err());
     let err = Schunk::open_lazy_frame(&path).err().unwrap();
-    assert!(err.contains("invalid memcpyed chunk size"), "{err}");
+    assert!(
+        err.to_string().contains("invalid memcpyed chunk size"),
+        "{err}"
+    );
 }
 
 #[cfg(feature = "plugin-bytedelta")]
@@ -480,7 +483,7 @@ fn fifos_in_place_of_frame_files_are_refused() {
     let fifo = dir.path().join("fifo");
     replace_by_fifo(&fifo);
     // A chunk file is only looked at when a lazy schunk uses it.
-    fn is_refused(lazy: Result<LazySchunk, String>) -> bool {
+    fn is_refused(lazy: Result<LazySchunk, blosc2_pure_rs::Error>) -> bool {
         lazy.and_then(|lazy| lazy.decompress_chunk(1)).is_err()
     }
     let opens: [fn(&Path) -> bool; 9] = [
@@ -491,8 +494,8 @@ fn fifos_in_place_of_frame_files_are_refused() {
         |path| Schunk::open_sparse_frame(path).is_err(),
         |path| is_refused(Schunk::open_lazy_sparse_frame(path)),
         |path| {
-            let (code, lazy) = blosc2_schunk_open_c(path.to_str().unwrap());
-            is_refused(lazy.ok_or(code.to_string()))
+            let (_, lazy) = blosc2_schunk_open_c(path.to_str().unwrap());
+            is_refused(lazy.ok_or(Error::NotAllowed("not opened")))
         },
         |path| B2ndArray::open(path).is_err(),
         |path| b2nd_open_offset_c(path, 0).0 < 0,

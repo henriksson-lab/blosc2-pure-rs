@@ -4,7 +4,8 @@ use super::*;
 
 /// Chunks of the index to look at for the end of a chunk, as in C-Blosc2.
 const END_LOOKAHEAD: usize = 64;
-const NO_FRAME_FILE: &str = "Only contiguous frames on disk have their chunks in one file";
+const NO_FRAME_FILE: Error =
+    Error::NotAllowed("Only contiguous frames on disk have their chunks in one file");
 
 impl Schunk {
     /// Place and length of a chunk in the file of an attached contiguous frame, for example
@@ -13,7 +14,7 @@ impl Schunk {
     /// The length goes to the next chunk. This is the compressed size if the chunks were
     /// written in order, otherwise it can be more. It is 0 for chunks that are only a mark
     /// in the index, such as zeros.
-    pub fn chunk_range(&self, nchunk: usize) -> Result<(u64, u64), &'static str> {
+    pub fn chunk_range(&self, nchunk: usize) -> Result<(u64, u64), Error> {
         let frame = self.attached_frame.as_ref();
         let stored = frame.and_then(|frame| match frame.storage {
             FrameStorage::Contiguous => Some((frame.offset, self.stored_frame()?)),
@@ -21,7 +22,9 @@ impl Schunk {
         });
         let (frame_offset, stored) = stored.ok_or(NO_FRAME_FILE)?;
         let offsets = stored.offsets();
-        let &start = offsets.get(nchunk).ok_or("Chunk index out of range")?;
+        let &start = offsets
+            .get(nchunk)
+            .ok_or(Error::OutOfRange("Chunk index out of range"))?;
         let is_stored = |&offset: &u64| offset >> 63 == 0;
         let data = frame_offset + stored.header_len() as u64;
         if !is_stored(&start) {
@@ -29,7 +32,7 @@ impl Schunk {
         }
         let data_end = stored.data_cbytes();
         if start + BLOSC_EXTENDED_HEADER_LENGTH as u64 > data_end {
-            return Err("The chunk is outside of the frame");
+            return Err(Error::Invalid("The chunk is outside of the frame"));
         }
         let mut following = offsets[nchunk + 1..].iter().take(END_LOOKAHEAD).copied();
         let next = following.find(is_stored);
@@ -47,13 +50,14 @@ impl Schunk {
     ///
     /// For a sparse frame the first call goes through the files of all chunks, later ones
     /// only through those that are new since the last one.
-    pub fn flush(&self) -> std::io::Result<()> {
+    pub fn flush(&self) -> Result<(), Error> {
         let Some(frame) = &self.attached_frame else {
             return Ok(());
         };
         if self.has_waiting_updates() {
-            let err = "The changes since begin_updates are only written by end_updates";
-            return Err(std::io::Error::other(err));
+            return Err(Error::NotAllowed(
+                "The changes since begin_updates are only written by end_updates",
+            ));
         }
         let path = resolve_symlink(&frame.path);
         if frame.storage == FrameStorage::Contiguous {
@@ -62,7 +66,7 @@ impl Schunk {
             self.flush_sparse_frame(&path)?;
         }
         // The name of a new file.
-        path.parent().map_or(Ok(()), sync_dir)
+        Ok(path.parent().map_or(Ok(()), sync_dir)?)
     }
 
     fn flush_sparse_frame(&self, path: &Path) -> std::io::Result<()> {
@@ -193,10 +197,9 @@ pub fn blosc2_schunk_get_chunk_range(
 
 /// C-style form of [`Schunk::flush`].
 pub fn blosc2_schunk_flush(schunk: &Schunk) -> i32 {
-    schunk.flush().map_or_else(
-        |err| schunk_file_write_error_code(&err),
-        |()| BLOSC2_ERROR_SUCCESS,
-    )
+    schunk
+        .flush()
+        .map_or_else(schunk_file_write_error_code, |()| BLOSC2_ERROR_SUCCESS)
 }
 
 /// C-style form of [`Schunk::to_contiguous_frame_in`]. Returns the length of the frame.

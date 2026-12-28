@@ -155,7 +155,7 @@ fn change_sframe(
         path.is_ok_and(|path| std::fs::symlink_metadata(path).is_err())
     });
 
-    let chunk_of = |chunk| chunks.edited_chunk(chunk).map_err(StoreError::Unreadable);
+    let chunk_of = |chunk| chunks.edited_chunk(chunk).map_err(StoreError::Other);
     let gone = edit.replaced.iter().map(|&(idx, _)| idx);
     let gone = gone.chain(edit.deleted.iter().copied());
     let mut removed: Vec<u64> = gone.map(|idx| old.offsets[idx]).collect();
@@ -954,7 +954,10 @@ mod tests {
         let mut replacement = Schunk::new(CParams::default(), DParams::default());
         replacement.append_buffer(b"replacement").unwrap();
         let err = replacement.write_sparse_frame_dir(&path).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::io::Error::from(err).kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
 
         let restored = Schunk::open_sparse_frame(&path).unwrap();
         assert_eq!(restored.decompress_all().unwrap(), b"original");

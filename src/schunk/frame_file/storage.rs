@@ -2,6 +2,7 @@
 
 use super::version::Mark;
 use super::{lock, State};
+use crate::error::Error;
 use crate::schunk::frame_lock::{FrameLock, FrameLockGuard, StdioParams, LOCK_FAILED};
 use crate::schunk::locks::resolve_symlink;
 use crate::schunk::storage::ContiguousFrameStagingFile;
@@ -297,7 +298,7 @@ impl Storage for DiskFile {
                 }
                 Err(std::fs::TryLockError::Error(err)) => {
                     let what = format!("{LOCK_FAILED}: {err}");
-                    return Err(io::Error::new(err.kind(), what));
+                    return Err(io::Error::new(err.kind(), Error::Lock(what.into())));
                 }
             }
         }

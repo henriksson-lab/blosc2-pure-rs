@@ -303,11 +303,8 @@ fn super_chunks_follow_with_locks() {
         match path.extension() {
             Some(_) => one
                 .refresh()
-                .and_then(|_| one.to_file(path.to_str().unwrap()).map_err(|_| "to_file")),
-            None => one.refresh().and_then(|_| {
-                one.write_sparse_frame_dir(path)
-                    .map_err(|_| "to a directory")
-            }),
+                .and_then(|_| one.to_file(path.to_str().unwrap())),
+            None => one.refresh().and_then(|_| one.write_sparse_frame_dir(path)),
         }
         .unwrap();
         two.append_buffer(&data(9)).unwrap();

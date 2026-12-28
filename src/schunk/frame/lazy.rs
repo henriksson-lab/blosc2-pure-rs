@@ -3,14 +3,14 @@
 use super::*;
 use frame_file::FrameFile;
 
-/// Fill `buf` from `offset` in the file. `context` is used as a prefix in error messages.
+/// Fill `buf` from `offset` in the file. `context` tells in errors what failed.
 pub(in crate::schunk) fn read_exact_at(
     file: &std::fs::File,
     offset: u64,
     buf: &mut [u8],
-    context: &str,
-) -> Result<(), String> {
-    frame_file::read_file_at(file, buf, offset).map_err(|e| format!("{context}: read failed: {e}"))
+    context: &'static str,
+) -> Result<(), Error> {
+    frame_file::read_file_at(file, buf, offset).map_err(Error::io(context))
 }
 
 #[cfg(test)]
@@ -27,14 +27,14 @@ pub(super) fn read_chunk_header_at(
     file: &std::fs::File,
     pos: u64,
     data_end: u64,
-) -> Result<ChunkHeader, String> {
+) -> Result<ChunkHeader, Error> {
     #[cfg(test)]
     HEADER_READS.set(HEADER_READS.get() + 1);
     if pos
         .checked_add(BLOSC_MIN_HEADER_LENGTH as u64)
         .is_none_or(|end| end > data_end)
     {
-        return Err("Invalid frame: data section ends inside chunk header".into());
+        return Err(Error::Frame("data section ends inside chunk header"));
     }
 
     // Both sizes at once, since a frame can have very many chunks.
@@ -44,14 +44,15 @@ pub(super) fn read_chunk_header_at(
     let extended = (header[BLOSC2_CHUNK_FLAGS] & BLOSC_DOSHUFFLE != 0)
         && (header[BLOSC2_CHUNK_FLAGS] & BLOSC_DOBITSHUFFLE != 0);
     if extended && len < BLOSC_EXTENDED_HEADER_LENGTH {
-        return Err("Invalid frame: data section ends inside extended chunk header".into());
+        return Err(Error::Frame(
+            "data section ends inside extended chunk header",
+        ));
     }
     let len = match extended {
         true => BLOSC_EXTENDED_HEADER_LENGTH,
         false => BLOSC_MIN_HEADER_LENGTH,
     };
-    read_frame_chunk_header(&header[..len])
-        .map_err(|_| "Invalid frame: invalid chunk header".to_string())
+    read_frame_chunk_header(&header[..len]).map_err(|_| Error::Frame("invalid chunk header"))
 }
 
 /// Check the header of the chunk at `pos` like when a frame is opened, for a frame of
@@ -61,7 +62,7 @@ pub(in crate::schunk) fn check_regular_chunk_at(
     pos: u64,
     data_end: u64,
     nbytes: usize,
-) -> Result<usize, String> {
+) -> Result<usize, Error> {
     let header = read_chunk_header_at(file, pos, data_end)?;
     validate_embedded_chunk_header(
         &header,
@@ -70,10 +71,10 @@ pub(in crate::schunk) fn check_regular_chunk_at(
         },
     )?;
     if header.vl_blocks() {
-        return Err("Invalid frame: VL-block flag mismatch".into());
+        return Err(Error::Frame("VL-block flag mismatch"));
     }
     if usize::try_from(header.nbytes) != Ok(nbytes) {
-        return Err("Invalid frame: chunk size does not fit the frame".into());
+        return Err(Error::Frame("chunk size does not fit the frame"));
     }
     Ok(header.cbytes as usize)
 }
@@ -92,7 +93,7 @@ pub(super) fn chunks_on_use(
     blocksize: i32,
     data: Option<(u64, u64)>,
     open: impl FnOnce(u64) -> Option<std::fs::File>,
-) -> Result<Option<LazyChunksOnUse>, String> {
+) -> Result<Option<LazyChunksOnUse>, Error> {
     let count = offsets.len();
     let expected = expected_nchunks_from_frame(nbytes, chunksize)?;
     let Some(&last) = offsets.last().filter(|_| expected == Some(count)) else {
@@ -104,7 +105,7 @@ pub(super) fn chunks_on_use(
     let mut stored: Vec<u64> = Vec::new();
     stored
         .try_reserve_exact(count)
-        .map_err(|_| "Failed to allocate frame chunks".to_string())?;
+        .map_err(|_| Error::OutOfMemory("Failed to allocate frame chunks"))?;
     for &offset in offsets {
         match special_type_from_offset(offset) {
             Some(special) if usize::from(special) < specials.len() => {
@@ -122,8 +123,8 @@ pub(super) fn chunks_on_use(
     }
     for special in (0u8..).zip(specials).filter(|s| s.1).map(|s| s.0) {
         let chunk = synthetic_special_chunk_with_spec(special, chunksize, blocksize, spec)?;
-        let header = ChunkHeader::read(&chunk)
-            .map_err(|_| "Invalid frame: invalid special chunk header".to_string())?;
+        let header =
+            ChunkHeader::read(&chunk).map_err(|_| Error::Frame("invalid special chunk header"))?;
         validate_embedded_chunk_header(&header, spec)?;
     }
 
@@ -148,7 +149,7 @@ pub(super) fn chunks_on_use(
     let mut cbytes = Vec::new();
     cbytes
         .try_reserve_exact(count)
-        .map_err(|_| "Failed to allocate frame chunks".to_string())?;
+        .map_err(|_| Error::OutOfMemory("Failed to allocate frame chunks"))?;
     cbytes.resize_with(count, || AtomicU32::new(0));
     let chunks = LazyChunksOnUse {
         offsets: offsets.to_vec(),
@@ -162,7 +163,9 @@ pub(super) fn chunks_on_use(
     // C can move the smaller chunk to another place. It keeps the total size, so
     // then the last chunk is not the size that is left for it.
     if !last_is_special {
-        let mut chunk = chunks.get(count - 1).ok_or("Chunk index out of range")?;
+        let mut chunk = chunks
+            .get(count - 1)
+            .ok_or(Error::OutOfRange("Chunk index out of range"))?;
         let Some(file) = open(last) else {
             return Ok(None);
         };
@@ -204,13 +207,13 @@ pub(super) fn unknown_size_chunk_ref(offset: u64, special: u8) -> LazyChunkRef {
 }
 
 /// Read a frame lazily and return file-backed chunk references.
-pub fn read_lazy_frame(path: &Path) -> Result<LazySchunk, String> {
+pub fn read_lazy_frame(path: &Path) -> Result<LazySchunk, Error> {
     read_lazy_frame_at(path, 0)
 }
 
 /// Read a frame lazily from a byte offset and return file-backed chunk references.
-pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, String> {
-    let mut file = open_frame_file(path).map_err(|e| format!("Failed to open frame file: {e}"))?;
+pub fn read_lazy_frame_at(path: &Path, base_offset: u64) -> Result<LazySchunk, Error> {
+    let mut file = open_frame_file(path).map_err(Error::io("Failed to open frame file"))?;
     let _lock = lock_frame_for_reading(&file);
     read_unchanged_frame(&mut file, base_offset, |file| {
         let mut lazy = read_lazy_frame_from(file, path, base_offset)?;
@@ -226,17 +229,17 @@ fn read_lazy_frame_from(
     file: &mut std::fs::File,
     path: &Path,
     base_offset: u64,
-) -> Result<LazySchunk, String> {
+) -> Result<LazySchunk, Error> {
     let metadata = file
         .metadata()
-        .map_err(|e| format!("Failed to stat frame file: {e}"))?;
+        .map_err(Error::io("Failed to stat frame file"))?;
     let version = FrameVersion::of(&metadata, path);
     let file_len = metadata.len();
     let remaining_len = file_len
         .checked_sub(base_offset)
-        .ok_or_else(|| "Frame offset beyond end of file".to_string())?;
+        .ok_or(Error::Invalid("Frame offset beyond end of file"))?;
     if remaining_len < FRAME_HEADER_MIN_LEN as u64 {
-        return Err("Frame too small".into());
+        return Err(Error::Frame("too small"));
     }
 
     let mut header = vec![0u8; FRAME_HEADER_MIN_LEN];
@@ -248,27 +251,27 @@ fn read_lazy_frame_from(
     )?;
 
     if header[0] != MSGPACK_FIXARRAY_14 {
-        return Err(format!("Invalid frame marker: 0x{:02X}", header[0]));
+        return Err(Error::Frame("wrong marker"));
     }
     if header[1] != MSGPACK_STR8 || &header[2..10] != FRAME_MAGIC {
-        return Err("Invalid frame magic".into());
+        return Err(Error::Frame("magic"));
     }
     if header[10] != MSGPACK_INT32 {
-        return Err("Expected int32 for header_size".into());
+        return Err(Error::Frame("expected int32 for header_size"));
     }
     let header_size_i32 = i32::from_be_bytes(header[11..15].try_into().unwrap());
     if header_size_i32 < FRAME_HEADER_MIN_LEN as i32 {
-        return Err("Invalid frame header size".into());
+        return Err(Error::Frame("header size"));
     }
     let header_size = header_size_i32 as usize;
     if header_size as u64 > remaining_len {
-        return Err("Frame truncated before data section".into());
+        return Err(Error::Frame("truncated before data section"));
     }
-    resize_zeroed_fallible(&mut header, header_size, "frame header")?;
+    resize_zeroed_fallible(&mut header, header_size)?;
     if header_size > FRAME_HEADER_MIN_LEN {
         let extended_offset = base_offset
             .checked_add(FRAME_HEADER_MIN_LEN as u64)
-            .ok_or_else(|| "Invalid frame: header offset overflow".to_string())?;
+            .ok_or(Error::Frame("header offset overflow"))?;
         read_exact_at(
             file,
             extended_offset,
@@ -279,27 +282,26 @@ fn read_lazy_frame_from(
     let metalayers = parse_metalayers(&header)?;
 
     if header[15] != MSGPACK_UINT64 {
-        return Err("Expected uint64 for frame_size".into());
+        return Err(Error::Frame("expected uint64 for frame_size"));
     }
     let frame_size_u64 = u64::from_be_bytes(header[16..24].try_into().unwrap());
     if frame_size_u64 < header_size as u64 || frame_size_u64 > remaining_len {
-        return Err("Invalid frame size".into());
+        return Err(Error::Frame("size"));
     }
-    let frame_size =
-        usize::try_from(frame_size_u64).map_err(|_| "Invalid frame size".to_string())?;
+    let frame_size = usize::try_from(frame_size_u64).map_err(|_| Error::Frame("size"))?;
 
     if header[24] != MSGPACK_STR4 {
-        return Err("Expected fixstr(4) for flags".into());
+        return Err(Error::Frame("expected fixstr(4) for flags"));
     }
     let general_flags = header[25];
     let frame_version = general_flags & 0x0F;
     if frame_version > BLOSC2_VERSION_FRAME_FORMAT {
-        return Err("Invalid frame: unsupported frame version".into());
+        return Err(Error::Frame("unsupported frame version"));
     }
     let frame_vlblocks = general_flags & FRAME_VL_BLOCKS != 0;
     let variable_chunks = general_flags & FRAME_VARIABLE_CHUNKS != 0;
     if header[26] != 0 {
-        return Err("Invalid frame: unsupported frame type".into());
+        return Err(Error::Frame("unsupported frame type"));
     }
 
     let codec_flags = header[27];
@@ -315,60 +317,60 @@ fn read_lazy_frame_from(
     let splitmode = decode_frame_splitmode(header[28]);
 
     if header[29] != MSGPACK_INT64 {
-        return Err("Expected int64 for nbytes".into());
+        return Err(Error::Frame("expected int64 for nbytes"));
     }
     let nbytes = i64::from_be_bytes(header[30..38].try_into().unwrap());
     if nbytes < 0 {
-        return Err("Invalid frame: negative nbytes".into());
+        return Err(Error::Frame("negative nbytes"));
     }
     if header[38] != MSGPACK_INT64 {
-        return Err("Expected int64 for cbytes".into());
+        return Err(Error::Frame("expected int64 for cbytes"));
     }
     let cbytes = i64::from_be_bytes(header[39..47].try_into().unwrap());
 
     if header[47] != MSGPACK_INT32 {
-        return Err("Expected int32 for typesize".into());
+        return Err(Error::Frame("expected int32 for typesize"));
     }
     let typesize = i32::from_be_bytes(header[48..52].try_into().unwrap());
     if !(1..=BLOSC2_MAXTYPESIZE as i32).contains(&typesize) {
-        return Err("Invalid frame: invalid typesize".into());
+        return Err(Error::Frame("invalid typesize"));
     }
     if header[52] != MSGPACK_INT32 {
-        return Err("Expected int32 for blocksize".into());
+        return Err(Error::Frame("expected int32 for blocksize"));
     }
     let blocksize = i32::from_be_bytes(header[53..57].try_into().unwrap());
     if blocksize < 0 {
-        return Err("Invalid frame: negative blocksize".into());
+        return Err(Error::Frame("negative blocksize"));
     }
     if header[57] != MSGPACK_INT32 {
-        return Err("Expected int32 for chunksize".into());
+        return Err(Error::Frame("expected int32 for chunksize"));
     }
     let chunksize_i32 = i32::from_be_bytes(header[58..62].try_into().unwrap());
     if chunksize_i32 < -1 || (chunksize_i32 == -1 && (nbytes != 0 || cbytes != 0)) {
-        return Err("Invalid frame: negative chunksize".into());
+        return Err(Error::Frame("negative chunksize"));
     }
     let chunksize = chunksize_i32.max(0) as usize;
     if variable_chunks && chunksize != 0 {
-        return Err("Invalid frame: variable chunk flag with nonzero chunksize".into());
+        return Err(Error::Frame("variable chunk flag with nonzero chunksize"));
     }
 
     if header[62] != MSGPACK_INT16 {
-        return Err("Expected int16 for nthreads_comp".into());
+        return Err(Error::Frame("expected int16 for nthreads_comp"));
     }
     if header[65] != MSGPACK_INT16 {
-        return Err("Expected int16 for nthreads_decomp".into());
+        return Err(Error::Frame("expected int16 for nthreads_decomp"));
     }
     let has_vlmeta = match header[68] {
         MSGPACK_TRUE => true,
         MSGPACK_FALSE => false,
-        _ => return Err("Invalid frame: invalid VL-metalayer flag".into()),
+        _ => return Err(Error::Frame("invalid VL-metalayer flag")),
     };
 
     if header[69] != MSGPACK_FIXEXT16 {
-        return Err("Expected fixext16 for filters".into());
+        return Err(Error::Frame("expected fixext16 for filters"));
     }
     if header[70] as usize > BLOSC2_MAX_FILTERS {
-        return Err("Invalid frame: too many filters".into());
+        return Err(Error::Frame("too many filters"));
     }
     let nfilters = header[70] as usize;
     let (filters, filters_meta) = read_frame_filters(&header, 71, 79, nfilters);
@@ -389,13 +391,13 @@ fn read_lazy_frame_from(
         cbytes
     };
     if cbytes < 0 {
-        return Err("Invalid frame: negative cbytes".into());
+        return Err(Error::Frame("negative cbytes"));
     }
     let data_end = data_start
         .checked_add(cbytes as usize)
-        .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+        .ok_or(Error::Frame("cbytes overflow"))?;
     if data_end > frame_size {
-        return Err("Invalid frame: truncated data section".into());
+        return Err(Error::Frame("truncated data section"));
     }
 
     let mut total_nbytes = 0i64;
@@ -440,10 +442,10 @@ fn read_lazy_frame_from(
         while pos < data_end {
             let absolute_pos = base_offset
                 .checked_add(pos as u64)
-                .ok_or_else(|| "Invalid frame: chunk offset overflow".to_string())?;
+                .ok_or(Error::Frame("chunk offset overflow"))?;
             let absolute_data_end = base_offset
                 .checked_add(data_end as u64)
-                .ok_or_else(|| "Invalid frame: data section overflow".to_string())?;
+                .ok_or(Error::Frame("data section overflow"))?;
             let ch = read_chunk_header_at(file, absolute_pos, absolute_data_end)?;
             validate_embedded_chunk_header(&ch, &chunk_spec)?;
             if ch.vl_blocks() {
@@ -454,23 +456,23 @@ fn read_lazy_frame_from(
             let chunk_cbytes = ch.cbytes as usize;
             let chunk_end = pos
                 .checked_add(chunk_cbytes)
-                .ok_or_else(|| "Invalid frame: chunk size overflow".to_string())?;
+                .ok_or(Error::Frame("chunk size overflow"))?;
             if chunk_end > data_end {
-                return Err("Invalid frame: chunk extends past data section".into());
+                return Err(Error::Frame("chunk extends past data section"));
             }
             total_nbytes = total_nbytes
                 .checked_add(ch.nbytes as i64)
-                .ok_or_else(|| "Invalid frame: nbytes overflow".to_string())?;
+                .ok_or(Error::Frame("nbytes overflow"))?;
             total_cbytes = total_cbytes
                 .checked_add(ch.cbytes as i64)
-                .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+                .ok_or(Error::Frame("cbytes overflow"))?;
             chunks.push(lazy_chunk_ref(absolute_pos, chunk_cbytes, &ch));
             pos = chunk_end;
         }
     } else {
         chunks
             .try_reserve_exact(offsets.len())
-            .map_err(|_| "Failed to allocate frame chunks".to_string())?;
+            .map_err(|_| Error::OutOfMemory("Failed to allocate frame chunks"))?;
         let mut intervals = Vec::new();
         let mut expansion_left = MAX_OPEN_EXPANSION;
         let mut first_uses = std::collections::HashMap::<u64, usize>::new();
@@ -490,12 +492,12 @@ fn read_lazy_frame_from(
                 let chunk =
                     synthetic_special_chunk_with_spec(special, nbytes, blocksize, &chunk_spec)?;
                 let header = ChunkHeader::read(&chunk)
-                    .map_err(|_| "Invalid frame: invalid special chunk header".to_string())?;
+                    .map_err(|_| Error::Frame("invalid special chunk header"))?;
                 validate_embedded_chunk_header(&header, &chunk_spec)?;
                 actual_regular_chunks = true;
                 total_nbytes = total_nbytes
                     .checked_add(nbytes as i64)
-                    .ok_or_else(|| "Invalid frame: nbytes overflow".to_string())?;
+                    .ok_or(Error::Frame("nbytes overflow"))?;
                 chunks.push(LazyChunkRef {
                     offset,
                     cbytes: BLOSC_EXTENDED_HEADER_LENGTH,
@@ -506,17 +508,17 @@ fn read_lazy_frame_from(
                 continue;
             }
             if offset & (1u64 << 63) != 0 {
-                return Err("Invalid frame: invalid special chunk offset".into());
+                return Err(Error::Frame("invalid special chunk offset"));
             }
             if let Some(&first) = first_uses.get(&offset).filter(|_| !terminal_empty) {
                 let shared: LazyChunkRef = chunks[first].clone();
                 charge_shared_lazy_chunk(&mut expansion_left, &shared)?;
                 total_nbytes = total_nbytes
                     .checked_add(shared.nbytes as i64)
-                    .ok_or_else(|| "Invalid frame: nbytes overflow".to_string())?;
+                    .ok_or(Error::Frame("nbytes overflow"))?;
                 total_cbytes = total_cbytes
                     .checked_add(shared.cbytes as i64)
-                    .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+                    .ok_or(Error::Frame("cbytes overflow"))?;
                 chunks.push(shared);
                 continue;
             }
@@ -528,30 +530,30 @@ fn read_lazy_frame_from(
             }
             let pos = data_start
                 .checked_add(offset as usize)
-                .ok_or_else(|| "Invalid frame: chunk offset overflow".to_string())?;
+                .ok_or(Error::Frame("chunk offset overflow"))?;
             let absolute_pos = base_offset
                 .checked_add(pos as u64)
-                .ok_or_else(|| "Invalid frame: chunk offset overflow".to_string())?;
+                .ok_or(Error::Frame("chunk offset overflow"))?;
             let absolute_data_end = base_offset
                 .checked_add(data_end as u64)
-                .ok_or_else(|| "Invalid frame: data section overflow".to_string())?;
+                .ok_or(Error::Frame("data section overflow"))?;
             let ch = read_chunk_header_at(file, absolute_pos, absolute_data_end)?;
             validate_embedded_chunk_header(&ch, &chunk_spec)?;
             if terminal_empty {
                 if ch.nbytes != 0 {
-                    return Err("Invalid frame: terminal empty chunk has nonzero size".into());
+                    return Err(Error::Frame("terminal empty chunk has nonzero size"));
                 }
                 let chunk_cbytes = ch.cbytes as usize;
                 let chunk_end = pos
                     .checked_add(chunk_cbytes)
-                    .ok_or_else(|| "Invalid frame: chunk size overflow".to_string())?;
+                    .ok_or(Error::Frame("chunk size overflow"))?;
                 if chunk_end > data_end {
-                    return Err("Invalid frame: chunk extends past data section".into());
+                    return Err(Error::Frame("chunk extends past data section"));
                 }
                 intervals.push((pos - data_start, chunk_end - data_start));
                 total_cbytes = total_cbytes
                     .checked_add(ch.cbytes as i64)
-                    .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+                    .ok_or(Error::Frame("cbytes overflow"))?;
                 if terminal_empty_idx == Some(offsets.len() - 1) {
                     chunks.push(lazy_chunk_ref(absolute_pos, chunk_cbytes, &ch));
                 }
@@ -565,24 +567,24 @@ fn read_lazy_frame_from(
             let chunk_cbytes = ch.cbytes as usize;
             let chunk_end = pos
                 .checked_add(chunk_cbytes)
-                .ok_or_else(|| "Invalid frame: chunk size overflow".to_string())?;
+                .ok_or(Error::Frame("chunk size overflow"))?;
             if chunk_end > data_end {
-                return Err("Invalid frame: chunk extends past data section".into());
+                return Err(Error::Frame("chunk extends past data section"));
             }
             intervals.push((pos - data_start, chunk_end - data_start));
             total_nbytes = total_nbytes
                 .checked_add(ch.nbytes as i64)
-                .ok_or_else(|| "Invalid frame: nbytes overflow".to_string())?;
+                .ok_or(Error::Frame("nbytes overflow"))?;
             total_cbytes = total_cbytes
                 .checked_add(ch.cbytes as i64)
-                .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+                .ok_or(Error::Frame("cbytes overflow"))?;
             chunks.push(lazy_chunk_ref(absolute_pos, chunk_cbytes, &ch));
         }
         validate_frame_data_intervals(&mut intervals)?;
     }
 
     if offsets_len == 0 && total_cbytes != cbytes {
-        return Err("Invalid frame: chunk cbytes total does not match frame".into());
+        return Err(Error::Frame("chunk cbytes total does not match frame"));
     }
     // C keeps the flag when all chunks of a VL-block frame are deleted.
     validate_frame_vlblocks_flag(
@@ -594,17 +596,17 @@ fn read_lazy_frame_from(
     let nbytes = checked_frame_nbytes(nbytes, total_nbytes, chunksize)?;
     let trailer_start = data_end
         .checked_add(offsets_len)
-        .ok_or_else(|| "Invalid frame: trailer offset overflow".to_string())?;
+        .ok_or(Error::Frame("trailer offset overflow"))?;
     if trailer_start > frame_size {
-        return Err("Invalid frame: trailer starts past frame".into());
+        return Err(Error::Frame("trailer starts past frame"));
     }
     let trailer_len = frame_size - trailer_start;
     let mut trailer = Vec::new();
-    resize_zeroed_fallible(&mut trailer, trailer_len, "frame trailer")?;
+    resize_zeroed_fallible(&mut trailer, trailer_len)?;
     if trailer_len > 0 {
         let absolute_trailer_start = base_offset
             .checked_add(trailer_start as u64)
-            .ok_or_else(|| "Invalid frame: trailer offset overflow".to_string())?;
+            .ok_or(Error::Frame("trailer offset overflow"))?;
         read_exact_at(
             file,
             absolute_trailer_start,
@@ -801,7 +803,7 @@ mod tests {
         offsets.extend((0..5).map(|idx| start + idx * 32));
         let frame = frame_with_offsets(&schunk, &nested, &offsets);
         let err = Schunk::from_contiguous_frame(&frame).err().unwrap();
-        assert_eq!(err, "Invalid frame: chunk offsets partially overlap");
+        assert_eq!(err, Error::Frame("chunk offsets partially overlap"));
         assert!(open_lazy_bytes(&frame).is_err());
     }
 
@@ -816,7 +818,7 @@ mod tests {
         let zeros = frame::encoded_special_offset(BLOSC2_SPECIAL_ZERO);
         let frame = frame_with_offsets(&schunk, &[], &[0, zeros, second]);
         let err = Schunk::from_contiguous_frame(&frame).err().unwrap();
-        assert!(err.contains("LazySchunk"), "{err}");
+        assert!(err.to_string().contains("LazySchunk"), "{err}");
 
         let (_dir, lazy) = open_lazy_bytes(&frame).unwrap();
         assert_eq!(lazy.nchunks(), 3);
@@ -831,7 +833,7 @@ mod tests {
             lazy.chunk_range_for_byte_slice(50, 100).err(),
             lazy.chunk_range_for_byte_slice(150, 0).err(),
         ] {
-            assert_eq!(err.as_deref(), Some(UNKNOWN_CHUNK_SIZE));
+            assert_eq!(err, Some(UNKNOWN_CHUNK_SIZE));
         }
     }
 
@@ -851,10 +853,13 @@ mod tests {
         bad_codec[header_size + BLOSC2_CHUNK_UDCOMPCODE] = 160;
         for (frame, what) in [(bad_filter, "filter"), (bad_codec, "codec")] {
             let err = Schunk::from_contiguous_frame(&frame).err().unwrap();
-            assert!(err.contains(what) && err.contains("LazySchunk"), "{err}");
+            assert!(
+                err.to_string().contains(what) && err.to_string().contains("LazySchunk"),
+                "{err}"
+            );
             let (_dir, lazy) = open_lazy_bytes(&frame).unwrap();
             let err = lazy.decompress_chunk(0).unwrap_err();
-            assert!(err.contains(what), "{err}");
+            assert!(err.to_string().contains(what), "{err}");
             assert_eq!(lazy.decompress_chunk(1).unwrap(), data);
         }
     }
@@ -978,7 +983,7 @@ mod tests {
                 ];
                 for err in errors {
                     let err = err.unwrap();
-                    assert!(err.contains(expected), "{what}: {err}");
+                    assert!(err.to_string().contains(expected), "{what}: {err}");
                 }
             }
             assert_eq!(lazy.get_slice(7 * 400, 400).unwrap(), chunks[7]);
@@ -1166,7 +1171,10 @@ mod tests {
             assert_eq!(lazy.unwrap().decompress_all().unwrap(), data.repeat(3));
         }
         for lazy in contiguous_and_sparse(&large, 3000).1 {
-            assert_eq!(lazy.unwrap_err(), "Frame expands to too much memory");
+            assert_eq!(
+                lazy.unwrap_err(),
+                Error::Frame("it expands to too much memory")
+            );
         }
         let (_dir, opened) = contiguous_and_sparse(&constant, 1_000_000);
         for lazy in opened {

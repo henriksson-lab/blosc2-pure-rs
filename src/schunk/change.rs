@@ -31,8 +31,8 @@ impl ChunkBytes {
     }
 
     /// Return `(nbytes, cbytes, blocksize)` from the chunk header.
-    pub fn sizes(&self) -> Result<(usize, usize, usize), &'static str> {
-        compress::chunk_sizes(self)
+    pub fn sizes(&self) -> Result<(usize, usize, usize), Error> {
+        Ok(compress::chunk_sizes(self)?)
     }
 }
 
@@ -146,8 +146,8 @@ impl ChunkEdit {
 
     /// Number of chunks after the change of `len` chunks. An error if it does not fit
     /// them, or if the lists are not as described for this type.
-    pub(super) fn len_after(&self, len: usize) -> Result<usize, &'static str> {
-        const INVALID: &str = "Chunk index out of range";
+    pub(super) fn len_after(&self, len: usize) -> Result<usize, Error> {
+        const INVALID: Error = Error::OutOfRange("Chunk index out of range");
         fn is_sorted(mut indexes: impl Iterator<Item = usize>, end: usize) -> bool {
             let mut next = 0;
             indexes.all(|idx| {
@@ -167,7 +167,7 @@ impl ChunkEdit {
                 self.replaced.is_empty() && self.deleted.is_empty() && self.inserted.is_empty();
             return match is_permutation && is_alone {
                 true => Ok(len),
-                false => Err("Invalid chunk permutation"),
+                false => Err(Error::Invalid("Invalid chunk permutation")),
             };
         }
         let replaced = || self.replaced.iter().map(|&(idx, _)| idx);
@@ -350,21 +350,23 @@ pub(super) enum StoreError {
     ReadOnly,
     /// Only some chunks were replaced.
     PartlyWritten,
-    /// A chunk that stays cannot be read.
-    Unreadable(&'static str),
-    /// Callers only get to know that something failed.
-    #[allow(dead_code)]
+    /// Such as a chunk that stays, but cannot be read.
+    Other(Error),
+    /// Reading or writing failed.
     Io(std::io::Error),
 }
 
 impl From<std::io::Error> for StoreError {
     fn from(err: std::io::Error) -> Self {
+        let err = match err.downcast::<Error>() {
+            Ok(err) => return Self::Other(err),
+            Err(err) => err,
+        };
         match err.kind() {
             std::io::ErrorKind::TimedOut => Self::Locked,
             std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
                 Self::ReadOnly
             }
-            std::io::ErrorKind::Other if err.to_string() == FRAME_CHANGED => Self::Changed,
             _ => Self::Io(err),
         }
     }

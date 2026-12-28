@@ -4,6 +4,7 @@
 use blosc2_pure_rs::compress::{compress_chunk, CParams, DParams, PrefilterParams};
 use blosc2_pure_rs::constants::BLOSC2_SPECIAL_ZERO;
 use blosc2_pure_rs::schunk::{blosc2_schunk_to_buffer, Schunk};
+use blosc2_pure_rs::Error;
 use blosc2_pure_rs::{B2ndArray, B2ndMeta};
 use std::borrow::Cow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -238,7 +239,10 @@ fn run_seed(seed: u64, dir: &Path) {
                     assert!(result.is_err());
                     changed = None;
                 } else if let Err(err) = result {
-                    assert_eq!(err, "Cannot append two short chunks to frame");
+                    assert_eq!(
+                        err,
+                        Error::NotAllowed("Cannot append two short chunks to frame")
+                    );
                     changed = None;
                 } else if used > 0 {
                     // A view in memory becomes an array of its own.

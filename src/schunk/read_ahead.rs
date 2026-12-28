@@ -555,11 +555,9 @@ mod tests {
         Ok(())
     }
 
-    fn fetch(idx: usize, reads: &dyn Reads) -> Result<Item, String> {
+    fn fetch(idx: usize, reads: &dyn Reads) -> Result<Item, Error> {
         let mut buf = [0; 8];
-        reads
-            .read(vec![(idx as u64, &mut buf)], &slow)
-            .map_err(|err| err.to_string())?;
+        reads.read(vec![(idx as u64, &mut buf)], &slow)?;
         Ok(Item(buf[0] as usize))
     }
 
@@ -602,7 +600,7 @@ mod tests {
             let fetch = |idx: usize, reads: &dyn Reads| {
                 last.fetch_max(idx, Ordering::SeqCst);
                 match idx {
-                    20 if where_ == "fetch" => Err("no".to_string()),
+                    20 if where_ == "fetch" => Err(Error::Invalid("no")),
                     _ => fetch(idx, reads),
                 }
             };
@@ -612,11 +610,11 @@ mod tests {
                     10_000,
                     fetch,
                     |idx, _| match idx == 20 && where_ == "use" {
-                        true => Err("no".into()),
+                        true => Err(Error::Invalid("no")),
                         false => Ok(()),
                     },
                 );
-            assert_eq!(result, Err("no".into()));
+            assert_eq!(result, Err(Error::Invalid("no")));
             assert!(last.load(Ordering::SeqCst) < 40);
         }
     }
@@ -678,7 +676,7 @@ mod tests {
             if std::thread::current().id() != caller {
                 other.fetch_add(1, Ordering::SeqCst);
             }
-            Ok::<_, String>(Item(idx))
+            Ok::<_, Error>(Item(idx))
         };
         // The system can stop this thread at any time.
         let is_alone = |_| {

@@ -1,6 +1,7 @@
 //! Locking and update rules of the chunks that a B2ND array shares with its views.
 
 use blosc2_pure_rs::compress::{CParams, DParams, PostfilterParams, PrefilterParams};
+use blosc2_pure_rs::Error;
 use blosc2_pure_rs::{B2ndArray, B2ndMeta, Schunk};
 use rayon::prelude::*;
 use std::fs::OpenOptions;
@@ -240,7 +241,7 @@ fn column_view(array: &B2ndArray) -> B2ndArray {
     array.expand_dims_view(&[false, true]).unwrap()
 }
 
-fn set_item(view: &mut B2ndArray, item: usize, value: i32) -> Result<(), &'static str> {
+fn set_item(view: &mut B2ndArray, item: usize, value: i32) -> Result<(), Error> {
     let item = item as i64;
     view.set_slice(&[item, 0], &[item + 1, 1], &value.to_le_bytes())
 }
@@ -277,7 +278,10 @@ fn callback_gets_an_error_when_it_writes_to_the_array_being_changed() {
             view.schunk.update_chunk(0, &[0; 4]).map(|_| ()),
             view.schunk.delete_chunk(0).map(|_| ()),
         ] {
-            assert!(result.unwrap_err().contains("array is being changed"));
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("array is being changed"));
         }
         // Reading is fine and gives the chunks from before the write.
         let old = i32::from_le_bytes(data()[4..8].try_into().unwrap());
@@ -320,7 +324,7 @@ fn callbacks_that_write_to_each_others_arrays_do_not_deadlock() {
             BOTH_WRITING.wait();
             let result = set_item(VIEWS[other].lock().unwrap().as_mut().unwrap(), 0, 5);
             BOTH_REFUSED.wait();
-            assert!(result.unwrap_err().contains("being changed"));
+            assert!(result.unwrap_err().to_string().contains("being changed"));
         }
         0
     }
@@ -454,7 +458,7 @@ fn reordering_while_a_view_writes_keeps_every_chunk() {
                 let idx = (0..NCHUNKS).find(|&idx| {
                     let result = set_item(&mut view, idx * CHUNK_ITEMS, -1);
                     result.is_err_and(|err| {
-                        assert!(err.contains("outdated"), "{err}");
+                        assert!(err.to_string().contains("outdated"), "{err}");
                         true
                     })
                 });
@@ -500,7 +504,7 @@ fn resizing_while_a_view_writes_keeps_every_item() {
                 let failed = (0..NCHUNKS).find(|&idx| {
                     let result = set_item(&mut view, idx * CHUNK_ITEMS, -1);
                     result.is_err_and(|err| {
-                        assert!(err.contains("outdated"), "{err}");
+                        assert!(err.to_string().contains("outdated"), "{err}");
                         true
                     })
                 });
@@ -559,7 +563,10 @@ fn view_of_a_file_cannot_change_its_chunk_layout() {
 
         // Once the array did so, its old views leave the file alone.
         array.schunk.reorder_chunks(&order).unwrap();
-        assert!(set_item(&mut view, 0, 2).unwrap_err().contains("outdated"));
+        assert!(set_item(&mut view, 0, 2)
+            .unwrap_err()
+            .to_string()
+            .contains("outdated"));
         assert_eq!(item(&array, CHUNK_ITEMS), 1);
         file.assert_matches(&array);
     }
@@ -710,7 +717,10 @@ fn views_are_outdated_once_the_array_changes_its_chunk_layout() {
             view.schunk.update_chunk(0, &[0; 4]).map(|_| vec![]),
             view.squeeze_view().map(|_| vec![]),
         ] {
-            assert!(result.unwrap_err().contains("outdated"), "change {idx}");
+            assert!(
+                result.unwrap_err().to_string().contains("outdated"),
+                "change {idx}"
+            );
         }
         assert_eq!(array.to_dense_buffer(), after);
         // What a view was based on can still be saved or cloned.
@@ -758,7 +768,7 @@ fn outdated_view_of_a_file_cannot_be_resized_to_its_old_shape() {
     view.resize(vec![1, 4]).unwrap();
     array.resize(vec![6]).unwrap();
     let err = view.resize(vec![1, 4]).unwrap_err();
-    assert!(err.contains("outdated"), "{err}");
+    assert!(err.to_string().contains("outdated"), "{err}");
 }
 
 /// A view with the old shape would clear new items as if they were padding.
@@ -782,7 +792,7 @@ fn views_cannot_clear_items_added_within_a_chunk() {
         array.resize(vec![4]).unwrap();
         array.set_slice(&[3], &[4], &[99]).unwrap();
         let result = view.set_slice(&[0, 0], &[1, 3], &[7, 8, 9]);
-        assert!(result.unwrap_err().contains("outdated"));
+        assert!(result.unwrap_err().to_string().contains("outdated"));
         assert_eq!(array.to_dense_buffer().unwrap(), [1, 2, 3, 99]);
     }
 
@@ -891,7 +901,7 @@ fn arrays_follow_a_shape_changed_by_another_handle() {
     // The new size was for the old shape, so nothing is removed.
     let before = std::fs::read(&path).unwrap();
     let err = two.resize(vec![7]);
-    assert!(err.unwrap_err().contains("changed the shape"));
+    assert!(err.unwrap_err().to_string().contains("changed the shape"));
     assert!(std::fs::read(&path).unwrap() == before);
     assert_eq!(two.shape(), [12]);
     assert_eq!(two.to_dense_buffer().unwrap()[8..], [2; 4]);

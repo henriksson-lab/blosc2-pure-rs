@@ -67,6 +67,7 @@ pub(super) use version::{new_stamp, Mark, VersionPin};
 pub use version::{Snapshot, Version};
 
 use crate::constants::*;
+use crate::error::Error;
 use crate::schunk::frame;
 use crate::schunk::frame_lock::{wait_for_frame, FrameLockGuard, StdioParams};
 use free_space::{FreeSpace, LIMIT};
@@ -114,7 +115,7 @@ pub enum FrameError {
     /// Reading or writing failed. The version from before is still there.
     Io(std::io::Error),
     /// The file is damaged.
-    Corrupt(String),
+    Corrupt(&'static str),
     /// Somebody else changed the frame. Nothing was done; see [`FrameFile::refresh`].
     Changed,
     /// Other data behind the frame leave no room, and the file is too large to be written
@@ -181,8 +182,16 @@ impl FrameError {
     }
 }
 
-fn corrupt(what: &str) -> FrameError {
-    FrameError::Corrupt(what.into())
+fn corrupt(what: &'static str) -> FrameError {
+    FrameError::Corrupt(what)
+}
+
+/// The error of a function that reads parts of a frame.
+fn corrupt_part(err: Error) -> FrameError {
+    match Error::in_frame(err) {
+        Error::Frame(what) => corrupt(what),
+        _ => corrupt("a part cannot be read"),
+    }
 }
 
 /// A panic in between leaves a state that [`FrameFile::with_state`] throws away.

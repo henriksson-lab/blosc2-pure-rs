@@ -89,9 +89,9 @@ const SFRAME_READ_TRIES: usize = 3;
 pub(super) fn read_sframe_at<T, U>(
     path: &Path,
     offset: u64,
-    decode: impl Fn(&[u8], usize, usize) -> Result<T, String>,
-    read_chunks: impl Fn(SframeIndex<T>, &FrameVersion) -> Result<U, String>,
-) -> Result<U, String> {
+    decode: impl Fn(&[u8], usize, usize) -> Result<T, Error>,
+    read_chunks: impl Fn(SframeIndex<T>, &FrameVersion) -> Result<U, Error>,
+) -> Result<U, Error> {
     let slot = sframe_slot(path);
     let mut start = None;
     for tries in 1.. {
@@ -104,7 +104,7 @@ pub(super) fn read_sframe_at<T, U>(
                 if start.elapsed() < SFRAME_READ_TIME && wait_for_sframe_dir(path, &err) {
                     continue;
                 }
-                return Err(format!("Failed to read sframe directory: {err}"));
+                return Err(Error::io("Failed to read sframe directory")(err));
             }
         };
         let index = read_sframe_index_at(path, offset);
@@ -125,7 +125,7 @@ pub(super) fn read_sframe_at<T, U>(
             };
             let _lock = lock_sframe_for_reading(slot);
             if !dir.is_at(path) {
-                return Err(FRAME_REWRITTEN.into());
+                return Err(FRAME_REWRITTEN);
             }
             read_chunks(index, &dir.version)
         });
@@ -144,60 +144,59 @@ pub(super) fn read_sframe_at<T, U>(
             break;
         }
     }
-    Err("Sparse frame keeps being replaced".into())
+    Err(Error::Changed("Sparse frame keeps being replaced"))
 }
 
 /// Bytes of the index of a sparse frame, the size of its header, and its file.
 fn read_sframe_index_at(
     path: &Path,
     offset: u64,
-) -> Result<(Vec<u8>, usize, Option<IndexFile>), String> {
+) -> Result<(Vec<u8>, usize, Option<IndexFile>), Error> {
     let index_path = path.join("chunks.b2frame");
-    let file =
-        open_frame_file(&index_path).map_err(|e| format!("Failed to read sframe index: {e}"))?;
+    let file = open_frame_file(&index_path).map_err(Error::io("Failed to read sframe index"))?;
     let metadata = file
         .metadata()
-        .map_err(|e| format!("Failed to read sframe index metadata: {e}"))?;
+        .map_err(Error::io("Failed to read sframe index metadata"))?;
     let identity = FileIdentity::of(&metadata);
     let file_len = metadata.len();
     if offset > file_len {
-        return Err("Sparse frame offset beyond end of index".into());
+        return Err(Error::Invalid("Sparse frame offset beyond end of index"));
     }
     let remaining = file_len - offset;
     if remaining < FRAME_HEADER_MIN_LEN as u64 {
-        return Err("Sparse frame index too small".into());
+        return Err(Error::Frame("sparse index too small"));
     }
     let mut header = vec![0u8; FRAME_HEADER_MIN_LEN];
     read_exact_at(&file, offset, &mut header, "Failed to read sframe index")?;
     let index = header.as_slice();
     if index[0] != MSGPACK_FIXARRAY_14 {
-        return Err(format!("Invalid frame marker: 0x{:02X}", index[0]));
+        return Err(Error::Frame("wrong marker"));
     }
     if index[1] != MSGPACK_STR8 || &index[2..10] != FRAME_MAGIC {
-        return Err("Invalid frame magic".into());
+        return Err(Error::Frame("magic"));
     }
     if index[10] != MSGPACK_INT32 {
-        return Err("Expected int32 for header_size".into());
+        return Err(Error::Frame("expected int32 for header_size"));
     }
     let header_size_i32 = i32::from_be_bytes(index[11..15].try_into().unwrap());
     if header_size_i32 < FRAME_HEADER_MIN_LEN as i32 {
-        return Err("Invalid frame header size".into());
+        return Err(Error::Frame("header size"));
     }
     let header_size = header_size_i32 as usize;
     if header_size as u64 > remaining {
-        return Err("Sparse frame index truncated before offsets".into());
+        return Err(Error::Frame("sparse index truncated before offsets"));
     }
     if index[15] != MSGPACK_UINT64 {
-        return Err("Expected uint64 for frame_size".into());
+        return Err(Error::Frame("expected uint64 for frame_size"));
     }
     let frame_size = u64::from_be_bytes(index[16..24].try_into().unwrap());
     if frame_size < header_size as u64 || frame_size > remaining {
-        return Err("Invalid sparse frame index size".into());
+        return Err(Error::Frame("Invalid sparse frame index size"));
     }
     let frame_size =
-        usize::try_from(frame_size).map_err(|_| "Invalid sparse frame index size".to_string())?;
+        usize::try_from(frame_size).map_err(|_| Error::Frame("Invalid sparse frame index size"))?;
     let mut full_index = Vec::new();
-    resize_zeroed_fallible(&mut full_index, frame_size, "sparse frame index")?;
+    resize_zeroed_fallible(&mut full_index, frame_size)?;
     full_index[..FRAME_HEADER_MIN_LEN].copy_from_slice(index);
     if frame_size > FRAME_HEADER_MIN_LEN {
         read_exact_at(
@@ -218,21 +217,21 @@ fn read_sframe_index_at(
 
 /// Chunk IDs and special offsets in the index of a sparse frame, and the start of the
 /// trailer.
-fn parse_sframe_offsets(index: &[u8], header_size: usize) -> Result<(Vec<u64>, usize), String> {
+fn parse_sframe_offsets(index: &[u8], header_size: usize) -> Result<(Vec<u64>, usize), Error> {
     let frame_size = index.len();
     if index[24] != MSGPACK_STR4 {
-        return Err("Expected fixstr(4) for flags".into());
+        return Err(Error::Frame("expected fixstr(4) for flags"));
     }
     if index[26] != 1 {
-        return Err("Invalid frame: expected sparse directory frame type".into());
+        return Err(Error::Frame("expected sparse directory frame type"));
     }
 
     if index[38] != MSGPACK_INT64 {
-        return Err("Expected int64 for cbytes".into());
+        return Err(Error::Frame("expected int64 for cbytes"));
     }
     let cbytes = i64::from_be_bytes(index[39..47].try_into().unwrap());
     if cbytes < 0 {
-        return Err("Invalid frame: negative cbytes".into());
+        return Err(Error::Frame("negative cbytes"));
     }
     let nbytes = i64::from_be_bytes(index[30..38].try_into().unwrap());
     if (cbytes == 0 && nbytes == 0) || is_chunkless_frame(nbytes, index.get(header_size).copied()) {
@@ -242,9 +241,9 @@ fn parse_sframe_offsets(index: &[u8], header_size: usize) -> Result<(Vec<u64>, u
     let offsets_len = offsets_chunk_len(index, header_size, frame_size)?;
     let offsets_end = header_size
         .checked_add(offsets_len)
-        .ok_or_else(|| "Invalid frame: offsets chunk overflow".to_string())?;
+        .ok_or(Error::Frame("offsets chunk overflow"))?;
     if offsets_end > frame_size {
-        return Err("Invalid frame: sparse offsets extend past index".into());
+        return Err(Error::Frame("sparse offsets extend past index"));
     }
     let offsets_payload = if offsets_len == 0 {
         Vec::new()
@@ -252,22 +251,22 @@ fn parse_sframe_offsets(index: &[u8], header_size: usize) -> Result<(Vec<u64>, u
         decompress_offsets(&index[header_size..offsets_end], 0)?
     };
     if offsets_payload.len() % 8 != 0 {
-        return Err("Invalid frame: sparse offsets payload has invalid length".into());
+        return Err(Error::Frame("sparse offsets payload has invalid length"));
     }
     let mut offsets = Vec::with_capacity(offsets_payload.len() / 8);
     for bytes in offsets_payload.chunks_exact(8) {
         let offset = u64::from_le_bytes(bytes.try_into().unwrap());
         if offset & (1u64 << 63) != 0 && special_type_from_offset(offset).is_none() {
-            return Err("Invalid frame: invalid special chunk offset".into());
+            return Err(Error::Frame("invalid special chunk offset"));
         }
         if special_type_from_offset(offset).is_none() && offset > u32::MAX as u64 {
-            return Err("Invalid frame: sparse chunk ID exceeds filename space".into());
+            return Err(Error::Frame("sparse chunk ID exceeds filename space"));
         }
         offsets.push(offset);
     }
     let chunksize = i32::from_be_bytes(index[58..62].try_into().unwrap());
     if chunksize < 0 {
-        return Err("Invalid frame: negative chunksize".into());
+        return Err(Error::Frame("negative chunksize"));
     }
     terminal_empty_offset_index(offsets.len(), nbytes, chunksize as usize)?;
 
@@ -278,23 +277,23 @@ fn parse_sframe_index_metadata(
     index: &[u8],
     header_size: usize,
     trailer_start: usize,
-) -> Result<FrameMetadata, String> {
+) -> Result<FrameMetadata, Error> {
     if index.len() < header_size || trailer_start > index.len() {
-        return Err("Invalid frame: sparse index truncated".into());
+        return Err(Error::Frame("sparse index truncated"));
     }
     let metalayers = parse_metalayers(&index[..header_size])?;
     if index[24] != MSGPACK_STR4 {
-        return Err("Expected fixstr(4) for flags".into());
+        return Err(Error::Frame("expected fixstr(4) for flags"));
     }
     let general_flags = index[25];
     let frame_version = general_flags & 0x0F;
     if frame_version > BLOSC2_VERSION_FRAME_FORMAT {
-        return Err("Invalid frame: unsupported frame version".into());
+        return Err(Error::Frame("unsupported frame version"));
     }
     let frame_vlblocks = general_flags & FRAME_VL_BLOCKS != 0;
     let variable_chunks = general_flags & FRAME_VARIABLE_CHUNKS != 0;
     if index[26] != 1 {
-        return Err("Invalid frame: expected sparse directory frame type".into());
+        return Err(Error::Frame("expected sparse directory frame type"));
     }
 
     let codec_flags = index[27];
@@ -310,18 +309,18 @@ fn parse_sframe_index_metadata(
     let splitmode = decode_frame_splitmode(index[28]);
 
     if index[29] != MSGPACK_INT64 {
-        return Err("Expected int64 for nbytes".into());
+        return Err(Error::Frame("expected int64 for nbytes"));
     }
     let nbytes = i64::from_be_bytes(index[30..38].try_into().unwrap());
     if nbytes < 0 {
-        return Err("Invalid frame: negative nbytes".into());
+        return Err(Error::Frame("negative nbytes"));
     }
     if index[38] != MSGPACK_INT64 {
-        return Err("Expected int64 for cbytes".into());
+        return Err(Error::Frame("expected int64 for cbytes"));
     }
     let cbytes = i64::from_be_bytes(index[39..47].try_into().unwrap());
     if cbytes < 0 {
-        return Err("Invalid frame: negative cbytes".into());
+        return Err(Error::Frame("negative cbytes"));
     }
     let cbytes = if is_chunkless_frame(nbytes, index.get(header_size).copied()) {
         0
@@ -329,47 +328,47 @@ fn parse_sframe_index_metadata(
         cbytes
     };
     if index[47] != MSGPACK_INT32 {
-        return Err("Expected int32 for typesize".into());
+        return Err(Error::Frame("expected int32 for typesize"));
     }
     let typesize = i32::from_be_bytes(index[48..52].try_into().unwrap());
     if !(1..=BLOSC2_MAXTYPESIZE as i32).contains(&typesize) {
-        return Err("Invalid frame: invalid typesize".into());
+        return Err(Error::Frame("invalid typesize"));
     }
     if index[52] != MSGPACK_INT32 {
-        return Err("Expected int32 for blocksize".into());
+        return Err(Error::Frame("expected int32 for blocksize"));
     }
     let blocksize = i32::from_be_bytes(index[53..57].try_into().unwrap());
     if blocksize < 0 {
-        return Err("Invalid frame: negative blocksize".into());
+        return Err(Error::Frame("negative blocksize"));
     }
     if index[57] != MSGPACK_INT32 {
-        return Err("Expected int32 for chunksize".into());
+        return Err(Error::Frame("expected int32 for chunksize"));
     }
     let chunksize_i32 = i32::from_be_bytes(index[58..62].try_into().unwrap());
     if chunksize_i32 < -1 || (chunksize_i32 == -1 && (nbytes != 0 || cbytes != 0)) {
-        return Err("Invalid frame: negative chunksize".into());
+        return Err(Error::Frame("negative chunksize"));
     }
     let chunksize = chunksize_i32.max(0) as usize;
     if variable_chunks && chunksize != 0 {
-        return Err("Invalid frame: variable chunk flag with nonzero chunksize".into());
+        return Err(Error::Frame("variable chunk flag with nonzero chunksize"));
     }
 
     if index[62] != MSGPACK_INT16 {
-        return Err("Expected int16 for nthreads_comp".into());
+        return Err(Error::Frame("expected int16 for nthreads_comp"));
     }
     if index[65] != MSGPACK_INT16 {
-        return Err("Expected int16 for nthreads_decomp".into());
+        return Err(Error::Frame("expected int16 for nthreads_decomp"));
     }
     let has_vlmeta = match index[68] {
         MSGPACK_TRUE => true,
         MSGPACK_FALSE => false,
-        _ => return Err("Invalid frame: invalid VL-metalayer flag".into()),
+        _ => return Err(Error::Frame("invalid VL-metalayer flag")),
     };
     if index[69] != MSGPACK_FIXEXT16 {
-        return Err("Expected fixext16 for filters".into());
+        return Err(Error::Frame("expected fixext16 for filters"));
     }
     if index[70] as usize > BLOSC2_MAX_FILTERS {
-        return Err("Invalid frame: too many filters".into());
+        return Err(Error::Frame("too many filters"));
     }
     let nfilters = index[70] as usize;
     let (filters, filters_meta) = read_frame_filters(index, 71, 79, nfilters);
@@ -413,7 +412,7 @@ fn contiguous_frame_from_sframe_index(
     offsets: &[u64],
     trailer_start: usize,
     path: &Path,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Error> {
     let trailer = &index[trailer_start..];
     let mut frame = index[..header_size].to_vec();
     let mut offsets_data = Vec::with_capacity(offsets.len() * 8);
@@ -430,23 +429,23 @@ fn contiguous_frame_from_sframe_index(
             offsets_data.extend_from_slice(&chunk_offset.to_le_bytes());
             logical_cbytes = logical_cbytes
                 .checked_add(chunk_cbytes)
-                .ok_or_else(|| "Invalid frame: sparse chunk size overflow".to_string())?;
+                .ok_or(Error::Frame("sparse chunk size overflow"))?;
             continue;
         }
         let chunk_path = sframe_chunk_path_for_id(path, chunk_id)?;
         let (file, file_len) = open_sframe_chunk(&chunk_path)
-            .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))?;
+            .map_err(Error::io("Failed to open sparse frame chunk"))?;
         let header = read_chunk_header_at(&file, 0, file_len)?;
-        let chunk_cbytes = usize::try_from(header.cbytes)
-            .map_err(|_| "Invalid frame: sparse chunk too large".to_string())?;
+        let chunk_cbytes =
+            usize::try_from(header.cbytes).map_err(|_| Error::Frame("sparse chunk too large"))?;
         if chunk_cbytes as u64 > file_len {
-            return Err("Invalid frame: sparse chunk size mismatch".into());
+            return Err(Error::Frame("sparse chunk size mismatch"));
         }
         // Read into the frame directly, so that there is no other copy.
         let chunk_start = frame.len();
         frame
             .try_reserve(chunk_cbytes)
-            .map_err(|_| "Failed to allocate frame buffer".to_string())?;
+            .map_err(|_| Error::OutOfMemory("Failed to allocate frame buffer"))?;
         frame.resize(chunk_start + chunk_cbytes, 0);
         read_exact_at(
             &file,
@@ -455,17 +454,16 @@ fn contiguous_frame_from_sframe_index(
             "Failed to read sparse frame chunk",
         )?;
         if !is_empty_repeat_chunk(&header) {
-            compress::validate_chunk(&frame[chunk_start..])
-                .map_err(|err| format!("Invalid frame: {err}"))?;
+            compress::validate_chunk(&frame[chunk_start..]).map_err(Error::in_frame)?;
         }
         offsets_data.extend_from_slice(&data_cbytes.to_le_bytes());
         stored_chunks.insert(chunk_id, (data_cbytes, chunk_cbytes as u64));
         data_cbytes = data_cbytes
             .checked_add(chunk_cbytes as u64)
-            .ok_or_else(|| "Invalid frame: sparse chunk size overflow".to_string())?;
+            .ok_or(Error::Frame("sparse chunk size overflow"))?;
         logical_cbytes = logical_cbytes
             .checked_add(chunk_cbytes as u64)
-            .ok_or_else(|| "Invalid frame: sparse chunk size overflow".to_string())?;
+            .ok_or(Error::Frame("sparse chunk size overflow"))?;
     }
     let nbytes = i64::from_be_bytes(index[30..38].try_into().unwrap());
     let declared_cbytes = if is_chunkless_frame(nbytes, index.get(header_size).copied()) {
@@ -478,7 +476,7 @@ fn contiguous_frame_from_sframe_index(
         && declared_cbytes != logical_cbytes as i64
         && !(variable_chunks && declared_cbytes > data_cbytes as i64)
     {
-        return Err("Invalid frame: chunk cbytes total does not match frame".into());
+        return Err(Error::Frame("chunk cbytes total does not match frame"));
     }
 
     let offsets_chunk = if offsets_data.is_empty() {
@@ -490,11 +488,11 @@ fn contiguous_frame_from_sframe_index(
         .checked_add(data_cbytes as usize)
         .and_then(|len| len.checked_add(offsets_chunk.len()))
         .and_then(|len| len.checked_add(trailer.len()))
-        .ok_or_else(|| "Invalid frame: sparse frame size overflow".to_string())?;
+        .ok_or(Error::Frame("sparse frame size overflow"))?;
 
     frame
         .try_reserve_exact(frame_size - frame.len())
-        .map_err(|_| "Failed to allocate frame buffer".to_string())?;
+        .map_err(|_| Error::OutOfMemory("Failed to allocate frame buffer"))?;
     frame[16..24].copy_from_slice(&(frame_size as u64).to_be_bytes());
     frame[26] = 0;
     frame[39..47].copy_from_slice(&(data_cbytes as i64).to_be_bytes());
@@ -507,11 +505,11 @@ fn contiguous_frame_from_sframe_index(
 }
 
 /// Read a sparse frame directory eagerly.
-pub fn read_sframe_dir(path: &Path) -> Result<Schunk, String> {
+pub fn read_sframe_dir(path: &Path) -> Result<Schunk, Error> {
     read_sframe_dir_at(path, 0)
 }
 
-pub fn read_sframe_dir_at(path: &Path, offset: u64) -> Result<Schunk, String> {
+pub fn read_sframe_dir_at(path: &Path, offset: u64) -> Result<Schunk, Error> {
     let read_chunks = |index: SframeIndex<()>, _: &FrameVersion| {
         after_sframe_step("read index");
         let frame = contiguous_frame_from_sframe_index(
@@ -538,11 +536,11 @@ pub fn read_sframe_dir_at(path: &Path, offset: u64) -> Result<Schunk, String> {
 }
 
 /// Read a sparse frame directory lazily.
-pub fn read_lazy_sframe_dir(path: &Path) -> Result<LazySchunk, String> {
+pub fn read_lazy_sframe_dir(path: &Path) -> Result<LazySchunk, Error> {
     read_lazy_sframe_dir_at(path, 0)
 }
 
-pub fn read_lazy_sframe_dir_at(path: &Path, offset: u64) -> Result<LazySchunk, String> {
+pub fn read_lazy_sframe_dir_at(path: &Path, offset: u64) -> Result<LazySchunk, Error> {
     read_sframe_at(
         path,
         offset,
@@ -550,7 +548,7 @@ pub fn read_lazy_sframe_dir_at(path: &Path, offset: u64) -> Result<LazySchunk, S
         |index, version| {
             // It would only give errors for the chunks that are gone.
             if !has_sframe_chunks(path, offset, &index) {
-                return Err(FRAME_REWRITTEN.into());
+                return Err(FRAME_REWRITTEN);
             }
             read_lazy_sframe_chunks(path, index, version.clone())
         },
@@ -577,7 +575,7 @@ fn read_lazy_sframe_chunks(
     path: &Path,
     index: SframeIndex<FrameMetadata>,
     version: FrameVersion,
-) -> Result<LazySchunk, String> {
+) -> Result<LazySchunk, Error> {
     let (offsets, meta, sframe_index) = (index.offsets, index.decoded, index.file);
     let chunk_spec = FrameChunkSpec {
         typesize: meta.cparams.typesize,
@@ -620,7 +618,7 @@ fn read_lazy_sframe_chunks(
     let mut chunks = Vec::new();
     chunks
         .try_reserve_exact(offsets.len())
-        .map_err(|_| "Failed to allocate frame chunks".to_string())?;
+        .map_err(|_| Error::OutOfMemory("Failed to allocate frame chunks"))?;
     let mut total_nbytes = 0i64;
     let mut total_cbytes = 0i64;
     let mut unique_total_cbytes = 0i64;
@@ -650,12 +648,12 @@ fn read_lazy_sframe_chunks(
                 &chunk_spec,
             )?;
             let header = ChunkHeader::read(&chunk)
-                .map_err(|_| "Invalid frame: invalid special chunk header".to_string())?;
+                .map_err(|_| Error::Frame("invalid special chunk header"))?;
             validate_embedded_chunk_header(&header, &chunk_spec)?;
             actual_regular_chunks = true;
             total_nbytes = total_nbytes
                 .checked_add(nbytes as i64)
-                .ok_or_else(|| "Invalid frame: nbytes overflow".to_string())?;
+                .ok_or(Error::Frame("nbytes overflow"))?;
             chunks.push(LazyChunkRef {
                 offset: chunk_id,
                 cbytes: BLOSC_EXTENDED_HEADER_LENGTH,
@@ -670,10 +668,10 @@ fn read_lazy_sframe_chunks(
             charge_shared_lazy_chunk(&mut expansion_left, &shared)?;
             total_nbytes = total_nbytes
                 .checked_add(shared.nbytes as i64)
-                .ok_or_else(|| "Invalid frame: nbytes overflow".to_string())?;
+                .ok_or(Error::Frame("nbytes overflow"))?;
             total_cbytes = total_cbytes
                 .checked_add(shared.cbytes as i64)
-                .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+                .ok_or(Error::Frame("cbytes overflow"))?;
             chunks.push(shared);
             continue;
         }
@@ -685,11 +683,11 @@ fn read_lazy_sframe_chunks(
         }
         let chunk_path = sframe_chunk_path_for_id(path, chunk_id)?;
         let (file, file_len) = open_sframe_chunk(&chunk_path)
-            .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))?;
+            .map_err(Error::io("Failed to open sparse frame chunk"))?;
         let header = read_chunk_header_at(&file, 0, file_len)?;
         validate_embedded_chunk_header(&header, &chunk_spec)?;
         if terminal_empty && header.nbytes != 0 {
-            return Err("Invalid frame: terminal empty chunk has nonzero size".into());
+            return Err(Error::Frame("terminal empty chunk has nonzero size"));
         }
         if header.vl_blocks() {
             actual_vlblocks = true;
@@ -697,19 +695,19 @@ fn read_lazy_sframe_chunks(
             actual_regular_chunks = true;
         }
         if header.cbytes as u64 > file_len {
-            return Err("Invalid frame: sparse chunk size mismatch".into());
+            return Err(Error::Frame("sparse chunk size mismatch"));
         }
-        let cbytes = usize::try_from(header.cbytes)
-            .map_err(|_| "Invalid frame: sparse chunk too large".to_string())?;
+        let cbytes =
+            usize::try_from(header.cbytes).map_err(|_| Error::Frame("sparse chunk too large"))?;
         total_nbytes = total_nbytes
             .checked_add(header.nbytes as i64)
-            .ok_or_else(|| "Invalid frame: nbytes overflow".to_string())?;
+            .ok_or(Error::Frame("nbytes overflow"))?;
         total_cbytes = total_cbytes
             .checked_add(header.cbytes as i64)
-            .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+            .ok_or(Error::Frame("cbytes overflow"))?;
         unique_total_cbytes = unique_total_cbytes
             .checked_add(header.cbytes as i64)
-            .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+            .ok_or(Error::Frame("cbytes overflow"))?;
         if terminal_empty && terminal_empty_idx != Some(offsets.len() - 1) {
             continue;
         }
@@ -720,7 +718,7 @@ fn read_lazy_sframe_chunks(
         && unique_total_cbytes != meta.cbytes
         && !(meta.chunksize == 0 && unique_total_cbytes < meta.cbytes)
     {
-        return Err("Invalid frame: chunk cbytes total does not match frame".into());
+        return Err(Error::Frame("chunk cbytes total does not match frame"));
     }
     let cbytes = unique_total_cbytes;
     validate_frame_vlblocks_flag(
@@ -778,12 +776,12 @@ mod tests {
         schunk.write_sparse_frame_dir(&path).unwrap();
         let chunk_path = path.join("00000000.chunk");
         let chunk = std::fs::read(&chunk_path).unwrap();
-        let expected = "Invalid frame: sparse chunk size mismatch";
+        let expected = Error::Frame("sparse chunk size mismatch");
         let mut too_long = chunk.clone();
         too_long[12..16].copy_from_slice(&i32::MAX.to_le_bytes());
         for (chunk, when_used) in [
-            (&chunk[..chunk.len() - 1], expected),
-            (&too_long, "Invalid frame: damaged chunk"),
+            (&chunk[..chunk.len() - 1], expected.clone()),
+            (&too_long, Error::Frame("damaged chunk")),
         ] {
             std::fs::write(&chunk_path, chunk).unwrap();
             assert_eq!(read_sframe_dir(&path).err().unwrap(), expected);
@@ -1043,7 +1041,9 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            eager_err.contains("sparse chunk ID exceeds filename space"),
+            eager_err
+                .to_string()
+                .contains("sparse chunk ID exceeds filename space"),
             "{eager_err}"
         );
         let lazy_err = match Schunk::open_lazy_sparse_frame(&path) {
@@ -1051,7 +1051,9 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            lazy_err.contains("sparse chunk ID exceeds filename space"),
+            lazy_err
+                .to_string()
+                .contains("sparse chunk ID exceeds filename space"),
             "{lazy_err}"
         );
     }
@@ -1099,7 +1101,7 @@ mod tests {
 
         assert_eq!(
             read_sframe_dir(&path).err(),
-            Some("Invalid frame: chunk cbytes total does not match frame".to_string())
+            Some(Error::Frame("chunk cbytes total does not match frame"))
         );
         // Opening does not look at the chunks, for which the total does not matter.
         let opened = Schunk::open_sparse_frame(&path).unwrap();
@@ -1109,7 +1111,7 @@ mod tests {
         );
         assert_eq!(
             Schunk::open_lazy_sparse_frame(&path).err(),
-            Some("Invalid frame: chunk cbytes total does not match frame".to_string())
+            Some(Error::Frame("chunk cbytes total does not match frame"))
         );
     }
 
@@ -1270,7 +1272,7 @@ mod tests {
                 }
             };
             let (filling, _) = with_chunk_hook(swap, || sframe_filling(&paths[0], how));
-            assert_eq!(filling, Err(expected.to_string()));
+            assert_eq!(filling, Err(expected));
         }
     }
 
@@ -1311,19 +1313,22 @@ mod tests {
         assert!(!is_sframe_being_replaced(&missing, &not_found));
         let err = Schunk::open(missing.to_str().unwrap()).err().unwrap();
         assert!(
-            err.starts_with("Failed to read file: No such file"),
+            err.to_string()
+                .starts_with("Failed to read file: No such file"),
             "{err}"
         );
         let err = Schunk::open_sparse_frame(&missing).err().unwrap();
         assert!(
-            err.starts_with("Failed to read sframe directory: No such file"),
+            err.to_string()
+                .starts_with("Failed to read sframe directory: No such file"),
             "{err}"
         );
         std::fs::rename(sframe_chunk_path(&path, 1), dir.path().join("chunk")).unwrap();
         let (result, calls) = with_chunk_hook(|_| (), || read_sframe_dir(&path));
         let err = result.err().unwrap();
         assert!(
-            err.starts_with("Failed to open sparse frame chunk: No such file"),
+            err.to_string()
+                .starts_with("Failed to open sparse frame chunk: No such file"),
             "{err}"
         );
         assert_eq!(calls, 2);
@@ -1351,7 +1356,10 @@ mod tests {
         let start = Instant::now();
         // Three chunks are an odd number of swaps, so each try ends with the other one.
         let (result, _) = with_chunk_hook(swap, || read_sframe_dir(&path));
-        assert_eq!(result.err().unwrap(), "Sparse frame keeps being replaced");
+        assert_eq!(
+            result.err().unwrap(),
+            Error::Changed("Sparse frame keeps being replaced")
+        );
         assert!(start.elapsed() < Duration::from_secs(20));
     }
 

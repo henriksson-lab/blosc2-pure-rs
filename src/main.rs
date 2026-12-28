@@ -333,7 +333,7 @@ fn decompress_file(input: &Path, output: &Path, nthreads: Option<i16>) -> io::Re
     Ok(())
 }
 
-fn open_frame_lazy_like_c_example(input: &Path) -> Result<LazySchunk, String> {
+fn open_frame_lazy_like_c_example(input: &Path) -> Result<LazySchunk, blosc2_pure_rs::Error> {
     if let Some(input) = input.to_str() {
         return Schunk::open_lazy_frame(input);
     }
@@ -341,7 +341,7 @@ fn open_frame_lazy_like_c_example(input: &Path) -> Result<LazySchunk, String> {
 }
 
 #[cfg(test)]
-fn open_frame_like_c_example(input: &Path) -> Result<Schunk, String> {
+fn open_frame_like_c_example(input: &Path) -> Result<Schunk, blosc2_pure_rs::Error> {
     if let Some(input) = input.to_str() {
         return Schunk::open(input);
     }

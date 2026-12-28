@@ -538,7 +538,7 @@ fn outdated_view_is_not_read_by_several_threads_either() {
         assert!(view.schunk.decompress_all().is_ok());
         array.schunk.delete_chunk(0).unwrap();
         let err = view.schunk.decompress_all().unwrap_err();
-        assert!(err.contains("outdated"), "{err}");
+        assert!(err.to_string().contains("outdated"), "{err}");
     }
 }
 
@@ -709,7 +709,8 @@ fn files_without_permission_to_write_are_not_changed() {
     let old = std::fs::read(&path).unwrap();
     let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
     let chunks = chunks_of(&schunk);
-    const REFUSED: &str = "No permission to change the frame";
+    const REFUSED: blosc2_pure_rs::Error =
+        blosc2_pure_rs::Error::CannotWrite("No permission to change the frame");
     assert_eq!(schunk.append_buffer(&noise(1, CHUNK)), Err(REFUSED));
     assert_eq!(schunk.update_chunk(0, &noise(1, CHUNK)), Err(REFUSED));
     assert_eq!(schunk.add_vlmetalayer("vl", b"1"), Err(REFUSED));
@@ -793,7 +794,7 @@ fn sparse_frames_can_be_opened_while_they_are_replaced() {
                             let version = u32::from_le_bytes(data[..4].try_into().unwrap()) / 20;
                             assert!(data == versioned(version, 20), "a mix of versions");
                         }
-                        Err(err) => assert!(err.contains("rewritten"), "{err}"),
+                        Err(err) => assert!(err.to_string().contains("rewritten"), "{err}"),
                     }
                     opened += 1;
                 }
@@ -902,7 +903,11 @@ fn lazy_frames_notice_that_they_were_rewritten() {
                 false => schunk.to_file(path.to_str().unwrap()).unwrap(),
             };
             save(&schunk);
-            assert!(lazy.decompress_chunk(0).unwrap_err().contains("rewritten"));
+            assert!(lazy
+                .decompress_chunk(0)
+                .unwrap_err()
+                .to_string()
+                .contains("rewritten"));
 
             let lazy = Schunk::open_lazy_frame(&path).unwrap();
             let mut handle = Schunk::open(path.to_str().unwrap()).unwrap();
@@ -916,7 +921,7 @@ fn lazy_frames_notice_that_they_were_rewritten() {
             } else {
                 match lazy.decompress_chunk(0) {
                     Ok(data) => assert!(idx != 2 && data == chunks[0]),
-                    Err(err) => assert!(idx == 2 && err.contains("rewritten"), "{err}"),
+                    Err(err) => assert!(idx == 2 && err.to_string().contains("rewritten"), "{err}"),
                 }
                 assert_eq!(lazy.decompress_chunk(2).unwrap(), chunks[2]);
                 save(&handle);
@@ -928,7 +933,7 @@ fn lazy_frames_notice_that_they_were_rewritten() {
                     lazy.clone().decompress_all().unwrap_err(),
                     lazy.lazy_chunk(0).unwrap_err(),
                 ] {
-                    assert!(err.contains("rewritten"), "{err}");
+                    assert!(err.to_string().contains("rewritten"), "{err}");
                 }
                 // Special chunks are not read from the file.
                 assert_eq!(lazy.decompress_chunk(1).unwrap(), chunks[1]);
@@ -939,7 +944,7 @@ fn lazy_frames_notice_that_they_were_rewritten() {
                 let old = Schunk::open_lazy_frame(&path).unwrap();
                 let result =
                     old.compressed_chunk_bytes_into_with_file(0, &mut bytes, Some(&mut file));
-                assert!(result.unwrap_err().contains("rewritten"));
+                assert!(result.unwrap_err().to_string().contains("rewritten"));
             }
         }
     }

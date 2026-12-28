@@ -6,6 +6,7 @@ mod common;
 use blosc2_pure_rs::b2nd::{B2ndArray, B2ndMeta};
 use blosc2_pure_rs::compress::{CParams, DParams};
 use blosc2_pure_rs::schunk::{LazySchunk, Schunk};
+use blosc2_pure_rs::Error;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,7 +151,7 @@ fn check_old(lazy: &LazySchunk, chunks: &[Vec<u8>]) -> usize {
                     assert!(data == *chunk, "wrong data of chunk {idx}");
                     found += 1;
                 }
-                Err(err) => assert!(err.contains("was rewritten"), "{err}"),
+                Err(err) => assert!(err.to_string().contains("was rewritten"), "{err}"),
             }
         }
     }
@@ -265,7 +266,10 @@ fn small_frames_seldom_start_ids_again() {
     }
     // Index files that follow each other within a tick of the clock look the same. Then
     // the error only tells that the chunk is gone.
-    let is_outdated = |err: &str| err.contains("was rewritten") || err.contains("No such file");
+    let is_outdated = |err: &Error| {
+        let err = err.to_string();
+        err.contains("was rewritten") || err.contains("No such file")
+    };
     let is_done = &AtomicBool::new(false);
     let mut rewritten = 0;
     std::thread::scope(|scope| {
@@ -669,7 +673,7 @@ fn unwritable_frames_are_left_alone() {
     let index = path.join("chunks.b2frame");
     let before = files(&path);
     let mut is_refused = || {
-        const REFUSED: &str = "No permission to change the frame";
+        const REFUSED: Error = Error::CannotWrite("No permission to change the frame");
         assert_eq!(schunk.update_chunk(3, &data(101, CHUNK)), Err(REFUSED));
         assert_eq!(schunk.delete_chunk(3), Err(REFUSED));
         assert_eq!(schunk.reorder_chunks(&[1, 0, 2, 3, 4, 5]), Err(REFUSED));
@@ -718,7 +722,7 @@ fn frames_can_be_read_while_threads_change_them() {
                                     lazy += 1;
                                 }
                                 Err(err) => {
-                                    assert!(err.contains("was rewritten"), "{err}");
+                                    assert!(err.to_string().contains("was rewritten"), "{err}");
                                     outdated += 1;
                                 }
                             }
@@ -749,7 +753,7 @@ fn frames_can_be_read_while_threads_change_them() {
                             };
                             if let Err(err) = result {
                                 // The other writer has deleted chunks since.
-                                assert_eq!(err, "Chunk index out of range");
+                                assert_eq!(err, Error::OutOfRange("Chunk index out of range"));
                                 assert!(idx >= schunk.nchunks());
                             }
                         }
@@ -987,7 +991,7 @@ fn a_file_name_used_again_by_others_gives_no_wrong_chunk() {
         assert!(schunk.decompress_chunk(idx as i64).unwrap() == *chunk);
     }
     let err = schunk.decompress_chunk(3).unwrap_err();
-    assert!(err.contains("changed the frame"), "{err}");
+    assert!(err.to_string().contains("changed the frame"), "{err}");
     assert!(schunk.refresh().unwrap());
     assert!(chunks_of(&schunk) == now);
 }

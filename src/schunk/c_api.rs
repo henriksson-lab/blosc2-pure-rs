@@ -60,7 +60,7 @@ pub fn blosc2_schunk_free_c(_schunk: Option<Schunk>) -> i32 {
 }
 
 /// Rust-friendly alias for [`Schunk::from_contiguous_frame`].
-pub fn blosc2_schunk_from_buffer_vec(frame: &[u8]) -> Result<Schunk, String> {
+pub fn blosc2_schunk_from_buffer_vec(frame: &[u8]) -> Result<Schunk, Error> {
     Schunk::from_contiguous_frame(frame)
 }
 
@@ -69,18 +69,18 @@ pub fn blosc2_schunk_from_buffer_vec(frame: &[u8]) -> Result<Schunk, String> {
 /// A borrowed Rust slice cannot transfer ownership like C `copy=false`, so
 /// callers that need no-copy C ownership semantics must use
 /// [`blosc2_schunk_from_buffer_owned`].
-pub fn blosc2_schunk_from_buffer(frame: &[u8], len: i64, copy: bool) -> Result<Schunk, String> {
+pub fn blosc2_schunk_from_buffer(frame: &[u8], len: i64, copy: bool) -> Result<Schunk, Error> {
     if len < 0 {
-        return Err("Invalid frame length".into());
+        return Err(Error::Frame("length"));
     }
     let len = len as usize;
     if len > frame.len() {
-        return Err("Invalid frame length".into());
+        return Err(Error::Frame("length"));
     }
     let frame = &frame[..len];
     if let Some(frame_size) = frame::declared_frame_size(frame) {
         if frame_size != len {
-            return Err("Invalid frame length".into());
+            return Err(Error::Frame("length"));
         }
     }
     if copy {
@@ -88,7 +88,7 @@ pub fn blosc2_schunk_from_buffer(frame: &[u8], len: i64, copy: bool) -> Result<S
         schunk.detach_frame_metadata();
         Ok(schunk)
     } else {
-        Err("copy=false requires owned frame buffer".into())
+        Err(Error::Invalid("copy=false requires owned frame buffer"))
     }
 }
 
@@ -97,18 +97,18 @@ pub fn blosc2_schunk_from_buffer_owned(
     mut frame: Vec<u8>,
     len: i64,
     copy: bool,
-) -> Result<Schunk, String> {
+) -> Result<Schunk, Error> {
     if len < 0 {
-        return Err("Invalid frame length".into());
+        return Err(Error::Frame("length"));
     }
     let len = len as usize;
     if len > frame.len() {
-        return Err("Invalid frame length".into());
+        return Err(Error::Frame("length"));
     }
     frame.truncate(len);
     if let Some(frame_size) = frame::declared_frame_size(&frame) {
         if frame_size != len {
-            return Err("Invalid frame length".into());
+            return Err(Error::Frame("length"));
         }
     }
     if copy {
@@ -127,7 +127,7 @@ pub fn blosc2_schunk_from_buffer_c(frame: &[u8], len: i64, copy: bool) -> (i32, 
     }
     match blosc2_schunk_from_buffer(frame, len, copy) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
-        Err(err) => (schunk_string_error_code(&err), None),
+        Err(err) => (schunk_error_code(err), None),
     }
 }
 
@@ -142,12 +142,12 @@ pub fn blosc2_schunk_from_buffer_owned_c(
     }
     match blosc2_schunk_from_buffer_owned(frame, len, copy) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
-        Err(err) => (schunk_string_error_code(&err), None),
+        Err(err) => (schunk_error_code(err), None),
     }
 }
 
 /// C-name adapter for lazy on-disk frame opening.
-pub fn blosc2_schunk_open(path: &str) -> Result<LazySchunk, String> {
+pub fn blosc2_schunk_open(path: &str) -> Result<LazySchunk, Error> {
     LazySchunk::open_with(path, 0, StdioParams::default())
 }
 
@@ -155,17 +155,14 @@ pub fn blosc2_schunk_open(path: &str) -> Result<LazySchunk, String> {
 pub fn blosc2_schunk_open_c(path: &str) -> (i32, Option<LazySchunk>) {
     match LazySchunk::open_with(path, 0, StdioParams::default()) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
-        Err(err) => (schunk_string_error_code(&err), None),
+        Err(err) => (schunk_error_code(err), None),
     }
 }
 
 /// C-name adapter for lazy on-disk frame opening at an offset.
-pub fn blosc2_schunk_open_offset(
-    path: impl AsRef<Path>,
-    offset: i64,
-) -> Result<LazySchunk, String> {
+pub fn blosc2_schunk_open_offset(path: impl AsRef<Path>, offset: i64) -> Result<LazySchunk, Error> {
     if offset < 0 {
-        return Err("Invalid frame offset".into());
+        return Err(Error::Invalid("Invalid frame offset"));
     }
     LazySchunk::open_with(path, offset as u64, StdioParams::default())
 }
@@ -181,12 +178,12 @@ pub fn blosc2_schunk_open_offset_c(
     };
     match LazySchunk::open_with(path, offset, StdioParams::default()) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
-        Err(err) => (schunk_string_error_code(&err), None),
+        Err(err) => (schunk_error_code(err), None),
     }
 }
 
 /// C-name-style lazy open helper for [`Schunk::open_lazy_frame`].
-pub fn blosc2_schunk_open_lazy(path: impl AsRef<Path>) -> Result<LazySchunk, String> {
+pub fn blosc2_schunk_open_lazy(path: impl AsRef<Path>) -> Result<LazySchunk, Error> {
     LazySchunk::open_with(path, 0, StdioParams::default())
 }
 
@@ -194,7 +191,7 @@ pub fn blosc2_schunk_open_lazy(path: impl AsRef<Path>) -> Result<LazySchunk, Str
 pub fn blosc2_schunk_open_lazy_c(path: impl AsRef<Path>) -> (i32, Option<LazySchunk>) {
     match LazySchunk::open_with(path, 0, StdioParams::default()) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
-        Err(err) => (schunk_string_error_code(&err), None),
+        Err(err) => (schunk_error_code(err), None),
     }
 }
 
@@ -202,9 +199,9 @@ pub fn blosc2_schunk_open_lazy_c(path: impl AsRef<Path>) -> (i32, Option<LazySch
 pub fn blosc2_schunk_open_lazy_offset(
     path: impl AsRef<Path>,
     offset: i64,
-) -> Result<LazySchunk, String> {
+) -> Result<LazySchunk, Error> {
     if offset < 0 {
-        return Err("Invalid frame offset".into());
+        return Err(Error::Invalid("Invalid frame offset"));
     }
     LazySchunk::open_with(path, offset as u64, StdioParams::default())
 }
@@ -220,7 +217,7 @@ pub fn blosc2_schunk_open_lazy_offset_c(
     };
     match LazySchunk::open_with(path, offset, StdioParams::default()) {
         Ok(schunk) => (BLOSC2_ERROR_SUCCESS, Some(schunk)),
-        Err(err) => (schunk_string_error_code(&err), None),
+        Err(err) => (schunk_error_code(err), None),
     }
 }
 
@@ -229,7 +226,7 @@ pub fn blosc2_schunk_open_lazy_offset_c(
 pub fn blosc2_schunk_open_udio(
     path: impl AsRef<Path>,
     params: &StdioParams,
-) -> Result<LazySchunk, String> {
+) -> Result<LazySchunk, Error> {
     LazySchunk::open_with(path, 0, *params)
 }
 
@@ -238,8 +235,8 @@ pub fn blosc2_schunk_open_offset_udio(
     path: impl AsRef<Path>,
     offset: i64,
     params: &StdioParams,
-) -> Result<LazySchunk, String> {
-    let offset = u64::try_from(offset).map_err(|_| "Invalid frame offset")?;
+) -> Result<LazySchunk, Error> {
+    let offset = u64::try_from(offset).map_err(|_| Error::Invalid("Invalid frame offset"))?;
     LazySchunk::open_with(path, offset, *params)
 }
 
@@ -265,7 +262,7 @@ pub fn blosc2_schunk_unlock<S: LockableSchunk + ?Sized>(schunk: &S) -> i32 {
 pub fn blosc2_schunk_begin_updates(schunk: &mut Schunk) -> i32 {
     match schunk.begin_updates() {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
-        Err(err) => schunk_string_error_code(err),
+        Err(err) => schunk_error_code(err),
     }
 }
 
@@ -273,7 +270,7 @@ pub fn blosc2_schunk_begin_updates(schunk: &mut Schunk) -> i32 {
 pub fn blosc2_schunk_end_updates(schunk: &mut Schunk) -> i32 {
     match schunk.end_updates() {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
-        Err(err) => schunk_string_error_code(err),
+        Err(err) => schunk_error_code(err),
     }
 }
 
@@ -282,12 +279,12 @@ pub fn blosc2_schunk_end_updates(schunk: &mut Schunk) -> i32 {
 pub fn blosc2_schunk_refresh<S: LockableSchunk + ?Sized>(schunk: &mut S) -> i32 {
     match schunk.refresh_frame() {
         Ok(is_changed) => i32::from(is_changed),
-        Err(err) => schunk_string_error_code(&err),
+        Err(err) => schunk_error_code(err),
     }
 }
 
 /// Rust-friendly alias for [`Schunk::to_contiguous_frame`].
-pub fn blosc2_schunk_to_buffer_vec(schunk: &Schunk) -> std::io::Result<Vec<u8>> {
+pub fn blosc2_schunk_to_buffer_vec(schunk: &Schunk) -> Result<Vec<u8>, Error> {
     schunk.to_contiguous_frame()
 }
 
@@ -317,8 +314,11 @@ pub fn blosc2_schunk_to_buffer(schunk: &Schunk) -> (i64, Option<Cow<'_, [u8]>>, 
     )
 }
 
-pub(super) fn schunk_file_write_error_code(err: &std::io::Error) -> i32 {
-    match err.kind() {
+pub(super) fn schunk_file_write_error_code(err: Error) -> i32 {
+    if let Error::Lock(_) = err {
+        return BLOSC2_ERROR_LOCK;
+    }
+    match std::io::Error::from(err).kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
             BLOSC2_ERROR_FILE_OPEN
         }
@@ -331,14 +331,14 @@ pub(super) fn schunk_file_write_error_code(err: &std::io::Error) -> i32 {
 pub fn blosc2_schunk_to_file(schunk: &Schunk, path: &str) -> i64 {
     schunk
         .write_contiguous_frame_file_len(path)
-        .unwrap_or_else(|err| i64::from(schunk_file_write_error_code(&err)))
+        .unwrap_or_else(|err| i64::from(schunk_file_write_error_code(err)))
 }
 
 /// C-name adapter for [`Schunk::append_contiguous_frame_file`].
 pub fn blosc2_schunk_append_file(schunk: &Schunk, path: impl AsRef<Path>) -> i64 {
     match schunk.append_contiguous_frame_file(path) {
         Ok(offset) => i64::try_from(offset).unwrap_or(i64::from(BLOSC2_ERROR_FILE_WRITE)),
-        Err(err) => i64::from(schunk_file_write_error_code(&err)),
+        Err(err) => i64::from(schunk_file_write_error_code(err)),
     }
 }
 
@@ -347,7 +347,7 @@ pub fn blosc2_schunk_copy(
     schunk: &Schunk,
     cparams: Option<CParams>,
     dparams: Option<DParams>,
-) -> Result<Schunk, &'static str> {
+) -> Result<Schunk, Error> {
     match (cparams, dparams) {
         (Some(cparams), Some(dparams)) => schunk.copy_schunk_with_params(cparams, dparams),
         (Some(cparams), None) => schunk.copy_schunk_with_params(cparams, schunk.dparams.clone()),
@@ -672,7 +672,7 @@ pub fn blosc2_schunk_get_chunk(schunk: &Schunk, nchunk: i64) -> (i32, Option<Chu
             Some(chunk),
             needs_free,
         ),
-        Err("Chunk index out of range") => (BLOSC2_ERROR_INVALID_PARAM, None, false),
+        Err(Error::OutOfRange(_)) => (BLOSC2_ERROR_INVALID_PARAM, None, false),
         Err(err) => (schunk_error_code(err), None, false),
     }
 }
@@ -687,8 +687,7 @@ pub fn blosc2_schunk_get_lazychunk<S: SchunkLazyChunkAccessor + ?Sized>(
             i32::try_from(chunk.len()).unwrap_or(BLOSC2_ERROR_2GB_LIMIT),
             Some(chunk),
         ),
-        Err(err) if err == "Chunk index out of range" => (BLOSC2_ERROR_INVALID_PARAM, None),
-        Err(err) => (schunk_string_error_code(&err), None),
+        Err(err) => (schunk_error_code(err), None),
     }
 }
 
@@ -703,8 +702,7 @@ pub fn blosc2_schunk_get_lazychunk_c<S: SchunkLazyChunkAccessor + ?Sized>(
             Some(chunk),
             needs_free,
         ),
-        Err(err) if err == "Chunk index out of range" => (BLOSC2_ERROR_INVALID_PARAM, None, false),
-        Err(err) => (schunk_string_error_code(&err), None, false),
+        Err(err) => (schunk_error_code(err), None, false),
     }
 }
 
@@ -715,9 +713,9 @@ pub fn blosc2_schunk_get_lazychunk_c<S: SchunkLazyChunkAccessor + ?Sized>(
 pub fn blosc2_schunk_decompress_chunk(schunk: &Schunk, nchunk: i64, dest: &mut [u8]) -> i32 {
     match schunk.decompress_chunk_into(nchunk, dest) {
         Ok(len) => i32::try_from(len).unwrap_or(BLOSC2_ERROR_2GB_LIMIT),
-        Err("Chunk index out of range") => BLOSC2_ERROR_INVALID_PARAM,
-        Err("Destination too small") if schunk_is_frame_backed(schunk) => BLOSC2_ERROR_WRITE_BUFFER,
-        Err("Destination too small") => BLOSC2_ERROR_INVALID_PARAM,
+        Err(Error::OutOfRange(_)) => BLOSC2_ERROR_INVALID_PARAM,
+        Err(Error::TooSmall(_)) if schunk_is_frame_backed(schunk) => BLOSC2_ERROR_WRITE_BUFFER,
+        Err(Error::TooSmall(_)) => BLOSC2_ERROR_INVALID_PARAM,
         Err(err) => schunk_error_code(err),
     }
 }
@@ -735,9 +733,9 @@ pub fn blosc2_schunk_decompress_chunk_c(
     };
     match schunk.decompress_chunk_into(nchunk, &mut dest[..destsize]) {
         Ok(len) => i32::try_from(len).unwrap_or(BLOSC2_ERROR_2GB_LIMIT),
-        Err("Chunk index out of range") => BLOSC2_ERROR_INVALID_PARAM,
-        Err("Destination too small") if schunk_is_frame_backed(schunk) => BLOSC2_ERROR_WRITE_BUFFER,
-        Err("Destination too small") => BLOSC2_ERROR_INVALID_PARAM,
+        Err(Error::OutOfRange(_)) => BLOSC2_ERROR_INVALID_PARAM,
+        Err(Error::TooSmall(_)) if schunk_is_frame_backed(schunk) => BLOSC2_ERROR_WRITE_BUFFER,
+        Err(Error::TooSmall(_)) => BLOSC2_ERROR_INVALID_PARAM,
         Err(err) => schunk_error_code(err),
     }
 }
@@ -903,7 +901,7 @@ pub fn blosc2_schunk_get_slice_buffer(
     let (byte_start, byte_len) =
         match item_slice_to_byte_range(start, stop, schunk.cparams.typesize as usize) {
             Ok(range) => range,
-            Err("Invalid item slice range" | "Slice range overflow") => {
+            Err(Error::Invalid(_)) => {
                 return BLOSC2_ERROR_INVALID_PARAM;
             }
             Err(err) => return schunk_error_code(err),
@@ -914,7 +912,7 @@ pub fn blosc2_schunk_get_slice_buffer(
     });
     let (chunks, slice) = match located {
         Ok(located) => located,
-        Err("Slice range out of bounds" | "Slice range overflow") => return BLOSC2_ERROR_FAILURE,
+        Err(Error::OutOfRange(_)) => return BLOSC2_ERROR_FAILURE,
         Err(err) => return schunk_error_code(err),
     };
     if dest.len() < byte_len {
@@ -925,7 +923,7 @@ pub fn blosc2_schunk_get_slice_buffer(
             dest[..data.len()].copy_from_slice(&data);
             BLOSC2_ERROR_SUCCESS
         }
-        Err("Slice range out of bounds" | "Slice range overflow") => BLOSC2_ERROR_FAILURE,
+        Err(Error::OutOfRange(_)) => BLOSC2_ERROR_FAILURE,
         Err(err) => schunk_error_code(err),
     }
 }
@@ -954,8 +952,8 @@ pub fn blosc2_schunk_get_sparse_buffer(schunk: &Schunk, coords: &[i64], dest: &m
     });
     match result {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
-        Err(INVALID_COORDINATE | "Item is not in a single chunk") => BLOSC2_ERROR_INVALID_PARAM,
-        Err("Sparse items destination too small") => BLOSC2_ERROR_WRITE_BUFFER,
+        Err(Error::OutOfRange(_)) => BLOSC2_ERROR_INVALID_PARAM,
+        Err(Error::TooSmall(_)) => BLOSC2_ERROR_WRITE_BUFFER,
         Err(err) => schunk_error_code(err),
     }
 }
@@ -993,7 +991,7 @@ pub fn blosc2_schunk_get_slice_buffer_size_c(
     let (byte_start, byte_len) =
         match item_slice_to_byte_range(start, stop, schunk.cparams.typesize as usize) {
             Ok(range) => range,
-            Err("Invalid item slice range" | "Slice range overflow") => {
+            Err(Error::Invalid(_)) => {
                 return BLOSC2_ERROR_INVALID_PARAM;
             }
             Err(err) => return schunk_error_code(err),
@@ -1004,7 +1002,7 @@ pub fn blosc2_schunk_get_slice_buffer_size_c(
     });
     let (chunks, slice) = match located {
         Ok(located) => located,
-        Err("Slice range out of bounds" | "Slice range overflow") => return BLOSC2_ERROR_FAILURE,
+        Err(Error::OutOfRange(_)) => return BLOSC2_ERROR_FAILURE,
         Err(err) => return schunk_error_code(err),
     };
     if destsize < byte_len {
@@ -1016,7 +1014,7 @@ pub fn blosc2_schunk_get_slice_buffer_size_c(
             dest[..data.len()].copy_from_slice(&data);
             BLOSC2_ERROR_SUCCESS
         }
-        Err("Slice range out of bounds" | "Slice range overflow") => BLOSC2_ERROR_FAILURE,
+        Err(Error::OutOfRange(_)) => BLOSC2_ERROR_FAILURE,
         Err(err) => schunk_error_code(err),
     }
 }
@@ -1034,7 +1032,7 @@ pub fn blosc2_schunk_set_slice_buffer(
     let (_, byte_len) =
         match item_slice_to_byte_range(start, stop, schunk.cparams.typesize as usize) {
             Ok(range) => range,
-            Err("Invalid item slice range" | "Slice range overflow") => {
+            Err(Error::Invalid(_)) => {
                 return BLOSC2_ERROR_INVALID_PARAM;
             }
             Err(err) => return schunk_error_code(err),
@@ -1044,10 +1042,8 @@ pub fn blosc2_schunk_set_slice_buffer(
     };
     match schunk.set_slice_items(start, stop, data) {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
-        Err("Invalid item slice range" | "Slice data size does not match item range") => {
-            BLOSC2_ERROR_INVALID_PARAM
-        }
-        Err("Slice range out of bounds" | "Slice range overflow") => BLOSC2_ERROR_FAILURE,
+        Err(Error::Invalid(_)) => BLOSC2_ERROR_INVALID_PARAM,
+        Err(Error::OutOfRange(_)) => BLOSC2_ERROR_FAILURE,
         Err(err) => schunk_error_code(err),
     }
 }
@@ -1103,11 +1099,9 @@ pub fn blosc2_schunk_fill_special(
     }
     match schunk.fill_special(nitems, special, chunksize) {
         Ok(nchunks) => nchunks,
-        Err("Can only fill an empty schunk") => i64::from(BLOSC2_ERROR_FRAME_SPECIAL),
-        Err("Invalid chunksize" | "Invalid typesize") => i64::from(BLOSC2_ERROR_INVALID_PARAM),
-        Err("Unsupported special value")
-        | Err("Too many chunks")
-        | Err("Special chunk creation failed") => i64::from(BLOSC2_ERROR_SCHUNK_SPECIAL),
+        Err(Error::NotAllowed(_)) => i64::from(BLOSC2_ERROR_FRAME_SPECIAL),
+        Err(Error::Invalid(_)) => i64::from(BLOSC2_ERROR_INVALID_PARAM),
+        Err(Error::Chunk(_) | Error::TooLarge(_)) => i64::from(BLOSC2_ERROR_SCHUNK_SPECIAL),
         Err(err) => i64::from(schunk_error_code(err)),
     }
 }
@@ -1190,7 +1184,7 @@ pub fn blosc2_vlmeta_add(
     match cparams {
         Some(cparams) => match schunk.add_vlmetalayer_index_c(name, content, Some(cparams)) {
             Ok(idx) => idx as i32,
-            Err(err) => metalayer_error_code(err),
+            Err(err) => schunk_error_code(err),
         },
         None => schunk.vlmeta_add_c(name, content),
     }
@@ -1235,7 +1229,7 @@ pub fn blosc2_vlmeta_update(
     match cparams {
         Some(cparams) => match schunk.update_vlmetalayer_index_c(name, content, Some(cparams)) {
             Ok(idx) => idx as i32,
-            Err(err) => metalayer_error_code(err),
+            Err(err) => schunk_error_code(err),
         },
         None => schunk.vlmeta_update_c(name, content),
     }
@@ -1266,76 +1260,23 @@ pub fn blosc2_vlmeta_get_names(schunk: &Schunk) -> (i32, Vec<&str>) {
     schunk.vlmeta_get_names_c()
 }
 
-pub(super) fn metalayer_error_code(err: &str) -> i32 {
+/// C has no code of its own for an index of a chunk or an item that is too large.
+pub(super) fn schunk_error_code(err: Error) -> i32 {
     match err {
-        "Metalayer does not exist" | "VL-metalayer does not exist" => BLOSC2_ERROR_NOT_FOUND,
-        "Metalayer name too large"
-        | "VL-metalayer name too large"
-        | "VL-metalayer content too large"
-        | "Metalayer name contains embedded NUL"
-        | "VL-metalayer name contains embedded NUL"
-        | "Metalayer already exists"
-        | "VL-metalayer already exists" => BLOSC2_ERROR_INVALID_PARAM,
-        "Fixed-size metalayer cannot grow" => BLOSC2_ERROR_INVALID_PARAM,
-        _ => compress::blosc2_error_code(err),
+        Error::OutOfRange(_) => BLOSC2_ERROR_INVALID_PARAM,
+        err => err.code(),
     }
 }
 
-pub(super) fn schunk_error_code(err: &str) -> i32 {
+/// `operation_error` is the code for a change that the schunk or its frame does not take.
+pub(super) fn schunk_chunk_mutation_error_code(err: Error, operation_error: i32) -> i32 {
     match err {
-        err if err.starts_with(frame_lock::LOCK_FAILED) => BLOSC2_ERROR_LOCK,
-        "Invalid chunk permutation" => BLOSC2_ERROR_DATA,
-        "Chunk index out of range"
-        | "Chunk does not use VL-blocks"
-        | "VL-block index out of range" => BLOSC2_ERROR_INVALID_PARAM,
-        "Chunk too small"
-        | "Chunk too small for header"
-        | "Chunk too small for block table"
-        | "Chunk too small for compressed block" => BLOSC2_ERROR_READ_BUFFER,
-        err if err.contains("Invalid")
-            || err.contains("Malformed")
-            || err.contains("Unsupported")
-            || err.contains("mismatch") =>
-        {
-            BLOSC2_ERROR_INVALID_HEADER
-        }
-        _ => BLOSC2_ERROR_FAILURE,
-    }
-}
-
-pub(super) fn schunk_chunk_mutation_error_code(err: &str, operation_error: i32) -> i32 {
-    match err {
-        "Cannot mix regular and VL-block chunks"
-        | "Chunk is larger than frame chunksize"
-        | "Cannot append after a short frame tail chunk"
-        | "Cannot append two short chunks to frame"
-        | "Failed to write attached frame"
-        | FRAME_LOCKED
-        | NO_ROOM
-        | READ_ONLY
-        | HAS_LINKS
-        | "Sparse frame chunk ID overflow" => operation_error,
-        "Chunk truncated" | "Chunk size does not match header" => BLOSC2_ERROR_INVALID_HEADER,
-        _ => schunk_error_code(err),
-    }
-}
-
-fn schunk_string_error_code(err: &str) -> i32 {
-    if err.starts_with(frame_lock::LOCK_FAILED) {
-        BLOSC2_ERROR_LOCK
-    } else if err.contains("Failed to read file")
-        || err.contains("Failed to open")
-        || err.contains("No such file")
-        || err.contains("Permission denied")
-    {
-        BLOSC2_ERROR_FILE_OPEN
-    } else if err.contains("Invalid frame length")
-        || err.contains("Invalid frame offset")
-        || err.contains("copy=false requires owned frame buffer")
-    {
-        BLOSC2_ERROR_INVALID_PARAM
-    } else {
-        schunk_error_code(err)
+        Error::NotAllowed(_)
+        | Error::Changed(_)
+        | Error::CannotWrite(_)
+        | Error::PartlyWritten
+        | Error::Io { .. } => operation_error,
+        err => schunk_error_code(err),
     }
 }
 
@@ -1556,7 +1497,10 @@ mod tests {
 
         match blosc2_schunk_from_buffer(&frame, frame.len() as i64, false) {
             Ok(_) => panic!("borrowed copy=false frame should be rejected"),
-            Err(err) => assert_eq!(err, "copy=false requires owned frame buffer"),
+            Err(err) => assert_eq!(
+                err,
+                Error::Invalid("copy=false requires owned frame buffer")
+            ),
         }
         let (borrowed_rc, borrowed) =
             blosc2_schunk_from_buffer_c(&frame, frame.len() as i64, false);

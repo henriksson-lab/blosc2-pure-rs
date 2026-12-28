@@ -4,17 +4,15 @@ use super::*;
 
 /// Check that chunks do not partially overlap. Unreferenced bytes are fine:
 /// C leaves them behind when chunks are deleted or updated in place.
-pub(super) fn validate_frame_data_intervals(
-    intervals: &mut [(usize, usize)],
-) -> Result<(), String> {
+pub(super) fn validate_frame_data_intervals(intervals: &mut [(usize, usize)]) -> Result<(), Error> {
     intervals.sort_unstable_by_key(|&(start, end)| (start, end));
     let mut last: Option<(usize, usize)> = None;
     for &(start, end) in intervals.iter() {
         if end < start {
-            return Err("Invalid frame: invalid chunk interval".into());
+            return Err(Error::Frame("invalid chunk interval"));
         }
         if last.is_some_and(|prev| prev != (start, end) && start < prev.1) {
-            return Err("Invalid frame: chunk offsets partially overlap".into());
+            return Err(Error::Frame("chunk offsets partially overlap"));
         }
         last = Some((start, end));
     }
@@ -26,18 +24,18 @@ pub(super) fn validate_frame_vlblocks_flag(
     variable_chunks: bool,
     actual_vlblocks: bool,
     actual_regular_chunks: bool,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     if actual_vlblocks && actual_regular_chunks {
-        return Err("Invalid frame: VL-block flag mismatch".into());
+        return Err(Error::Frame("VL-block flag mismatch"));
     }
     if actual_vlblocks && !frame_vlblocks {
-        return Err("Invalid frame: VL-block flag mismatch".into());
+        return Err(Error::Frame("VL-block flag mismatch"));
     }
     if frame_vlblocks && actual_regular_chunks && !variable_chunks {
-        return Err("Invalid frame: VL-block flag mismatch".into());
+        return Err(Error::Frame("VL-block flag mismatch"));
     }
     if frame_vlblocks && !actual_regular_chunks && !actual_vlblocks {
-        return Err("Invalid frame: VL-block flag mismatch".into());
+        return Err(Error::Frame("VL-block flag mismatch"));
     }
     Ok(())
 }
@@ -46,8 +44,8 @@ pub(super) fn validate_frame_vlblocks_flag(
 ///
 /// C can store a repeated value of size 0, although it refuses to decompress it.
 /// Only here such a chunk gives a header, see [`is_empty_repeat_chunk`].
-pub(in crate::schunk) fn read_frame_chunk_header(data: &[u8]) -> Result<ChunkHeader, &'static str> {
-    ChunkHeader::read(data).or_else(|err| {
+pub(in crate::schunk) fn read_frame_chunk_header(data: &[u8]) -> Result<ChunkHeader, Error> {
+    Ok(ChunkHeader::read(data).or_else(|err| {
         let mut plain = [0u8; BLOSC_EXTENDED_HEADER_LENGTH];
         plain.copy_from_slice(data.get(..BLOSC_EXTENDED_HEADER_LENGTH).ok_or(err)?);
         let blosc2_flags = plain[BLOSC2_CHUNK_BLOSC2_FLAGS];
@@ -60,7 +58,7 @@ pub(in crate::schunk) fn read_frame_chunk_header(data: &[u8]) -> Result<ChunkHea
         (is_valid && is_empty_repeat_chunk(&header) && !header.vl_blocks())
             .then_some(header)
             .ok_or(err)
-    })
+    })?)
 }
 
 /// Whether this is a repeated value of size 0. Readers replace it by an empty
@@ -70,20 +68,22 @@ pub(in crate::schunk) fn is_empty_repeat_chunk(ch: &ChunkHeader) -> bool {
 }
 
 /// What is used in its place, as nobody can decompress it.
-pub(in crate::schunk) fn empty_chunk() -> Result<Vec<u8>, &'static str> {
+pub(in crate::schunk) fn empty_chunk() -> Result<Vec<u8>, Error> {
     let cparams = Default::default();
-    compress::special_chunk_with_cparams_no_env(BLOSC2_SPECIAL_ZERO, 0, &cparams, None)
+    let chunk =
+        compress::special_chunk_with_cparams_no_env(BLOSC2_SPECIAL_ZERO, 0, &cparams, None)?;
+    Ok(chunk)
 }
 
-pub(in crate::schunk) fn usable_header(header: ChunkHeader) -> Result<ChunkHeader, &'static str> {
+pub(in crate::schunk) fn usable_header(header: ChunkHeader) -> Result<ChunkHeader, Error> {
     match is_empty_repeat_chunk(&header) {
-        true => ChunkHeader::read(&empty_chunk()?),
+        true => Ok(ChunkHeader::read(&empty_chunk()?)?),
         false => Ok(header),
     }
 }
 
 /// Check a chunk that was read from a file.
-pub(in crate::schunk) fn checked_chunk(chunk: Vec<u8>) -> Result<ChunkBytes, &'static str> {
+pub(in crate::schunk) fn checked_chunk(chunk: Vec<u8>) -> Result<ChunkBytes, Error> {
     if is_empty_repeat_chunk(&read_frame_chunk_header(&chunk)?) {
         return empty_chunk().map(ChunkBytes::from);
     }
@@ -93,15 +93,10 @@ pub(in crate::schunk) fn checked_chunk(chunk: Vec<u8>) -> Result<ChunkBytes, &'s
 
 /// Check that this build can decode a chunk with a valid header. The lazy reader
 /// leaves this to the decompression, so that the other chunks can be read.
-fn validate_chunk_codec_support(ch: &ChunkHeader) -> Result<(), String> {
+fn validate_chunk_codec_support(ch: &ChunkHeader) -> Result<(), Error> {
     if ch.special_type() != BLOSC2_NO_SPECIAL || ch.memcpyed() {
         return Ok(());
     }
-    let unsupported = |what: &str| {
-        Err(format!(
-            "Invalid frame: unsupported chunk {what}; the other chunks can be read with LazySchunk"
-        ))
-    };
     if !matches!(
         ch.compcode(),
         BLOSC_BLOSCLZ
@@ -113,7 +108,9 @@ fn validate_chunk_codec_support(ch: &ChunkHeader) -> Result<(), String> {
             | BLOSC_CODEC_NDLZ
     ) && !codecs::is_registered_codec(ch.compcode())
     {
-        return unsupported("codec");
+        return Err(Error::Frame(
+            "unsupported chunk codec; the other chunks can be read with LazySchunk",
+        ));
     }
     for &filter in &ch.filters {
         if !matches!(
@@ -121,7 +118,9 @@ fn validate_chunk_codec_support(ch: &ChunkHeader) -> Result<(), String> {
             BLOSC_NOFILTER | BLOSC_SHUFFLE | BLOSC_BITSHUFFLE | BLOSC_DELTA | BLOSC_TRUNC_PREC
         ) && !crate::filters::is_registered_filter(filter)
         {
-            return unsupported("filter");
+            return Err(Error::Frame(
+                "unsupported chunk filter; the other chunks can be read with LazySchunk",
+            ));
         }
     }
     Ok(())
@@ -134,45 +133,45 @@ fn validate_chunk_codec_support(ch: &ChunkHeader) -> Result<(), String> {
 pub(in crate::schunk) fn validate_embedded_chunk_header(
     ch: &ChunkHeader,
     _spec: &FrameChunkSpec,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     if is_empty_repeat_chunk(ch) {
         return Ok(());
     }
     if ch.version > BLOSC2_VERSION_FORMAT && (ch.blosc2_flags2 & !BLOSC2_VL_BLOCKS) != 0 {
-        return Err("Invalid frame: unsupported chunk flags".into());
+        return Err(Error::Frame("unsupported chunk flags"));
     }
     if ch.cbytes <= 0 {
-        return Err("Invalid frame: invalid chunk compressed size".into());
+        return Err(Error::Frame("invalid chunk compressed size"));
     }
     if ch.nbytes < 0 {
-        return Err("Invalid frame: invalid chunk uncompressed size".into());
+        return Err(Error::Frame("invalid chunk uncompressed size"));
     }
     if ch.cbytes < ch.header_len() as i32 {
-        return Err("Invalid frame: chunk cbytes smaller than header".into());
+        return Err(Error::Frame("chunk cbytes smaller than header"));
     }
     if ch.memcpyed() {
         let expected = ch
             .header_len()
             .checked_add(ch.nbytes as usize)
-            .ok_or_else(|| "Invalid frame: invalid memcpyed chunk size".to_string())?;
+            .ok_or(Error::Frame("invalid memcpyed chunk size"))?;
         if ch.cbytes as usize != expected {
-            return Err("Invalid frame: invalid memcpyed chunk size".into());
+            return Err(Error::Frame("invalid memcpyed chunk size"));
         }
     }
     // Also for memcpyed VL-block chunks: the block count sizes allocations.
     if ch.vl_blocks() && ch.nblocks() > (ch.cbytes as usize - ch.header_len()) / 4 {
-        return Err("Invalid frame: chunk too small for block table".into());
+        return Err(Error::Frame("chunk too small for block table"));
     }
     if ch.typesize == 0 || ch.typesize as usize > BLOSC_MAX_TYPESIZE {
-        return Err("Invalid frame: invalid chunk typesize".into());
+        return Err(Error::Frame("invalid chunk typesize"));
     }
     if ch.blocksize <= 0 || ch.blocksize as usize > BLOSC2_MAXBLOCKSIZE {
-        return Err("Invalid frame: invalid chunk blocksize".into());
+        return Err(Error::Frame("invalid chunk blocksize"));
     }
     if ch.special_type() == BLOSC2_NO_SPECIAL
         && ch.blosc2_flags & (BLOSC2_INSTR_CODEC | BLOSC2_LAZY_CHUNK) != 0
     {
-        return Err("Invalid frame: unsupported chunk flags".into());
+        return Err(Error::Frame("unsupported chunk flags"));
     }
     match ch.special_type() {
         BLOSC2_SPECIAL_VALUE => {
@@ -181,27 +180,27 @@ pub(in crate::schunk) fn validate_embedded_chunk_header(
             }
             let value_size = (ch.cbytes as usize)
                 .checked_sub(ch.header_len())
-                .ok_or_else(|| "Invalid frame: invalid special value size".to_string())?;
+                .ok_or(Error::Frame("invalid special value size"))?;
             if value_size == 0 || value_size > BLOSC2_MAXTYPESIZE || value_size > ch.nbytes as usize
             {
-                return Err("Invalid frame: invalid special value size".into());
+                return Err(Error::Frame("invalid special value size"));
             }
             if !(ch.nbytes as usize).is_multiple_of(value_size) {
-                return Err("Invalid frame: invalid special value nbytes".into());
+                return Err(Error::Frame("invalid special value nbytes"));
             }
         }
         BLOSC2_SPECIAL_NAN | BLOSC2_SPECIAL_ZERO | BLOSC2_SPECIAL_UNINIT => {
             if !ch.use_dict() && ch.cbytes as usize != ch.header_len() {
-                return Err("Invalid frame: invalid special chunk size".into());
+                return Err(Error::Frame("invalid special chunk size"));
             }
             if ch.special_type() == BLOSC2_SPECIAL_NAN
                 && !(ch.nbytes as usize).is_multiple_of(ch.typesize as usize)
             {
-                return Err("Invalid frame: invalid special value nbytes".into());
+                return Err(Error::Frame("invalid special value nbytes"));
             }
         }
         BLOSC2_NO_SPECIAL => {}
-        _ => return Err("Invalid frame: unknown special value type".into()),
+        _ => return Err(Error::Frame("unknown special value type")),
     }
     if ch.special_type() == BLOSC2_NO_SPECIAL && !ch.memcpyed() {
         if !matches!(
@@ -213,7 +212,7 @@ pub(in crate::schunk) fn validate_embedded_chunk_header(
                 | BLOSC_BLIZZ_FORMAT
                 | BLOSC_UDCODEC_FORMAT
         ) {
-            return Err("Invalid frame: unsupported chunk codec format".into());
+            return Err(Error::Frame("unsupported chunk codec format"));
         }
         if ch.use_dict() && !codecs::codec_supports_dict(ch.compcode()) {
             return Err(
@@ -226,9 +225,9 @@ pub(in crate::schunk) fn validate_embedded_chunk_header(
             let min_block_table_len = nblocks
                 .checked_mul(4)
                 .and_then(|len| ch.header_len().checked_add(len))
-                .ok_or_else(|| "Invalid frame: invalid block table size".to_string())?;
+                .ok_or(Error::Frame("invalid block table size"))?;
             if (ch.cbytes as usize) < min_block_table_len {
-                return Err("Invalid frame: chunk too small for block table".into());
+                return Err(Error::Frame("chunk too small for block table"));
             }
         }
     }
@@ -242,11 +241,11 @@ fn copy_frame_chunk(
     header: &ChunkHeader,
     blocksize: i32,
     spec: &FrameChunkSpec,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Error> {
     if is_empty_repeat_chunk(header) {
         return synthetic_special_chunk_with_spec(BLOSC2_SPECIAL_ZERO, 0, blocksize, spec);
     }
-    compress::validate_chunk(chunk).map_err(|err| format!("Invalid frame: {err}"))?;
+    compress::validate_chunk(chunk).map_err(Error::in_frame)?;
     copy_fallible(chunk)
 }
 
@@ -261,15 +260,15 @@ struct FrameFields {
     has_vlmeta: bool,
 }
 
-fn parse_frame_fields(data: &[u8]) -> Result<FrameFields, String> {
+fn parse_frame_fields(data: &[u8]) -> Result<FrameFields, Error> {
     // [24-28] flags string
     if data[24] != MSGPACK_STR4 {
-        return Err("Expected fixstr(4) for flags".into());
+        return Err(Error::Frame("expected fixstr(4) for flags"));
     }
     let general_flags = data[25];
     let frame_version = general_flags & 0x0F;
     if frame_version > BLOSC2_VERSION_FRAME_FORMAT {
-        return Err("Invalid frame: unsupported frame version".into());
+        return Err(Error::Frame("unsupported frame version"));
     }
     let frame_vlblocks = general_flags & FRAME_VL_BLOCKS != 0;
     let variable_chunks = general_flags & FRAME_VARIABLE_CHUNKS != 0;
@@ -277,7 +276,7 @@ fn parse_frame_fields(data: &[u8]) -> Result<FrameFields, String> {
     let codec_flags = data[27];
     let other_flags = data[28];
     if frame_type != 0 {
-        return Err("Invalid frame: unsupported frame type".into());
+        return Err(Error::Frame("unsupported frame type"));
     }
 
     let frame_compcode = codec_flags & 0x0F;
@@ -293,74 +292,74 @@ fn parse_frame_fields(data: &[u8]) -> Result<FrameFields, String> {
 
     // [29-37] uncompressed_size
     if data[29] != MSGPACK_INT64 {
-        return Err("Expected int64 for nbytes".into());
+        return Err(Error::Frame("expected int64 for nbytes"));
     }
     let nbytes = i64::from_be_bytes(data[30..38].try_into().unwrap());
     if nbytes < 0 {
-        return Err("Invalid frame: negative nbytes".into());
+        return Err(Error::Frame("negative nbytes"));
     }
 
     // [38-46] compressed_size
     if data[38] != MSGPACK_INT64 {
-        return Err("Expected int64 for cbytes".into());
+        return Err(Error::Frame("expected int64 for cbytes"));
     }
     let cbytes = i64::from_be_bytes(data[39..47].try_into().unwrap());
 
     // [47-51] typesize
     if data[47] != MSGPACK_INT32 {
-        return Err("Expected int32 for typesize".into());
+        return Err(Error::Frame("expected int32 for typesize"));
     }
     let typesize = i32::from_be_bytes(data[48..52].try_into().unwrap());
     if !(1..=BLOSC2_MAXTYPESIZE as i32).contains(&typesize) {
-        return Err("Invalid frame: invalid typesize".into());
+        return Err(Error::Frame("invalid typesize"));
     }
 
     // [52-56] blocksize
     if data[52] != MSGPACK_INT32 {
-        return Err("Expected int32 for blocksize".into());
+        return Err(Error::Frame("expected int32 for blocksize"));
     }
     let blocksize = i32::from_be_bytes(data[53..57].try_into().unwrap());
     if blocksize < 0 {
-        return Err("Invalid frame: negative blocksize".into());
+        return Err(Error::Frame("negative blocksize"));
     }
 
     // [57-61] chunksize
     if data[57] != MSGPACK_INT32 {
-        return Err("Expected int32 for chunksize".into());
+        return Err(Error::Frame("expected int32 for chunksize"));
     }
     let chunksize_i32 = i32::from_be_bytes(data[58..62].try_into().unwrap());
     if chunksize_i32 < -1 || (chunksize_i32 == -1 && (nbytes != 0 || cbytes != 0)) {
-        return Err("Invalid frame: negative chunksize".into());
+        return Err(Error::Frame("negative chunksize"));
     }
     let chunksize = chunksize_i32.max(0) as usize;
     if variable_chunks && chunksize != 0 {
-        return Err("Invalid frame: variable chunk flag with nonzero chunksize".into());
+        return Err(Error::Frame("variable chunk flag with nonzero chunksize"));
     }
 
     // [62-64] nthreads_comp
     if data[62] != MSGPACK_INT16 {
-        return Err("Expected int16 for nthreads_comp".into());
+        return Err(Error::Frame("expected int16 for nthreads_comp"));
     }
 
     // [65-67] nthreads_decomp
     if data[65] != MSGPACK_INT16 {
-        return Err("Expected int16 for nthreads_decomp".into());
+        return Err(Error::Frame("expected int16 for nthreads_decomp"));
     }
 
     // [68] has_vlmetalayers
     let has_vlmeta = match data[68] {
         MSGPACK_TRUE => true,
         MSGPACK_FALSE => false,
-        _ => return Err("Invalid frame: invalid VL-metalayer flag".into()),
+        _ => return Err(Error::Frame("invalid VL-metalayer flag")),
     };
 
     // [69-86] filter info: fixext16
     if data[69] != MSGPACK_FIXEXT16 {
-        return Err("Expected fixext16 for filters".into());
+        return Err(Error::Frame("expected fixext16 for filters"));
     }
     let nfilters = data[70];
     if nfilters as usize > BLOSC2_MAX_FILTERS {
-        return Err("Invalid frame: too many filters".into());
+        return Err(Error::Frame("too many filters"));
     }
     let nfilters = nfilters as usize;
     let (filters, filters_meta) = read_frame_filters(data, 71, 79, nfilters);
@@ -395,9 +394,9 @@ fn parse_frame_fields(data: &[u8]) -> Result<FrameFields, String> {
 pub(in crate::schunk) fn schunk_from_header(
     header: &[u8],
     trailer: &[u8],
-) -> Result<Schunk, String> {
+) -> Result<Schunk, Error> {
     if header.len() < FRAME_HEADER_MIN_LEN {
-        return Err("Frame too small".into());
+        return Err(Error::Frame("too small"));
     }
     let metalayers = parse_metalayers(header)?;
     let fields = parse_frame_fields(header)?;
@@ -416,46 +415,46 @@ pub(in crate::schunk) fn schunk_from_header(
 }
 
 /// Read a frame and return a Schunk.
-pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
+pub fn read_frame(data: &[u8]) -> Result<Schunk, Error> {
     if data.len() < FRAME_HEADER_MIN_LEN {
-        return Err("Frame too small".into());
+        return Err(Error::Frame("too small"));
     }
 
     // Parse header
     // [0] fixarray marker
     if data[0] != MSGPACK_FIXARRAY_14 {
-        return Err(format!("Invalid frame marker: 0x{:02X}", data[0]));
+        return Err(Error::Frame("wrong marker"));
     }
 
     // [1-9] magic
     if data[1] != MSGPACK_STR8 || &data[2..10] != FRAME_MAGIC {
-        return Err("Invalid frame magic".into());
+        return Err(Error::Frame("magic"));
     }
 
     // [10-14] header_size
     if data[10] != MSGPACK_INT32 {
-        return Err("Expected int32 for header_size".into());
+        return Err(Error::Frame("expected int32 for header_size"));
     }
     let header_size_i32 = i32::from_be_bytes(data[11..15].try_into().unwrap());
     if header_size_i32 < FRAME_HEADER_MIN_LEN as i32 {
-        return Err("Invalid frame header size".into());
+        return Err(Error::Frame("header size"));
     }
     let header_size = header_size_i32 as usize;
     if header_size > data.len() {
-        return Err("Frame truncated before data section".into());
+        return Err(Error::Frame("truncated before data section"));
     }
     let metalayers = parse_metalayers(&data[..header_size])?;
 
     // [15-23] frame_size
     if data[15] != MSGPACK_UINT64 {
-        return Err("Expected uint64 for frame_size".into());
+        return Err(Error::Frame("expected uint64 for frame_size"));
     }
     let frame_size = u64::from_be_bytes(data[16..24].try_into().unwrap());
     if frame_size < header_size as u64 || frame_size > data.len() as u64 {
-        return Err("Invalid frame size".into());
+        return Err(Error::Frame("size"));
     }
     if frame_size != data.len() as u64 {
-        return Err("Invalid frame size".into());
+        return Err(Error::Frame("size"));
     }
 
     let FrameFields {
@@ -484,16 +483,16 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
     // We need to scan forward from data_start, reading chunk headers to find all chunks
     // We know the total cbytes, so data region ends at data_start + cbytes
     if cbytes < 0 {
-        return Err("Invalid frame: negative cbytes".into());
+        return Err(Error::Frame("negative cbytes"));
     }
     let data_end = data_start
         .checked_add(cbytes as usize)
-        .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+        .ok_or(Error::Frame("cbytes overflow"))?;
     if data_end > data.len() {
-        return Err("Invalid frame: truncated data section".into());
+        return Err(Error::Frame("truncated data section"));
     }
     if frame_size < data_end as u64 {
-        return Err("Invalid frame: frame size smaller than data section".into());
+        return Err(Error::Frame("frame size smaller than data section"));
     }
 
     let mut total_nbytes = 0i64;
@@ -511,20 +510,20 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
     if offsets_len > 0 {
         let offsets_end = data_end
             .checked_add(offsets_len)
-            .ok_or_else(|| "Invalid frame: offsets chunk overflow".to_string())?;
+            .ok_or(Error::Frame("offsets chunk overflow"))?;
         let offsets_payload = decompress_offsets(
             &data[data_end..offsets_end],
             cbytes as usize / BLOSC_MIN_HEADER_LENGTH,
         )?;
         if offsets_payload.len() % 8 != 0 {
-            return Err("Invalid frame: offsets payload has invalid length".into());
+            return Err(Error::Frame("offsets payload has invalid length"));
         }
         let physical_nchunks = offsets_payload.len() / 8;
         let terminal_empty_idx = terminal_empty_offset_index(physical_nchunks, nbytes, chunksize)?;
         let logical_nchunks = terminal_empty_idx.unwrap_or(physical_nchunks);
         chunks
             .try_reserve_exact(physical_nchunks)
-            .map_err(|_| "Failed to allocate frame chunks".to_string())?;
+            .map_err(|_| Error::OutOfMemory("Failed to allocate frame chunks"))?;
         let mut intervals = Vec::new();
         let mut seen_offsets = std::collections::HashSet::new();
         let mut unique_cbytes = 0usize;
@@ -547,41 +546,41 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
                     &chunk_spec,
                 )?;
                 let ch = ChunkHeader::read(&chunk)
-                    .map_err(|_| "Invalid frame: invalid special chunk header".to_string())?;
+                    .map_err(|_| Error::Frame("invalid special chunk header"))?;
                 validate_embedded_chunk_header(&ch, &chunk_spec)?;
                 actual_regular_chunks = true;
                 total_nbytes = total_nbytes
                     .checked_add(ch.nbytes as i64)
-                    .ok_or_else(|| "Invalid frame: nbytes overflow".to_string())?;
+                    .ok_or(Error::Frame("nbytes overflow"))?;
                 charge_open_expansion(&mut expansion_left, CHUNK_EXPANSION_COST)?;
                 chunks.push(chunk);
                 continue;
             }
             if offset & (1u64 << 63) != 0 {
-                return Err("Invalid frame: invalid special chunk offset".into());
+                return Err(Error::Frame("invalid special chunk offset"));
             }
 
             if !terminal_empty || terminal_empty_idx == Some(physical_nchunks - 1) {
                 frame_offsets.push(offset);
             }
-            let offset = usize::try_from(offset)
-                .map_err(|_| "Invalid frame: chunk offset overflow".to_string())?;
+            let offset =
+                usize::try_from(offset).map_err(|_| Error::Frame("chunk offset overflow"))?;
             let pos = data_start
                 .checked_add(offset)
-                .ok_or_else(|| "Invalid frame: chunk offset overflow".to_string())?;
+                .ok_or(Error::Frame("chunk offset overflow"))?;
             let min_header_end = pos
                 .checked_add(BLOSC_MIN_HEADER_LENGTH)
-                .ok_or_else(|| "Invalid frame: chunk offset overflow".to_string())?;
+                .ok_or(Error::Frame("chunk offset overflow"))?;
             if min_header_end > data_end {
-                return Err("Invalid frame: chunk offset outside data section".into());
+                return Err(Error::Frame("chunk offset outside data section"));
             }
             let ch = read_frame_chunk_header(&data[pos..data_end])
-                .map_err(|_| "Invalid frame: invalid chunk header".to_string())?;
+                .map_err(|_| Error::Frame("invalid chunk header"))?;
             validate_embedded_chunk_header(&ch, &chunk_spec)?;
             validate_chunk_codec_support(&ch)?;
             if terminal_empty {
                 if ch.nbytes != 0 {
-                    return Err("Invalid frame: terminal empty chunk has nonzero size".into());
+                    return Err(Error::Frame("terminal empty chunk has nonzero size"));
                 }
                 if !seen_offsets.insert(offset) {
                     continue;
@@ -589,14 +588,14 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
                 let chunk_cbytes = ch.cbytes as usize;
                 let chunk_end = pos
                     .checked_add(chunk_cbytes)
-                    .ok_or_else(|| "Invalid frame: chunk size overflow".to_string())?;
+                    .ok_or(Error::Frame("chunk size overflow"))?;
                 if chunk_end > data_end {
-                    return Err("Invalid frame: chunk extends past data section".into());
+                    return Err(Error::Frame("chunk extends past data section"));
                 }
                 intervals.push((pos - data_start, chunk_end - data_start));
                 total_cbytes = total_cbytes
                     .checked_add(ch.cbytes as i64)
-                    .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+                    .ok_or(Error::Frame("cbytes overflow"))?;
                 if terminal_empty_idx == Some(physical_nchunks - 1) {
                     let chunk = &data[pos..chunk_end];
                     chunks.push(copy_frame_chunk(chunk, &ch, blocksize, &chunk_spec)?);
@@ -611,16 +610,16 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
             let chunk_cbytes = ch.cbytes as usize;
             let chunk_end = pos
                 .checked_add(chunk_cbytes)
-                .ok_or_else(|| "Invalid frame: chunk size overflow".to_string())?;
+                .ok_or(Error::Frame("chunk size overflow"))?;
             if chunk_end > data_end {
-                return Err("Invalid frame: chunk extends past data section".into());
+                return Err(Error::Frame("chunk extends past data section"));
             }
             if seen_offsets.insert(offset) {
                 // Check this before copying: nested chunks could otherwise take
                 // memory that grows with the square of the frame size.
                 unique_cbytes = unique_cbytes.saturating_add(chunk_cbytes);
                 if unique_cbytes > cbytes as usize {
-                    return Err("Invalid frame: chunk offsets partially overlap".into());
+                    return Err(Error::Frame("chunk offsets partially overlap"));
                 }
                 intervals.push((pos - data_start, chunk_end - data_start));
             } else {
@@ -631,10 +630,10 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
             }
             total_nbytes = total_nbytes
                 .checked_add(ch.nbytes as i64)
-                .ok_or_else(|| "Invalid frame: nbytes overflow".to_string())?;
+                .ok_or(Error::Frame("nbytes overflow"))?;
             total_cbytes = total_cbytes
                 .checked_add(ch.cbytes as i64)
-                .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+                .ok_or(Error::Frame("cbytes overflow"))?;
             let chunk = &data[pos..chunk_end];
             chunks.push(copy_frame_chunk(chunk, &ch, blocksize, &chunk_spec)?);
         }
@@ -643,11 +642,11 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
         let mut pos = data_start;
         while pos < data_end {
             if pos + BLOSC_MIN_HEADER_LENGTH > data_end {
-                return Err("Invalid frame: data section ends inside chunk header".into());
+                return Err(Error::Frame("data section ends inside chunk header"));
             }
 
             let ch = read_frame_chunk_header(&data[pos..data_end])
-                .map_err(|_| "Invalid frame: invalid chunk header".to_string())?;
+                .map_err(|_| Error::Frame("invalid chunk header"))?;
             validate_embedded_chunk_header(&ch, &chunk_spec)?;
             validate_chunk_codec_support(&ch)?;
             if ch.vl_blocks() {
@@ -659,16 +658,16 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
             let chunk_cbytes = ch.cbytes as usize;
             let chunk_end = pos
                 .checked_add(chunk_cbytes)
-                .ok_or_else(|| "Invalid frame: chunk size overflow".to_string())?;
+                .ok_or(Error::Frame("chunk size overflow"))?;
             if chunk_end > data_end {
-                return Err("Invalid frame: chunk extends past data section".into());
+                return Err(Error::Frame("chunk extends past data section"));
             }
             total_nbytes = total_nbytes
                 .checked_add(ch.nbytes as i64)
-                .ok_or_else(|| "Invalid frame: nbytes overflow".to_string())?;
+                .ok_or(Error::Frame("nbytes overflow"))?;
             total_cbytes = total_cbytes
                 .checked_add(ch.cbytes as i64)
-                .ok_or_else(|| "Invalid frame: cbytes overflow".to_string())?;
+                .ok_or(Error::Frame("cbytes overflow"))?;
             let chunk = &data[pos..chunk_end];
             chunks.push(copy_frame_chunk(chunk, &ch, blocksize, &chunk_spec)?);
             pos = chunk_end;
@@ -676,7 +675,7 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
     }
 
     if offsets_len == 0 && total_cbytes != cbytes {
-        return Err("Invalid frame: chunk cbytes total does not match frame".into());
+        return Err(Error::Frame("chunk cbytes total does not match frame"));
     }
     // C keeps the flag when all chunks of a VL-block frame are deleted.
     validate_frame_vlblocks_flag(
@@ -688,9 +687,9 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
     let nbytes = checked_frame_nbytes(nbytes, total_nbytes, chunksize)?;
     let trailer_start = data_end
         .checked_add(offsets_len)
-        .ok_or_else(|| "Invalid frame: trailer offset overflow".to_string())?;
+        .ok_or(Error::Frame("trailer offset overflow"))?;
     if trailer_start > frame_size as usize {
-        return Err("Invalid frame: trailer starts past frame".into());
+        return Err(Error::Frame("trailer starts past frame"));
     }
     let parsed_vlmetalayers =
         parse_vlmetalayers(&data[trailer_start..frame_size as usize], has_vlmeta)?;
@@ -700,7 +699,7 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
     };
 
     let chunks = chunks.into_iter().map(ChunkBytes::from).collect();
-    let contents = Contents::new(chunks).map_err(|err| format!("Invalid frame: {err}"))?;
+    let contents = Contents::new(chunks).map_err(Error::in_frame)?;
     let mut schunk = Schunk::new(cparams, dparams);
     schunk.backing = Backing::new(Arc::new(contents), None);
     schunk.chunksize = chunksize;
@@ -791,7 +790,7 @@ mod tests {
         let _lock = lock_recovering(&compress::tests::BLOSC_ENV_LOCK);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("expanding.b2frame");
-        let too_much = Some("Frame expands to too much memory".to_string());
+        let too_much = Some(Error::Frame("it expands to too much memory"));
 
         // More repeated chunks than any frame of this size may ask for.
         let chunk = compress::compress_chunk(&[7u8; 64], &CParams::default()).unwrap();
@@ -815,7 +814,10 @@ mod tests {
         let frame = frame_with_repeated_offset(&[], zero, 1 << 20, 1 << 30, 1 << 50);
         std::fs::write(&path, &frame).unwrap();
         let eager = Schunk::from_contiguous_frame(&frame).unwrap();
-        assert_eq!(eager.decompress_all(), Err("Output allocation failed"));
+        assert_eq!(
+            eager.decompress_all(),
+            Err(Error::OutOfMemory("Output allocation failed"))
+        );
         assert!(eager.get_slice(0, 1 << 50).is_err());
         let lazy = Schunk::open_lazy_frame(&path).unwrap();
         assert!(lazy.decompress_all().is_err());
@@ -846,8 +848,10 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            err.contains("chunk offset overflow")
-                || err.contains("chunk offset outside data section"),
+            err.to_string().contains("chunk offset overflow")
+                || err
+                    .to_string()
+                    .contains("chunk offset outside data section"),
             "{err}"
         );
     }
@@ -860,7 +864,7 @@ mod tests {
         regular_frame[25] |= FRAME_VL_BLOCKS;
         assert_eq!(
             Schunk::from_contiguous_frame(&regular_frame).err(),
-            Some("Invalid frame: VL-block flag mismatch".to_string())
+            Some(Error::Frame("VL-block flag mismatch"))
         );
 
         let dir = tempfile::tempdir().unwrap();
@@ -868,7 +872,7 @@ mod tests {
         std::fs::write(&regular_path, &regular_frame).unwrap();
         assert_eq!(
             Schunk::open_lazy_frame(&regular_path).err(),
-            Some("Invalid frame: VL-block flag mismatch".to_string())
+            Some(Error::Frame("VL-block flag mismatch"))
         );
 
         let mut variable_regular = Schunk::new(CParams::default(), DParams::default());
@@ -886,7 +890,7 @@ mod tests {
         );
         assert_eq!(
             restored.decompress_vlblock(0, 0),
-            Err("Schunk does not contain VL-block chunks")
+            Err(Error::NotAllowed("Schunk does not contain VL-block chunks"))
         );
         let variable_regular_path = dir.path().join("variable-regular-c-vlflag.b2frame");
         std::fs::write(&variable_regular_path, &variable_regular_frame).unwrap();
@@ -897,7 +901,7 @@ mod tests {
         );
         assert_eq!(
             lazy.decompress_vlblock(0, 0),
-            Err("Schunk does not contain VL-block chunks".into())
+            Err(Error::NotAllowed("Schunk does not contain VL-block chunks"))
         );
         let variable_regular_sframe = dir.path().join("variable-regular-c-vlflag.sframe");
         variable_regular
@@ -934,14 +938,14 @@ mod tests {
         vl_frame[25] &= !FRAME_VL_BLOCKS;
         assert_eq!(
             Schunk::from_contiguous_frame(&vl_frame).err(),
-            Some("Invalid frame: VL-block flag mismatch".to_string())
+            Some(Error::Frame("VL-block flag mismatch"))
         );
 
         let vl_path = dir.path().join("vl-bad-vlflag.b2frame");
         std::fs::write(&vl_path, &vl_frame).unwrap();
         assert_eq!(
             Schunk::open_lazy_frame(&vl_path).err(),
-            Some("Invalid frame: VL-block flag mismatch".to_string())
+            Some(Error::Frame("VL-block flag mismatch"))
         );
     }
 
@@ -1048,7 +1052,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge-block-count.b2frame");
         std::fs::write(&path, &frame).unwrap();
-        let expected = Some("Invalid frame: invalid chunk header".to_string());
+        let expected = Some(Error::Frame("invalid chunk header"));
         assert_eq!(Schunk::open_lazy_frame(&path).err(), expected);
         assert_eq!(Schunk::from_contiguous_frame(&frame).err(), expected);
     }
@@ -1288,7 +1292,7 @@ mod tests {
         let path = dir.path().join("huge-declared.b2frame");
         std::fs::write(&path, &frame).unwrap();
         let err = Schunk::open(path.to_str().unwrap()).err().unwrap();
-        assert_eq!(err, "Invalid frame: invalid header or cut off");
+        assert_eq!(err, Error::Frame("invalid header or cut off"));
     }
 
     #[test]
@@ -1340,7 +1344,7 @@ mod tests {
             Schunk::from_contiguous_frame(&frame).err(),
             open_lazy_bytes(&frame).err(),
         ] {
-            assert_eq!(err.unwrap(), "Invalid frame: empty offsets chunk");
+            assert_eq!(err.unwrap(), Error::Frame("empty offsets chunk"));
         }
     }
 

@@ -7,7 +7,7 @@ use super::*;
 impl Schunk {
     /// Compress and append a data buffer as a new chunk.
     /// Returns the resulting number of chunks, matching the C API.
-    pub fn append_buffer(&mut self, data: &[u8]) -> Result<i64, &'static str> {
+    pub fn append_buffer(&mut self, data: &[u8]) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         self.append_buffer_with(data, &mut self.chunk_writer())
     }
@@ -18,15 +18,15 @@ impl Schunk {
         &mut self,
         data: &[u8],
         writer: &mut ChunkWriter,
-    ) -> Result<i64, &'static str> {
+    ) -> Result<i64, Error> {
         if self.has_vlblocks() {
-            return Err("Cannot mix regular and VL-block chunks");
+            return Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"));
         }
         let chunk = writer.compress(self.nchunks() as usize, data)?;
         self.append_one_chunk(chunk.into())
     }
 
-    fn append_one_chunk(&mut self, chunk: ChunkBytes) -> Result<i64, &'static str> {
+    fn append_one_chunk(&mut self, chunk: ChunkBytes) -> Result<i64, Error> {
         if self.attached_frame.is_some() {
             let totals = *self.contents()?.totals();
             let is_short = |nbytes: usize| nbytes < self.chunksize;
@@ -35,14 +35,14 @@ impl Schunk {
                 && is_short(totals.last_nbytes)
                 && totals.nbytes < self.chunksize as i64
             {
-                return Err("Cannot append two short chunks to frame");
+                return Err(Error::NotAllowed("Cannot append two short chunks to frame"));
             }
         }
         self.append_chunks(vec![chunk])
     }
 
     /// Append chunks that were checked before, in one change.
-    pub(crate) fn append_chunks(&mut self, chunks: Vec<ChunkBytes>) -> Result<i64, &'static str> {
+    pub(crate) fn append_chunks(&mut self, chunks: Vec<ChunkBytes>) -> Result<i64, Error> {
         self.apply(ChunkChange {
             chunksize: self.chunksize_after_append(&chunks)?,
             edit: ChunkEdit::insert(self.nchunks() as usize, chunks),
@@ -55,7 +55,7 @@ impl Schunk {
     ///
     /// The chunk is stored byte-for-byte after validating its Blosc header and
     /// regular/VL-block consistency with the existing super-chunk.
-    pub fn append_chunk(&mut self, chunk: &[u8]) -> Result<i64, &'static str> {
+    pub fn append_chunk(&mut self, chunk: &[u8]) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         let cbytes = validate_compressed_chunk_for_schunk(self, chunk, false)?;
         self.append_one_chunk(chunk[..cbytes].to_vec().into())
@@ -66,7 +66,7 @@ impl Schunk {
     pub fn append_compressed_chunk_owned(
         &mut self,
         chunk: impl Into<ChunkBytes>,
-    ) -> Result<i64, &'static str> {
+    ) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         let chunk = chunk.into();
         let cbytes = validate_compressed_chunk_for_schunk(self, &chunk, false)?;
@@ -86,13 +86,10 @@ impl Schunk {
     }
 
     /// Compress and append multiple regular chunks, preserving input order.
-    pub fn append_buffers(
-        &mut self,
-        buffers: &[&[u8]],
-    ) -> Result<std::ops::Range<i64>, &'static str> {
+    pub fn append_buffers(&mut self, buffers: &[&[u8]]) -> Result<std::ops::Range<i64>, Error> {
         let _claim = self.begin_write()?;
         if self.has_vlblocks() {
-            return Err("Cannot mix regular and VL-block chunks");
+            return Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"));
         }
         let start = self.nchunks();
         if buffers.is_empty() {
@@ -107,22 +104,22 @@ impl Schunk {
     }
 
     /// Compress blocks to one VL-block chunk with index `idx`.
-    fn compress_vlblocks(&self, idx: usize, blocks: &[&[u8]]) -> Result<ChunkBytes, &'static str> {
+    fn compress_vlblocks(&self, idx: usize, blocks: &[&[u8]]) -> Result<ChunkBytes, Error> {
         let cparams = self.chunk_writer().cparams;
         let cparams = CParams {
             nchunk: idx as i64,
             ..cparams
         };
-        compress::compress_vl_blocks(blocks, &cparams).map(ChunkBytes::from)
+        Ok(compress::compress_vl_blocks(blocks, &cparams)?.into())
     }
 
     /// Compress and append independent variable-length blocks as one VL-block chunk.
     /// Returns the resulting number of chunks, matching the C API.
-    pub fn append_vlblocks(&mut self, blocks: &[&[u8]]) -> Result<i64, &'static str> {
+    pub fn append_vlblocks(&mut self, blocks: &[&[u8]]) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         let len = self.nchunks();
         if len != 0 && !self.has_vlblocks() {
-            return Err("Cannot mix regular and VL-block chunks");
+            return Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"));
         }
         let chunk = self.compress_vlblocks(len as usize, blocks)?;
         self.append_chunks(vec![chunk])
@@ -130,10 +127,10 @@ impl Schunk {
 
     /// Compress independent variable-length blocks and insert them as one
     /// VL-block chunk at `nchunk`.
-    pub fn insert_vlblocks(&mut self, nchunk: i64, blocks: &[&[u8]]) -> Result<i64, &'static str> {
+    pub fn insert_vlblocks(&mut self, nchunk: i64, blocks: &[&[u8]]) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         if self.nchunks() != 0 && !self.has_vlblocks() {
-            return Err("Cannot mix regular and VL-block chunks");
+            return Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"));
         }
         let idx = self.checked_index(nchunk, self.nchunks() + 1)?;
         let chunk = self.compress_vlblocks(idx, blocks)?;
@@ -142,24 +139,24 @@ impl Schunk {
 
     /// Compress independent variable-length blocks and replace VL-block chunk
     /// `nchunk` with the result.
-    pub fn update_vlblocks(&mut self, nchunk: i64, blocks: &[&[u8]]) -> Result<i64, &'static str> {
+    pub fn update_vlblocks(&mut self, nchunk: i64, blocks: &[&[u8]]) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         if !self.has_vlblocks() {
-            return Err("Schunk does not contain VL-block chunks");
+            return Err(Error::NotAllowed("Schunk does not contain VL-block chunks"));
         }
         let idx = self.checked_index(nchunk, self.nchunks())?;
         let chunk = self.compress_vlblocks(idx, blocks)?;
         self.replace_one_chunk(idx, chunk)
     }
 
-    fn checked_index(&self, nchunk: i64, end: i64) -> Result<usize, &'static str> {
+    fn checked_index(&self, nchunk: i64, end: i64) -> Result<usize, Error> {
         match (0..end).contains(&nchunk) {
             true => Ok(nchunk as usize),
-            false => Err("Chunk index out of range"),
+            false => Err(Error::OutOfRange("Chunk index out of range")),
         }
     }
 
-    fn insert_one_chunk(&mut self, idx: usize, chunk: ChunkBytes) -> Result<i64, &'static str> {
+    fn insert_one_chunk(&mut self, idx: usize, chunk: ChunkBytes) -> Result<i64, Error> {
         self.apply(ChunkChange {
             chunksize: self.chunksize_after_insert(idx, &chunk)?,
             edit: ChunkEdit::insert(idx, [chunk]),
@@ -168,15 +165,12 @@ impl Schunk {
         Ok(self.nchunks())
     }
 
-    fn replace_one_chunk(&mut self, idx: usize, chunk: ChunkBytes) -> Result<i64, &'static str> {
+    fn replace_one_chunk(&mut self, idx: usize, chunk: ChunkBytes) -> Result<i64, Error> {
         self.replace_checked_chunks(vec![(idx, chunk)])?;
         Ok(self.nchunks())
     }
 
-    fn replace_checked_chunks(
-        &mut self,
-        updates: Vec<(usize, ChunkBytes)>,
-    ) -> Result<(), &'static str> {
+    fn replace_checked_chunks(&mut self, updates: Vec<(usize, ChunkBytes)>) -> Result<(), Error> {
         self.apply(ChunkChange {
             chunksize: self.chunksize_after_updates(&updates)?,
             edit: ChunkEdit::replace(updates),
@@ -186,10 +180,10 @@ impl Schunk {
 
     /// Compress and insert a data buffer before `nchunk`.
     /// Returns the resulting number of chunks, matching the C API.
-    pub fn insert_buffer(&mut self, nchunk: i64, data: &[u8]) -> Result<i64, &'static str> {
+    pub fn insert_buffer(&mut self, nchunk: i64, data: &[u8]) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         if self.has_vlblocks() {
-            return Err("Cannot mix regular and VL-block chunks");
+            return Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"));
         }
         let idx = self.checked_index(nchunk, self.nchunks() + 1)?;
         let chunk = self.chunk_writer().compress(idx, data)?;
@@ -200,7 +194,7 @@ impl Schunk {
     ///
     /// The chunk is stored byte-for-byte after validating its Blosc header and
     /// regular/VL-block consistency with the existing super-chunk.
-    pub fn insert_chunk(&mut self, nchunk: i64, chunk: &[u8]) -> Result<i64, &'static str> {
+    pub fn insert_chunk(&mut self, nchunk: i64, chunk: &[u8]) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         let cbytes = validate_compressed_chunk_for_schunk(self, chunk, false)?;
         let idx = self.checked_index(nchunk, self.nchunks() + 1)?;
@@ -213,7 +207,7 @@ impl Schunk {
         &mut self,
         nchunk: i64,
         chunk: impl Into<ChunkBytes>,
-    ) -> Result<i64, &'static str> {
+    ) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         let chunk = chunk.into();
         let cbytes = validate_compressed_chunk_for_schunk(self, &chunk, false)?;
@@ -243,48 +237,49 @@ impl Schunk {
         nitems: usize,
         special: u8,
         chunksize: usize,
-    ) -> Result<i64, &'static str> {
+    ) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         if nitems == 0 {
             return Ok(0);
         }
         if self.nchunks() != 0 || self.nbytes != 0 || self.cbytes != 0 {
-            return Err("Can only fill an empty schunk");
+            return Err(Error::NotAllowed("Can only fill an empty schunk"));
         }
         if self.has_vlblocks() {
-            return Err("Cannot mix regular and VL-block chunks");
+            return Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"));
         }
         if !matches!(
             special,
             BLOSC2_SPECIAL_ZERO | BLOSC2_SPECIAL_NAN | BLOSC2_SPECIAL_UNINIT
         ) {
-            return Err("Unsupported special value");
+            return Err(Error::Chunk("Unsupported special value"));
         }
         // Items use the real typesize; only the chunk header caps it to one byte.
-        let typesize = usize::try_from(self.cparams.typesize).map_err(|_| "Invalid typesize")?;
+        let typesize = usize::try_from(self.cparams.typesize)
+            .map_err(|_| Error::Invalid("Invalid typesize"))?;
         if typesize == 0 {
-            return Err("Invalid typesize");
+            return Err(Error::Invalid("Invalid typesize"));
         }
         if chunksize == 0 {
-            return Err("Invalid chunksize");
+            return Err(Error::Invalid("Invalid chunksize"));
         }
         let chunkitems = chunksize / typesize;
         if chunkitems == 0 {
-            return Err("Invalid chunksize");
+            return Err(Error::Invalid("Invalid chunksize"));
         }
         let total_nbytes = nitems
             .checked_mul(typesize)
-            .ok_or("Schunk nbytes overflow")?;
+            .ok_or(Error::TooLarge("Schunk nbytes overflow"))?;
         let chunk_nbytes = chunkitems
             .checked_mul(typesize)
-            .ok_or("Schunk nbytes overflow")?;
+            .ok_or(Error::TooLarge("Schunk nbytes overflow"))?;
         if chunk_nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
-            return Err("Invalid chunksize");
+            return Err(Error::Invalid("Invalid chunksize"));
         }
         let leftover_items = nitems % chunkitems;
         let nchunks = nitems / chunkitems + usize::from(leftover_items != 0);
         if nchunks > i32::MAX as usize {
-            return Err("Too many chunks");
+            return Err(Error::TooLarge("Too many chunks"));
         }
         let chunks = self.special_chunks(special, None, total_nbytes, chunk_nbytes)?;
         self.apply(ChunkChange {
@@ -308,21 +303,22 @@ impl Schunk {
         nitems: usize,
         value: &[u8],
         chunksize: usize,
-    ) -> Result<i64, &'static str> {
+    ) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         if self.nchunks() != 0 || self.nbytes != 0 || self.cbytes != 0 {
-            return Err("Can only fill an empty schunk");
+            return Err(Error::NotAllowed("Can only fill an empty schunk"));
         }
         if self.has_vlblocks() {
-            return Err("Cannot mix regular and VL-block chunks");
+            return Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"));
         }
-        let typesize = usize::try_from(self.cparams.typesize).map_err(|_| "Invalid typesize")?;
+        let typesize = usize::try_from(self.cparams.typesize)
+            .map_err(|_| Error::Invalid("Invalid typesize"))?;
         if typesize == 0 || value.len() != typesize {
-            return Err("Invalid repeat value size");
+            return Err(Error::Invalid("Invalid repeat value size"));
         }
         let total_nbytes = nitems
             .checked_mul(typesize)
-            .ok_or("Schunk nbytes overflow")?;
+            .ok_or(Error::TooLarge("Schunk nbytes overflow"))?;
         let chunk_nbytes = if chunksize != 0 {
             chunksize
         } else if self.chunksize != 0 {
@@ -335,7 +331,7 @@ impl Schunk {
                 || chunk_nbytes > BLOSC2_MAX_BUFFERSIZE as usize
                 || !chunk_nbytes.is_multiple_of(typesize))
         {
-            return Err("Invalid chunksize");
+            return Err(Error::Invalid("Invalid chunksize"));
         }
         let chunks = self.special_chunks(
             BLOSC2_SPECIAL_VALUE,
@@ -358,7 +354,7 @@ impl Schunk {
         value: Option<&[u8]>,
         nbytes: usize,
         chunk_nbytes: usize,
-    ) -> Result<Vec<ChunkBytes>, &'static str> {
+    ) -> Result<Vec<ChunkBytes>, Error> {
         let chunk = |nbytes| {
             compress::special_chunk_with_cparams_no_env(special, nbytes, &self.cparams, value)
                 .map(ChunkBytes::from)
@@ -377,12 +373,12 @@ impl Schunk {
     }
 
     /// Delete a chunk and return the resulting number of chunks, matching the C API.
-    pub fn delete_chunk(&mut self, nchunk: i64) -> Result<i64, &'static str> {
+    pub fn delete_chunk(&mut self, nchunk: i64) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         self.delete_claimed_chunk(nchunk)
     }
 
-    fn delete_claimed_chunk(&mut self, nchunk: i64) -> Result<i64, &'static str> {
+    fn delete_claimed_chunk(&mut self, nchunk: i64) -> Result<i64, Error> {
         let idx = self.checked_index(nchunk, self.nchunks())?;
         self.apply(ChunkChange {
             edit: ChunkEdit::delete(idx),
@@ -397,15 +393,15 @@ impl Schunk {
         match self.delete_chunk(nchunk) {
             Ok(nchunks) => nchunks,
             Err(
-                "Failed to write attached frame" | FRAME_LOCKED | NO_ROOM | READ_ONLY | HAS_LINKS,
+                Error::CannotWrite(_) | Error::Changed(_) | Error::Io { .. } | Error::PartlyWritten,
             ) => i64::from(BLOSC2_ERROR_CHUNK_UPDATE),
-            Err("Chunk index out of range") => i64::from(BLOSC2_ERROR_INVALID_PARAM),
+            Err(Error::OutOfRange(_)) => i64::from(BLOSC2_ERROR_INVALID_PARAM),
             Err(_) => -1,
         }
     }
 
     /// Delete a chunk and return its decompressed data.
-    pub fn delete_chunk_data(&mut self, nchunk: i64) -> Result<Vec<u8>, &'static str> {
+    pub fn delete_chunk_data(&mut self, nchunk: i64) -> Result<Vec<u8>, Error> {
         let _claim = self.begin_write()?;
         let idx = self.checked_index(nchunk, self.nchunks())?;
         let data = self.decompress_unmasked(idx)?;
@@ -414,10 +410,12 @@ impl Schunk {
     }
 
     /// Replace a chunk with newly compressed data.
-    pub fn update_chunk(&mut self, nchunk: i64, data: &[u8]) -> Result<i64, &'static str> {
+    pub fn update_chunk(&mut self, nchunk: i64, data: &[u8]) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         if self.has_vlblocks() {
-            return Err("Cannot update a VL-block schunk with regular chunks");
+            return Err(Error::NotAllowed(
+                "Cannot update a VL-block schunk with regular chunks",
+            ));
         }
         let idx = self.checked_index(nchunk, self.nchunks())?;
         let chunk = self.chunk_writer().compress(idx, data)?;
@@ -447,9 +445,11 @@ impl Schunk {
     pub(crate) fn replace_chunks(
         &mut self,
         updates: Vec<(usize, ChunkBytes)>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         if self.has_vlblocks() {
-            return Err("Cannot update a VL-block schunk with regular chunks");
+            return Err(Error::NotAllowed(
+                "Cannot update a VL-block schunk with regular chunks",
+            ));
         }
         self.replace_checked_chunks(sorted_by_index(updates))
     }
@@ -466,8 +466,8 @@ impl Schunk {
         zero_nbytes: usize,
         replaced: Vec<(usize, ChunkBytes)>,
         b2nd: &[u8],
-    ) -> Result<(), &'static str> {
-        const OUT_OF_RANGE: &str = "Chunk index out of range";
+    ) -> Result<(), Error> {
+        const OUT_OF_RANGE: Error = Error::OutOfRange("Chunk index out of range");
         let old_len = self.nchunks() as usize;
         let kept_len = old_len.checked_sub(deleted.len()).ok_or(OUT_OF_RANGE)?;
         if deleted.last().is_some_and(|&idx| idx >= old_len) {
@@ -475,10 +475,12 @@ impl Schunk {
         }
         let layout_changed = !deleted.is_empty() || appended.is_some() || !fresh.is_empty();
         if self.has_vlblocks() && (layout_changed || !replaced.is_empty()) {
-            return Err("Cannot mix regular and VL-block chunks");
+            return Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"));
         }
         if self.is_view_of_attached_frame() {
-            return Err("Cannot add or remove chunks through a view of a file-backed array");
+            return Err(Error::NotAllowed(
+                "Cannot add or remove chunks through a view of a file-backed array",
+            ));
         }
         let metalayers = self.metalayers_with_b2nd(b2nd)?;
 
@@ -486,7 +488,7 @@ impl Schunk {
         if !fresh.is_empty() {
             let zero =
                 synthetic_special_chunk_for_params(BLOSC2_SPECIAL_ZERO, zero_nbytes, &self.cparams)
-                    .map_err(|_| "Invalid special zero chunk")?;
+                    .map_err(|_| Error::Invalid("Invalid special zero chunk"))?;
             let zero = ChunkBytes::from(zero);
             inserted.extend(fresh.iter().map(|&idx| (idx, zero.clone())));
         }
@@ -531,18 +533,14 @@ impl Schunk {
     ///
     /// The chunk is stored byte-for-byte after validating its Blosc header and
     /// regular/VL-block consistency with the existing super-chunk.
-    pub fn replace_compressed_chunk(
-        &mut self,
-        nchunk: i64,
-        chunk: &[u8],
-    ) -> Result<i64, &'static str> {
+    pub fn replace_compressed_chunk(&mut self, nchunk: i64, chunk: &[u8]) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         let (idx, cbytes) = self.check_replacement(nchunk, chunk)?;
         self.replace_one_chunk(idx, chunk[..cbytes].to_vec().into())
     }
 
     /// Index and compressed size of a chunk that replaces another one.
-    fn check_replacement(&self, nchunk: i64, chunk: &[u8]) -> Result<(usize, usize), &'static str> {
+    fn check_replacement(&self, nchunk: i64, chunk: &[u8]) -> Result<(usize, usize), Error> {
         validate_compressed_chunk_bytes(chunk)?;
         let idx = self.checked_index(nchunk, self.nchunks())?;
         Ok((
@@ -557,7 +555,7 @@ impl Schunk {
         &mut self,
         nchunk: i64,
         chunk: impl Into<ChunkBytes>,
-    ) -> Result<i64, &'static str> {
+    ) -> Result<i64, Error> {
         let _claim = self.begin_write()?;
         let chunk = chunk.into();
         let (idx, cbytes) = self.check_replacement(nchunk, &chunk)?;
@@ -591,20 +589,20 @@ impl Schunk {
     /// more than 48 MB of compressed chunks is done in parts, so that they need not all be
     /// in memory. If it fails after the first part, some chunks have the new bytes and
     /// others the old ones, and the error says so.
-    pub fn set_slice(&mut self, start: usize, data: &[u8]) -> Result<(), &'static str> {
+    pub fn set_slice(&mut self, start: usize, data: &[u8]) -> Result<(), Error> {
         let _claim = self.begin_write()?;
         let mut done = self.set_first_bytes(start, data)?;
         while done < data.len() {
             // The sizes of the chunks stay as they are.
             let next = self.set_first_bytes(start + done, &data[done..]);
-            done += next.map_err(|_| PARTLY_WRITTEN)?;
+            done += next.map_err(|_| Error::PartlyWritten)?;
         }
         Ok(())
     }
 
     /// Overwrite the bytes from `start` on with as many of `data` as one change can have,
     /// and return how many that are.
-    fn set_first_bytes(&mut self, start: usize, data: &[u8]) -> Result<usize, &'static str> {
+    fn set_first_bytes(&mut self, start: usize, data: &[u8]) -> Result<usize, Error> {
         let chunks = self.chunk_snapshot()?;
         let slice = chunks.locate_slice(start, data.len())?;
         let end = slice.end;
@@ -612,7 +610,9 @@ impl Schunk {
             return Ok(0);
         }
         if self.has_vlblocks() {
-            return Err("Cannot set byte slices on VL-block chunks");
+            return Err(Error::NotAllowed(
+                "Cannot set byte slices on VL-block chunks",
+            ));
         }
 
         let mut reader = chunks.unmasked_reader();
@@ -626,7 +626,7 @@ impl Schunk {
             let chunk_nbytes = chunks.chunk_nbytes(idx)?;
             let chunk_end = chunk_start
                 .checked_add(chunk_nbytes)
-                .ok_or("Slice offset overflow")?;
+                .ok_or(Error::OutOfRange("Slice offset overflow"))?;
             if chunk_end > start && chunk_start < end {
                 let local_start = start.saturating_sub(chunk_start);
                 let local_end = end.min(chunk_end) - chunk_start;
@@ -658,7 +658,7 @@ impl Schunk {
         }
 
         if replacement_pos != data.len() && nbytes < self.part_bytes() {
-            return Err("Slice range out of bounds");
+            return Err(Error::OutOfRange("Slice range out of bounds"));
         }
 
         // Else the table of the chunks would be copied.
@@ -671,28 +671,25 @@ impl Schunk {
     }
 
     /// Overwrite an item slice `[start, stop)` using `self.cparams.typesize`.
-    pub fn set_slice_items(
-        &mut self,
-        start: usize,
-        stop: usize,
-        data: &[u8],
-    ) -> Result<(), &'static str> {
+    pub fn set_slice_items(&mut self, start: usize, stop: usize, data: &[u8]) -> Result<(), Error> {
         let (byte_start, byte_len) =
             item_slice_to_byte_range(start, stop, self.cparams.typesize as usize)?;
         if data.len() != byte_len {
-            return Err("Slice data size does not match item range");
+            return Err(Error::Invalid("Slice data size does not match item range"));
         }
         self.set_slice(byte_start, data)
     }
 
     /// Reorder chunks according to a permutation of current indices.
-    pub fn reorder_chunks(&mut self, order: &[i64]) -> Result<(), &'static str> {
+    pub fn reorder_chunks(&mut self, order: &[i64]) -> Result<(), Error> {
         if self.is_view_of_attached_frame() {
-            return Err("Cannot reorder chunks through a view of a file-backed array");
+            return Err(Error::NotAllowed(
+                "Cannot reorder chunks through a view of a file-backed array",
+            ));
         }
         let _claim = self.begin_write()?;
         let order: Result<Vec<_>, _> = order.iter().map(|&idx| usize::try_from(idx)).collect();
-        let order = order.map_err(|_| "Invalid chunk permutation")?;
+        let order = order.map_err(|_| Error::Invalid("Invalid chunk permutation"))?;
         self.apply(ChunkChange {
             edit: ChunkEdit::reorder(order),
             ..ChunkChange::default()
@@ -703,7 +700,10 @@ impl Schunk {
     pub fn reorder_offsets_c(&mut self, order: &[i64]) -> i32 {
         self.reorder_chunks(order)
             .map(|()| BLOSC2_ERROR_SUCCESS)
-            .unwrap_or_else(schunk_error_code)
+            .unwrap_or_else(|err| match err {
+                Error::Invalid(_) => BLOSC2_ERROR_DATA,
+                err => schunk_error_code(err),
+            })
     }
 }
 
@@ -793,14 +793,17 @@ mod tests {
         );
 
         let bad = &first[..first.len() - 1];
-        assert_eq!(schunk.append_chunk(bad), Err("Chunk truncated"));
+        assert_eq!(
+            schunk.append_chunk(bad),
+            Err(Error::Chunk("Chunk truncated"))
+        );
         assert!(blosc2_schunk_append_chunk(&mut schunk, bad, true) < 0);
 
         let mut vl = Schunk::new(cparams, DParams::default());
         vl.append_vlblocks(&[b"one".as_slice()]).unwrap();
         assert_eq!(
             schunk.append_chunk(&vl.chunk(0).unwrap()),
-            Err("Cannot mix regular and VL-block chunks")
+            Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"))
         );
         assert_eq!(
             blosc2_schunk_append_chunk(&mut schunk, &vl.chunk(0).unwrap(), true),
@@ -1401,7 +1404,7 @@ mod tests {
             )
             .fill_special(1, BLOSC2_SPECIAL_ZERO, 0)
             .err(),
-            Some("Invalid chunksize")
+            Some(Error::Invalid("Invalid chunksize"))
         );
         let mut non_aligned_chunksize = Schunk::new(
             CParams {
@@ -1431,7 +1434,7 @@ mod tests {
             )
             .fill_special(i32::MAX as usize + 1, BLOSC2_SPECIAL_ZERO, 1)
             .err(),
-            Some("Too many chunks")
+            Some(Error::TooLarge("Too many chunks"))
         );
         assert_eq!(
             Schunk::new(
@@ -1492,7 +1495,7 @@ mod tests {
         invalid_nan.fill_special(2, BLOSC2_SPECIAL_NAN, 4).unwrap();
         assert_eq!(
             invalid_nan.decompress_all(),
-            Err("NaN special only valid for 4 or 8 byte types")
+            Err(Error::Chunk("NaN special only valid for 4 or 8 byte types"))
         );
     }
 
@@ -1601,18 +1604,18 @@ mod tests {
         assert_eq!(schunk.decompress_vlblock(1, 1).unwrap(), b"delta");
         assert_eq!(
             schunk.insert_vlblocks(3, &[b"out".as_slice()]),
-            Err("Chunk index out of range")
+            Err(Error::OutOfRange("Chunk index out of range"))
         );
 
         let mut regular = Schunk::new(CParams::default(), DParams::default());
         regular.append_buffer(b"regular").unwrap();
         assert_eq!(
             regular.insert_vlblocks(0, &[b"vl".as_slice()]),
-            Err("Cannot mix regular and VL-block chunks")
+            Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"))
         );
         assert_eq!(
             regular.update_vlblocks(0, &[b"vl".as_slice()]),
-            Err("Schunk does not contain VL-block chunks")
+            Err(Error::NotAllowed("Schunk does not contain VL-block chunks"))
         );
     }
 
@@ -1792,7 +1795,7 @@ mod tests {
             assert!(schunk.append_chunk(&chunks[0][..20]).is_err());
             assert_eq!(
                 schunk.append_chunk(other),
-                Err("Cannot mix regular and VL-block chunks")
+                Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"))
             );
             assert_eq!(schunk.stored_chunks()[0].as_ptr(), first);
             assert_eq!(schunk.stored_chunks(), chunks);
@@ -1845,7 +1848,7 @@ mod tests {
             Schunk::from_contiguous_frame(&frame).err(),
             open_lazy_bytes(&frame).err(),
         ] {
-            assert_eq!(err.unwrap(), "Invalid frame: invalid chunk header");
+            assert_eq!(err.unwrap(), Error::Frame("invalid chunk header"));
         }
     }
 

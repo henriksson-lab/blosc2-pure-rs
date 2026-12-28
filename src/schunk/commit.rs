@@ -155,17 +155,17 @@ impl Schunk {
     ///
     /// Callers with much new data do several changes, see [`Self::part_bytes`]. If one still
     /// has too much for the file at once, and that fails half way, some chunks are replaced.
-    /// The error then is [`PARTLY_WRITTEN`], and this schunk is as the file.
-    pub(super) fn apply(&mut self, change: ChunkChange) -> Result<(), &'static str> {
+    /// The error then is [`Error::PartlyWritten`], and this schunk is as the file.
+    pub(super) fn apply(&mut self, change: ChunkChange) -> Result<(), Error> {
         let result = self.apply_at_once(change);
-        if result == Err(PARTLY_WRITTEN) {
+        if result == Err(Error::PartlyWritten) {
             // The next change does it otherwise.
             let _ = self.follow_file();
         }
         result
     }
 
-    fn apply_at_once(&mut self, change: ChunkChange) -> Result<(), &'static str> {
+    fn apply_at_once(&mut self, change: ChunkChange) -> Result<(), Error> {
         let ChunkChange {
             edit,
             chunksize,
@@ -173,7 +173,9 @@ impl Schunk {
             is_new_shape,
         } = change;
         if edit.changes_layout() && self.is_view_of_attached_frame() {
-            return Err("Cannot add or remove chunks through a view of a file-backed array");
+            return Err(Error::NotAllowed(
+                "Cannot add or remove chunks through a view of a file-backed array",
+            ));
         }
         if edit.order.is_some() {
             self.write_updates()?;
@@ -195,7 +197,9 @@ impl Schunk {
             Some(frame) => {
                 // The array itself makes a new file.
                 if self.is_view_of_attached_frame() && !frame.path.exists() {
-                    return Err("Failed to open the frame of the viewed array");
+                    return Err(Error::CannotWrite(
+                        "The frame of the viewed array is not there any more",
+                    ));
                 }
                 let viewed = match self.is_view_of_attached_frame() {
                     true => self.viewed_metadata(),
@@ -227,7 +231,8 @@ impl Schunk {
                 };
                 if self.can_wait(&edit, &contents) {
                     let info = metadata.frame_info(&totals);
-                    validate_info(&info).map_err(|_| "Failed to write attached frame")?;
+                    validate_info(&info)
+                        .map_err(|_| Error::Invalid("Failed to write attached frame"))?;
                     self.wait_with(&edit, &contents, metadata);
                     None
                 } else {
@@ -311,7 +316,7 @@ impl Schunk {
     pub(super) fn chunksize_after_append(
         &self,
         chunks: &[ChunkBytes],
-    ) -> Result<ChunksizeRule, &'static str> {
+    ) -> Result<ChunksizeRule, Error> {
         let totals = *self.contents()?.totals();
         let mut chunksize = self.chunksize;
         let mut last_nbytes = (totals.nchunks > 0).then_some(totals.last_nbytes);
@@ -333,7 +338,7 @@ impl Schunk {
         &self,
         idx: usize,
         chunk: &ChunkBytes,
-    ) -> Result<ChunksizeRule, &'static str> {
+    ) -> Result<ChunksizeRule, Error> {
         let totals = *self.contents()?.totals();
         let nbytes = chunk.sizes()?.0;
         let is_variable = self.chunksize != 0
@@ -350,7 +355,7 @@ impl Schunk {
     pub(super) fn chunksize_after_updates(
         &self,
         updates: &[(usize, ChunkBytes)],
-    ) -> Result<ChunksizeRule, &'static str> {
+    ) -> Result<ChunksizeRule, Error> {
         if self.chunksize == 0 {
             return Ok(ChunksizeRule::Derived);
         }
@@ -365,7 +370,7 @@ impl Schunk {
     }
 
     /// To be called before new metalayers are made from the present ones.
-    pub(super) fn begin_metadata_change(&mut self) -> Result<Option<WriterClaim>, &'static str> {
+    pub(super) fn begin_metadata_change(&mut self) -> Result<Option<WriterClaim>, Error> {
         match self.attached_frame.is_some() {
             true => self.begin_write(),
             // Nobody else sees metalayers in memory, also not siblings.
@@ -379,9 +384,11 @@ impl Schunk {
         metalayers: Vec<Metalayer>,
         vlmetalayers: Vec<Metalayer>,
         vlmetalayer_encoded: Vec<Option<EncodedVlMetalayer>>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         if self.is_view_of_attached_frame() {
-            return Err("Cannot change metalayers through a view of a file-backed array");
+            return Err(Error::NotAllowed(
+                "Cannot change metalayers through a view of a file-backed array",
+            ));
         }
         if self.attached_frame.is_some() {
             return self.apply(ChunkChange {

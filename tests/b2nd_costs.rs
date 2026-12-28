@@ -4,6 +4,7 @@
 use blosc2_pure_rs::b2nd::*;
 use blosc2_pure_rs::compress::{CParams, DParams};
 use blosc2_pure_rs::schunk::blosc2_get_slice_nchunks;
+use blosc2_pure_rs::Error;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -165,7 +166,7 @@ fn edits_cost_what_they_change() {
         }
         let middle = rows / 2;
         let noise: Vec<u8> = (0..CHUNK * ROW).map(|i| (i * i / 7) as u8).collect();
-        type Edit<'a> = &'a dyn Fn(&mut B2ndArray) -> Result<(), &'static str>;
+        type Edit<'a> = &'a dyn Fn(&mut B2ndArray) -> Result<(), Error>;
         let edits: [(&str, Edit<'_>); 7] = [
             ("set_slice", &|array| {
                 array.set_slice(&[middle + 5, 9], &[middle + 105, 509], &noise[..50_000])

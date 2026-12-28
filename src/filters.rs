@@ -4472,7 +4472,7 @@ mod tests {
         let zeros = vec![0; data.len()];
         for blockshape in [[1, 16], [2, 16], [3, 5]] {
             let err = write(blockshape).err();
-            assert_eq!(err, Some(NDMEAN_BLOCKSHAPE_ERROR), "{blockshape:?}");
+            assert_eq!(err, Some(NDMEAN_BLOCKSHAPE_ERROR.into()), "{blockshape:?}");
             // Chunks that are read without the filter.
             for (data, clevel) in [(&zeros, 5), (&data, 0)] {
                 let array = write_with(data, blockshape, clevel).unwrap();
@@ -4523,7 +4523,7 @@ mod tests {
                     cparams.clone(),
                     DParams::default(),
                 );
-                assert_eq!(array.err(), Some(NDMEAN_BLOCKSHAPE_ERROR));
+                assert_eq!(array.err(), Some(NDMEAN_BLOCKSHAPE_ERROR.into()));
                 // A chunk of zeros is read without the filter.
                 assert_eq!(
                     decompress(&compress(&zeros, &cparams).unwrap()).unwrap(),

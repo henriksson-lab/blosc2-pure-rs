@@ -1,3 +1,4 @@
+use blosc2_pure_rs::Error;
 use blosc2_pure_rs::{
     b2nd_create_ctx_with_storage, b2nd_empty_ctx_c, B2ndArray, B2ndMeta, B2ndStorage, CParams,
     DParams, BLOSC2_ERROR_SUCCESS, BLOSC2_MAX_FILTERS, BLOSC_ALWAYS_SPLIT, BLOSC_BLOSCLZ,
@@ -62,13 +63,13 @@ fn msgpack_str(content: &str) -> Vec<u8> {
     msgpack
 }
 
-fn f64_array() -> Result<B2ndArray, &'static str> {
+fn f64_array() -> Result<B2ndArray, Error> {
     let meta = B2ndMeta::with_default_dtype(vec![10, 10], vec![4, 4], vec![2, 2], 8)?;
     let data = f64_bytes((0..100).map(|i| i as f64));
     B2ndArray::from_dense_buffer(meta, &data, CParams::default(), DParams::default())
 }
 
-fn zeroed_f64_array() -> Result<B2ndArray, &'static str> {
+fn zeroed_f64_array() -> Result<B2ndArray, Error> {
     let meta = B2ndMeta::with_default_dtype(vec![10, 10], vec![4, 4], vec![2, 2], 8)?;
     let data = vec![0u8; 10 * 10 * 8];
     B2ndArray::from_dense_buffer(meta, &data, CParams::default(), DParams::default())

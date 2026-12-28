@@ -47,16 +47,16 @@ pub(super) trait ChunkSource: Send + Sync + std::fmt::Debug {
     fn len(&self) -> usize;
 
     /// Compressed bytes of a chunk, which were checked like those of a new one.
-    fn read(&self, idx: usize) -> Result<ChunkBytes, &'static str>;
+    fn read(&self, idx: usize) -> Result<ChunkBytes, Error>;
 
     /// Chunks with the same place are the same one. `None` if the chunk takes no space.
     fn place(&self, idx: usize) -> Option<u64>;
 
     /// Header of a chunk, without reading the rest of it.
-    fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str>;
+    fn read_header(&self, idx: usize) -> Result<ChunkHeader, Error>;
 
     /// The same for many chunks, if there is a faster way.
-    fn read_headers(&self, chunks: Range<usize>) -> Result<Vec<ChunkHeader>, &'static str> {
+    fn read_headers(&self, chunks: Range<usize>) -> Result<Vec<ChunkHeader>, Error> {
         chunks.map(|idx| self.read_header(idx)).collect()
     }
 
@@ -67,7 +67,7 @@ pub(super) trait ChunkSource: Send + Sync + std::fmt::Debug {
         idx: usize,
         mask_of: Option<&MaskOf<'_>>,
         reads: &dyn Reads,
-    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+    ) -> Result<StoredChunk<ChunkBytes>, Error> {
         let _ = (mask_of, reads);
         self.read(idx).map(StoredChunk::Whole)
     }
@@ -87,7 +87,7 @@ impl Default for Slot {
 }
 
 impl Slot {
-    fn read(&self) -> Result<ChunkBytes, &'static str> {
+    fn read(&self) -> Result<ChunkBytes, Error> {
         match self {
             Self::Memory(chunk) => Ok(chunk.clone()),
             Self::Stored(source, idx) => source.read(*idx),
@@ -98,16 +98,16 @@ impl Slot {
         &self,
         mask_of: Option<&MaskOf<'_>>,
         reads: &dyn Reads,
-    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+    ) -> Result<StoredChunk<ChunkBytes>, Error> {
         match self {
             Self::Memory(chunk) => Ok(StoredChunk::Whole(chunk.clone())),
             Self::Stored(source, idx) => source.read_blocks(*idx, mask_of, reads),
         }
     }
 
-    fn header(&self) -> Result<ChunkHeader, &'static str> {
+    fn header(&self) -> Result<ChunkHeader, Error> {
         match self {
-            Self::Memory(chunk) => ChunkHeader::read(chunk),
+            Self::Memory(chunk) => Ok(ChunkHeader::read(chunk)?),
             Self::Stored(source, idx) => source.read_header(*idx),
         }
     }
@@ -170,11 +170,11 @@ struct ChunkFacts {
     vlblocks: bool,
 }
 
-fn facts_of(chunk: &[u8]) -> Result<ChunkFacts, &'static str> {
+fn facts_of(chunk: &[u8]) -> Result<ChunkFacts, Error> {
     let vlblocks = ChunkHeader::read(chunk)?.vl_blocks();
     let (nbytes, cbytes, _) = compress::chunk_sizes(chunk)?;
     if cbytes != chunk.len() {
-        return Err("Chunk truncated");
+        return Err(Error::Chunk("Chunk truncated"));
     }
     Ok(ChunkFacts {
         nbytes,
@@ -184,7 +184,7 @@ fn facts_of(chunk: &[u8]) -> Result<ChunkFacts, &'static str> {
 }
 
 impl Contents {
-    pub(super) fn new(chunks: Vec<ChunkBytes>) -> Result<Self, &'static str> {
+    pub(super) fn new(chunks: Vec<ChunkBytes>) -> Result<Self, Error> {
         let mut contents = Self {
             sizes: Some(BTreeMap::new()),
             ..Self::default()
@@ -218,7 +218,7 @@ impl Contents {
 
     /// Compressed bytes of a chunk, from the file if they are there. Callers should do
     /// this once for each use.
-    pub(super) fn chunk(&self, idx: usize) -> Result<ChunkBytes, &'static str> {
+    pub(super) fn chunk(&self, idx: usize) -> Result<ChunkBytes, Error> {
         if idx >= self.len() {
             return Err(OUT_OF_RANGE);
         }
@@ -242,7 +242,7 @@ impl Contents {
         idx: usize,
         mask_of: Option<&MaskOf<'_>>,
         reads: &dyn Reads,
-    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+    ) -> Result<StoredChunk<ChunkBytes>, Error> {
         if idx >= self.len() {
             return Err(OUT_OF_RANGE);
         }
@@ -260,22 +260,22 @@ impl Contents {
     }
 
     /// Positions of slices rely on this.
-    fn check_nbytes(&self, idx: usize, nbytes: usize) -> Result<(), &'static str> {
+    fn check_nbytes(&self, idx: usize, nbytes: usize) -> Result<(), Error> {
         match self.known_nbytes(idx) {
-            Some(known) if known != nbytes => Err("Chunk uncompressed size mismatch"),
+            Some(known) if known != nbytes => Err(Error::Chunk("Chunk uncompressed size mismatch")),
             _ => Ok(()),
         }
     }
 
     /// A chunk after a change of these ones.
-    pub(super) fn edited_chunk(&self, chunk: EditedChunk<'_>) -> Result<ChunkBytes, &'static str> {
+    pub(super) fn edited_chunk(&self, chunk: EditedChunk<'_>) -> Result<ChunkBytes, Error> {
         match chunk {
             EditedChunk::Old(idx) => self.chunk(idx),
             EditedChunk::New(chunk) => Ok(chunk.clone()),
         }
     }
 
-    pub(super) fn chunk_header(&self, idx: usize) -> Result<ChunkHeader, &'static str> {
+    pub(super) fn chunk_header(&self, idx: usize) -> Result<ChunkHeader, Error> {
         if idx >= self.len() {
             return Err(OUT_OF_RANGE);
         }
@@ -300,7 +300,7 @@ impl Contents {
     }
 
     /// Uncompressed size of a chunk.
-    pub(super) fn chunk_nbytes(&self, idx: usize) -> Result<usize, &'static str> {
+    pub(super) fn chunk_nbytes(&self, idx: usize) -> Result<usize, Error> {
         if idx >= self.len() {
             return Err(OUT_OF_RANGE);
         }
@@ -312,13 +312,13 @@ impl Contents {
 
     /// Where each chunk ends in the uncompressed data. For chunks of different sizes, the
     /// first call reads all headers.
-    pub(super) fn ends(&self) -> Result<&[u64], &'static str> {
+    pub(super) fn ends(&self) -> Result<&[u64], Error> {
         if let Some(ends) = self.ends.get() {
             return Ok(ends);
         }
         let mut ends = Vec::new();
         ends.try_reserve_exact(self.len())
-            .map_err(|_| "Failed to allocate chunk positions")?;
+            .map_err(|_| Error::OutOfMemory("Failed to allocate chunk positions"))?;
         let mut end = 0u64;
         let mut add = |nbytes: usize| {
             end += nbytes as u64;
@@ -343,13 +343,13 @@ impl Contents {
     }
 
     /// The same chunks without any that are in a file.
-    pub(super) fn in_memory(&self) -> Result<Self, &'static str> {
+    pub(super) fn in_memory(&self) -> Result<Self, Error> {
         // A small file can have the same chunk many times.
         let mut known = std::collections::HashMap::new();
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(self.len())
-            .map_err(|_| "Failed to allocate the list of chunks")?;
+            .map_err(|_| Error::OutOfMemory("Failed to allocate the list of chunks"))?;
         for idx in 0..self.len() {
             let slot = match &self.table {
                 Table::Stored(source) => Slot::Stored(source.clone(), idx),
@@ -388,13 +388,13 @@ impl Contents {
     }
 
     /// What goes when a chunk is taken out. A damaged one can go, too, if its size is known.
-    fn facts_of_old(&self, idx: usize) -> Result<ChunkFacts, &'static str> {
+    fn facts_of_old(&self, idx: usize) -> Result<ChunkFacts, Error> {
         let header = self.chunk_header(idx);
         let vlblocks = self.totals.vlblocks;
         let nbytes = match (self.known_nbytes(idx), &header) {
             (Some(nbytes), _) => nbytes,
             (None, Ok(header)) => nbytes_in(header)?,
-            (None, Err(err)) => return Err(err),
+            (None, Err(err)) => return Err(err.clone()),
         };
         let cbytes = header.map_or(0, |header| header.cbytes.max(0) as usize);
         Ok(ChunkFacts {
@@ -406,7 +406,7 @@ impl Contents {
 
     /// Check a change, and find the totals after it by looking only at the chunks that
     /// come and go.
-    pub(super) fn totals_after(&self, edit: &ChunkEdit) -> Result<TotalsAfter, &'static str> {
+    pub(super) fn totals_after(&self, edit: &ChunkEdit) -> Result<TotalsAfter, Error> {
         let nchunks = edit.len_after(self.len())?;
         let Totals {
             mut nbytes,
@@ -415,7 +415,7 @@ impl Contents {
         } = self.totals;
         // C can leave a wrong one in a frame when the sizes of chunks change.
         if let Some(&end) = self.ends.get().and_then(|ends| ends.last()) {
-            nbytes = i64::try_from(end).map_err(|_| "Schunk nbytes overflow")?;
+            nbytes = i64::try_from(end).map_err(|_| Error::TooLarge("Schunk nbytes overflow"))?;
         }
         let mut sizes = BTreeMap::new();
         // Without any old chunk that stays, the kind can change, and all sizes are known.
@@ -437,12 +437,12 @@ impl Contents {
             let new = facts_of(chunk)?;
             nbytes = nbytes
                 .checked_add(new.nbytes as i64)
-                .ok_or("Schunk nbytes overflow")?;
+                .ok_or(Error::TooLarge("Schunk nbytes overflow"))?;
             cbytes = cbytes
                 .checked_add(new.cbytes as i64)
-                .ok_or("Schunk cbytes overflow")?;
+                .ok_or(Error::TooLarge("Schunk cbytes overflow"))?;
             if *vlblocks.get_or_insert(new.vlblocks) != new.vlblocks {
-                return Err("Cannot mix regular and VL-block chunks");
+                return Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"));
             }
             *sizes.entry(new.nbytes).or_insert(0) += 1;
         }
@@ -557,7 +557,7 @@ impl Contents {
 
     /// The change that makes these chunks from `base`, whose table is that of a frame or
     /// empty. No chunk may have moved in front of one that was before it.
-    pub(super) fn edit_since(&self, base: &Self) -> Result<ChunkEdit, &'static str> {
+    pub(super) fn edit_since(&self, base: &Self) -> Result<ChunkEdit, Error> {
         let base_source = match &base.table {
             Table::Stored(source) => Some(source),
             _ => None,
@@ -663,10 +663,10 @@ fn is_same_source(one: &Arc<dyn ChunkSource>, other: &Arc<dyn ChunkSource>) -> b
     std::ptr::addr_eq(Arc::as_ptr(one), Arc::as_ptr(other))
 }
 
-const OUT_OF_RANGE: &str = "Chunk index out of range";
+const OUT_OF_RANGE: Error = Error::OutOfRange("Chunk index out of range");
 
-fn nbytes_in(header: &ChunkHeader) -> Result<usize, &'static str> {
-    usize::try_from(header.nbytes).map_err(|_| "Invalid chunk header")
+fn nbytes_in(header: &ChunkHeader) -> Result<usize, Error> {
+    usize::try_from(header.nbytes).map_err(|_| Error::Invalid("Invalid chunk header"))
 }
 
 /// See [`Contents::ends`].
@@ -819,7 +819,7 @@ mod tests {
         let vl = compress::compress_vl_blocks(&[b"abc"], &CParams::default()).unwrap();
         let vl = ChunkBytes::from(vl);
         let mut contents = Contents::new(vec![chunk(8), chunk(8)]).unwrap();
-        const MIXED: &str = "Cannot mix regular and VL-block chunks";
+        const MIXED: Error = Error::NotAllowed("Cannot mix regular and VL-block chunks");
         let err = |contents: &Contents, edit| contents.totals_after(&edit).err();
         assert_eq!(
             err(&contents, ChunkEdit::insert(1, [vl.clone()])),

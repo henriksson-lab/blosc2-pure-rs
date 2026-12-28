@@ -153,7 +153,7 @@ impl WriterClaim {
     pub(super) fn new(
         turns: Arc<WriterTurns>,
         guard: Option<FrameLockGuard>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         let may_wait = WRITER_CLAIMS.get() == 0 && !compress::is_library_worker();
         let mut tickets = lock_recovering(&turns.tickets);
         if tickets.current != tickets.next && !may_wait {
@@ -187,15 +187,15 @@ impl Drop for WriterClaim {
     }
 }
 
-const BEING_CHANGED: &str =
-    "B2ND array is being changed: a callback cannot write to the array, its views or its file";
+const BEING_CHANGED: Error = Error::NotAllowed(
+    "B2ND array is being changed: a callback cannot write to the array, its views or its file",
+);
 
-const VIEW_OUTDATED: &str =
-    "B2ND view is outdated: the viewed array changed its shape, or added, removed or reordered chunks";
+const VIEW_OUTDATED: Error = Error::Changed("B2ND view is outdated: the viewed array changed its shape, or added, removed or reordered chunks");
 
 impl Schunk {
     /// Copy this schunk so that both keep using the same chunks.
-    pub(crate) fn clone_with_shared_chunks(&self) -> Result<Self, &'static str> {
+    pub(crate) fn clone_with_shared_chunks(&self) -> Result<Self, Error> {
         self.check_not_outdated()?;
         let mut view = Self {
             is_view: true,
@@ -211,7 +211,7 @@ impl Schunk {
 
     /// The present chunks. An error if this is a view of an array whose chunk layout
     /// changed since.
-    pub(super) fn contents(&self) -> Result<Arc<Contents>, &'static str> {
+    pub(super) fn contents(&self) -> Result<Arc<Contents>, Error> {
         let state = lock_recovering(&self.backing.state);
         match state.outdated {
             true => Err(VIEW_OUTDATED),
@@ -244,7 +244,7 @@ impl Schunk {
     }
 
     /// Fail if this is a view of an array whose chunk layout changed since.
-    pub(crate) fn check_not_outdated(&self) -> Result<(), &'static str> {
+    pub(crate) fn check_not_outdated(&self) -> Result<(), Error> {
         self.contents().map(|_| ())
     }
 
@@ -259,7 +259,7 @@ impl Schunk {
     }
 
     /// Take over the totals after changes by siblings.
-    fn follow_siblings(&mut self) -> Result<(), &'static str> {
+    fn follow_siblings(&mut self) -> Result<(), Error> {
         let state = lock_recovering(&self.backing.state);
         if state.outdated {
             return Err(VIEW_OUTDATED);
@@ -296,11 +296,11 @@ impl Schunk {
     /// changed the frame, its present version is read first, so the change adds to theirs.
     /// Within this process nobody else can do so until the claim is dropped. If another
     /// process does, which locking prevents, the change gives an error.
-    pub(crate) fn begin_write(&mut self) -> Result<Option<WriterClaim>, &'static str> {
+    pub(crate) fn begin_write(&mut self) -> Result<Option<WriterClaim>, Error> {
         self.begin(true)
     }
 
-    fn begin(&mut self, exclusive: bool) -> Result<Option<WriterClaim>, &'static str> {
+    fn begin(&mut self, exclusive: bool) -> Result<Option<WriterClaim>, Error> {
         if self.is_changing {
             return Ok(None);
         }
@@ -327,10 +327,7 @@ impl Schunk {
     }
 
     /// Lock the frame on disk, if locking is on.
-    pub(super) fn lock_frame(
-        &self,
-        exclusive: bool,
-    ) -> Result<Option<FrameLockGuard>, &'static str> {
+    pub(super) fn lock_frame(&self, exclusive: bool) -> Result<Option<FrameLockGuard>, Error> {
         let lock = self.frame_on_disk().and_then(|frame| frame.lock.as_ref());
         let Some(lock) = lock else {
             return Ok(None);
@@ -341,7 +338,7 @@ impl Schunk {
             true => lock.exclusive(),
             false => lock.shared(),
         };
-        guard.map(Some).map_err(|_| frame_lock::LOCK_FAILED)
+        guard.map(Some).map_err(Error::lock)
     }
 
     /// Go on with the present version of an attached frame if somebody else changed it,
@@ -354,7 +351,7 @@ impl Schunk {
     ///
     /// Parameters that were set here stay, and metalayers come from the file. B2ND views
     /// follow if the array kept its shape, and are outdated otherwise.
-    pub fn refresh(&mut self) -> Result<bool, &'static str> {
+    pub fn refresh(&mut self) -> Result<bool, Error> {
         let before = self.seen_refreshes;
         let _claim = self.begin(false)?;
         Ok(self.seen_refreshes != before)
@@ -366,7 +363,7 @@ impl Schunk {
     }
 
     /// The version that somebody else put in the place of the one that is known here.
-    fn look_at_file(&self) -> Result<Option<Arc<Fresh>>, &'static str> {
+    fn look_at_file(&self) -> Result<Option<Arc<Fresh>>, Error> {
         if self.has_waiting_updates() {
             // Writing them finds out.
             return Ok(None);
@@ -407,11 +404,12 @@ impl Schunk {
                 Self::from_sparse_dir(frame)
             }
         };
-        let schunk =
-            schunk.map_err(|_| "Somebody else changed the frame, and it cannot be read now")?;
+        let schunk = schunk.map_err(|_| {
+            Error::Changed("Somebody else changed the frame, and it cannot be read now")
+        })?;
         let stored = schunk.stored_frame();
         let fresh = Arc::new(Fresh {
-            stored: stored.ok_or("Failed to open the attached frame")?,
+            stored: stored.ok_or(Error::NotAllowed("The schunk has no attached frame"))?,
             contents: schunk.last_contents(),
             chunksize: schunk.chunksize,
             variable_chunks: schunk.variable_chunks,
@@ -428,9 +426,11 @@ impl Schunk {
 
     /// Whether chunks and shape are laid out as they were. It is an error if this schunk or
     /// view cannot go on with `fresh`.
-    fn is_same_shape(&self, fresh: &Fresh) -> Result<bool, &'static str> {
+    fn is_same_shape(&self, fresh: &Fresh) -> Result<bool, Error> {
         if fresh.typesize != self.cparams.typesize {
-            return Err("Somebody else put a frame with another typesize in the file");
+            return Err(Error::Changed(
+                "Somebody else put a frame with another typesize in the file",
+            ));
         }
         let viewed = self.viewed_metadata().filter(|_| self.is_view);
         let old = match &viewed {
@@ -444,7 +444,9 @@ impl Schunk {
                 new.chunkshape == old.chunkshape && new.blockshape == old.blockshape
             };
             if !new.as_ref().is_some_and(is_same_grid) {
-                return Err("Somebody else put another array in the frame file");
+                return Err(Error::Changed(
+                    "Somebody else put another array in the frame file",
+                ));
             }
         }
         let is_same = fresh.contents.len() == self.last_contents().len()
@@ -456,7 +458,7 @@ impl Schunk {
         Ok(is_same)
     }
 
-    pub(super) fn follow_file(&mut self) -> Result<(), &'static str> {
+    pub(super) fn follow_file(&mut self) -> Result<(), Error> {
         let Some(fresh) = self.look_at_file()? else {
             return Ok(());
         };
@@ -495,7 +497,7 @@ impl Schunk {
     }
 
     /// Keep others from changing the frame, if locking is on, and look at what it has now.
-    fn begin_read(&self) -> Result<(Option<FrameLockGuard>, Option<Arc<Fresh>>), &'static str> {
+    fn begin_read(&self) -> Result<(Option<FrameLockGuard>, Option<Arc<Fresh>>), Error> {
         let guard = self.lock_frame(false)?;
         let fresh = match guard {
             Some(_) => self.look_at_file()?,
@@ -508,7 +510,7 @@ impl Schunk {
     /// once could wait for each other. The chunks of a locked frame are read into memory if
     /// these are not many. Otherwise, reading them later gives an error if somebody else
     /// overwrote them meanwhile.
-    pub(crate) fn without_frame(&self) -> Result<Self, &'static str> {
+    pub(crate) fn without_frame(&self) -> Result<Self, Error> {
         let present = self.present()?;
         let now = present.schunk.as_ref().unwrap_or(self);
         let mut contents = now.last_contents();
@@ -529,9 +531,9 @@ impl Schunk {
     }
 
     /// For reading several things that belong together, see [`Present`].
-    pub(crate) fn present(&self) -> Result<Present, &'static str> {
+    pub(crate) fn present(&self) -> Result<Present, Error> {
         let (guard, fresh) = self.begin_read()?;
-        let schunk = fresh.map(|fresh| {
+        let schunk = fresh.map(|fresh| -> Result<_, Error> {
             self.is_same_shape(&fresh)?;
             let mut now = self.with_backing(Backing::new(fresh.contents.clone(), None));
             (now.seen_changes, now.seen_refreshes) = (0, 0);
@@ -612,7 +614,7 @@ impl Schunk {
     /// The chunks as they are now, for reading without a lock: a postfilter or
     /// another thread may use the same backing. If file locking is on, nobody else changes
     /// the frame on disk before this is dropped.
-    pub(crate) fn chunk_snapshot(&self) -> Result<ChunkSnapshot<'_>, &'static str> {
+    pub(crate) fn chunk_snapshot(&self) -> Result<ChunkSnapshot<'_>, Error> {
         let known = self.contents()?;
         let (guard, fresh) = self.begin_read()?;
         let contents = match fresh {
@@ -639,8 +641,8 @@ impl LockableSchunk for Schunk {
         self.frame_on_disk()?.lock.as_ref()
     }
 
-    fn refresh_frame(&mut self) -> Result<bool, String> {
-        self.refresh().map_err(str::to_string)
+    fn refresh_frame(&mut self) -> Result<bool, Error> {
+        self.refresh()
     }
 }
 
@@ -806,7 +808,7 @@ mod tests {
 
         assert_eq!(
             sibling.append_chunk(&regular_source.stored_chunks()[0]),
-            Err("Cannot mix regular and VL-block chunks")
+            Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"))
         );
         assert_eq!(sibling.decompress_vlblock(0, 1).unwrap(), vec![3, 4]);
     }

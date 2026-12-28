@@ -9,6 +9,7 @@ mod common;
 use blosc2_pure_rs::compress::{CParams, DParams, PostfilterParams};
 use blosc2_pure_rs::constants::*;
 use blosc2_pure_rs::schunk::{blosc2_schunk_to_buffer, Schunk};
+use blosc2_pure_rs::Error;
 #[cfg(feature = "_ffi")]
 use common::ffi;
 #[cfg(feature = "_ffi")]
@@ -17,6 +18,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 type Layers = Vec<(String, Vec<u8>)>;
+
+fn text(err: Error) -> String {
+    err.to_string()
+}
 
 /// Read all chunks of a frame with C, chunk by chunk.
 #[cfg(feature = "_ffi")]
@@ -58,7 +63,7 @@ fn c_read(path: &Path, offset: usize) -> Result<Vec<Vec<u8>>, String> {
 
 fn chunks_of(schunk: &Schunk) -> Result<Vec<Vec<u8>>, String> {
     (0..schunk.nchunks())
-        .map(|idx| schunk.decompress_chunk(idx).map_err(str::to_string))
+        .map(|idx| schunk.decompress_chunk(idx).map_err(text))
         .collect()
 }
 
@@ -125,12 +130,12 @@ fn check(
     if schunk.nbytes != nbytes as i64 {
         return Err("nbytes differs".into());
     }
-    let reopened = Schunk::open_frame_at(path, offset as u64)?;
+    let reopened = Schunk::open_frame_at(path, offset as u64).map_err(text)?;
     if chunks_of(&reopened)? != chunks || layers_of(&reopened) != *layers {
         return Err("reopened frame differs".into());
     }
     let (_, buffer, _) = blosc2_schunk_to_buffer(schunk);
-    let buffer = Schunk::from_contiguous_frame(&buffer.ok_or("no buffer")?)?;
+    let buffer = Schunk::from_contiguous_frame(&buffer.ok_or("no buffer")?).map_err(text)?;
     if chunks_of(&buffer)? != chunks || layers_of(&buffer) != *layers {
         return Err("buffer differs".into());
     }
@@ -235,7 +240,7 @@ fn run(mode: Mode, seed: u64) {
                 }
                 // The only valid append that frames refuse, as in C.
                 result.or_else(|err| match err {
-                    "Cannot append two short chunks to frame" => Ok(()),
+                    Error::NotAllowed("Cannot append two short chunks to frame") => Ok(()),
                     err => Err(err),
                 })
             }
@@ -314,7 +319,7 @@ fn run(mode: Mode, seed: u64) {
                 }
             }
         };
-        let result = result.map_err(str::to_string).and_then(|()| {
+        let result = result.map_err(text).and_then(|()| {
             if matches!(mode, Mode::Memory | Mode::OwnedFrame) {
                 schunk.to_file(path_str).unwrap();
                 let sparse = dir.path().join("sparse");
@@ -425,7 +430,7 @@ fn check_in_memory(schunk: &Schunk, chunks: &[Vec<u8>], rng: &mut Rng) -> Result
         return Err(format!("wrong chunk size {size}"));
     }
     let frame = schunk.to_contiguous_frame().unwrap();
-    if chunks_of(&Schunk::from_contiguous_frame(&frame)?)? != chunks {
+    if chunks_of(&Schunk::from_contiguous_frame(&frame).map_err(text)?)? != chunks {
         return Err("frame differs".into());
     }
     for _ in 0..4 {
@@ -434,7 +439,7 @@ fn check_in_memory(schunk: &Schunk, chunks: &[Vec<u8>], rng: &mut Rng) -> Result
             0 => rng.below(5).min(all.len() - start),
             _ => rng.below(all.len() - start + 1),
         };
-        if schunk.get_slice(start, len)? != all[start..start + len] {
+        if schunk.get_slice(start, len).map_err(text)? != all[start..start + len] {
             return Err(format!("slice {start} {len} differs"));
         }
         if len > 0 {
@@ -444,7 +449,11 @@ fn check_in_memory(schunk: &Schunk, chunks: &[Vec<u8>], rng: &mut Rng) -> Result
             });
             let first = ends.clone().position(|end| end > start).unwrap();
             let last = ends.position(|end| end >= start + len).unwrap();
-            if schunk.chunk_range_for_byte_slice(start, len)? != (first..last + 1) {
+            if schunk
+                .chunk_range_for_byte_slice(start, len)
+                .map_err(text)?
+                != (first..last + 1)
+            {
                 return Err(format!("chunk range of {start} {len} differs"));
             }
         }
@@ -570,7 +579,7 @@ fn run_in_memory(vl: bool, seed: u64) {
             chunks.push(data);
         }
         let result = result
-            .map_err(str::to_string)
+            .map_err(text)
             .and_then(|_| check_in_memory(&schunk, &chunks, &mut rng));
         if let Err(err) = result {
             let sizes: Vec<_> = chunks.iter().map(Vec::len).collect();
@@ -644,9 +653,10 @@ fn lazy_schunks_read_frames_changed_by_c() {
         }
         let what = format!("seed {seed} {log:?}");
         let expected = c_read(&path, 0);
-        let eager = Schunk::open(path.to_str().unwrap()).and_then(|schunk| chunks_of(&schunk));
+        let eager = Schunk::open(path.to_str().unwrap()).map_err(text);
+        let eager = eager.and_then(|schunk| chunks_of(&schunk));
         let lazy = Schunk::open_lazy_frame(&path);
-        let chunks = lazy.as_ref().map_err(String::clone).and_then(|lazy| {
+        let chunks = lazy.as_ref().map_err(Error::clone).and_then(|lazy| {
             let chunks = (0..lazy.nchunks()).map(|idx| lazy.decompress_chunk(idx));
             chunks.collect::<Result<Vec<_>, _>>()
         });

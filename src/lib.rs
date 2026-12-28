@@ -12,6 +12,7 @@ pub mod b2nd;
 pub mod codecs;
 pub mod compress;
 pub mod constants;
+mod error;
 pub mod filters;
 pub mod header;
 mod per_process;
@@ -162,6 +163,7 @@ pub use constants::{
     BLOSC_ZLIB_VERSION_FORMAT, BLOSC_ZSTD, BLOSC_ZSTD_COMPNAME, BLOSC_ZSTD_FORMAT, BLOSC_ZSTD_LIB,
     BLOSC_ZSTD_LIBNAME, BLOSC_ZSTD_VERSION_FORMAT,
 };
+pub use error::Error;
 pub use filters::{
     blosc2_bitshuffle, blosc2_bitunshuffle, blosc2_register_filter, blosc2_register_filter_abi,
     blosc2_shuffle, blosc2_unshuffle, register_blosc2_filter_c,

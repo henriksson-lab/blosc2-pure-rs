@@ -30,7 +30,7 @@ struct Waiting {
 
 impl Waiting {
     /// Write the changes that led to `contents`.
-    fn write(&self, contents: &Contents, stored: Stored) -> Result<Stored, &'static str> {
+    fn write(&self, contents: &Contents, stored: Stored) -> Result<Stored, Error> {
         let (base, _) = &self.before;
         let edit = contents.edit_since(base)?;
         let change = Change {
@@ -78,7 +78,7 @@ impl Schunk {
     ///
     /// This is `blosc2_schunk_begin_updates` of C, which writes the index with each change and
     /// collects gaps instead.
-    pub fn begin_updates(&mut self) -> Result<(), &'static str> {
+    pub fn begin_updates(&mut self) -> Result<(), Error> {
         let _claim = self.begin_write()?;
         let guard = self.lock_frame(true)?;
         let mut state = lock_recovering(&self.backing.state);
@@ -93,12 +93,12 @@ impl Schunk {
     /// Write the changes since [`Self::begin_updates`]. If they are a large part of a
     /// contiguous frame, this also does [`Self::compact`], as far as it moves no more than was
     /// written.
-    pub fn end_updates(&mut self) -> Result<(), &'static str> {
+    pub fn end_updates(&mut self) -> Result<(), Error> {
         let _claim = self.begin_write()?;
         let is_last = {
             let mut state = lock_recovering(&self.backing.state);
             let updates = state.updates.as_mut();
-            let updates = updates.ok_or("There are no updates to end")?;
+            let updates = updates.ok_or(Error::NotAllowed("There are no updates to end"))?;
             updates.open -= 1;
             updates.open == 0
         };
@@ -189,7 +189,7 @@ impl Schunk {
 
     /// Write what waits. After an error, this schunk is as its file. The caller must have the
     /// claim of [`Self::begin_write`].
-    pub(super) fn write_updates(&mut self) -> Result<(), &'static str> {
+    pub(super) fn write_updates(&mut self) -> Result<(), Error> {
         let (waiting, contents, stored) = {
             let mut state = lock_recovering(&self.backing.state);
             let updates = state.updates.as_mut();
@@ -200,7 +200,7 @@ impl Schunk {
         };
         let result = match stored {
             Some(stored) => waiting.write(&contents, stored),
-            None => Err("Failed to open the attached frame"),
+            None => Err(Error::NotAllowed("The schunk has no attached frame")),
         };
         drop(contents);
         match result {
@@ -257,13 +257,13 @@ impl Schunk {
     /// The first call for a file that was written by C reads the header of each chunk, or
     /// about 10,000 of them per call. For a schunk in memory or a sparse frame there is
     /// nothing to do.
-    pub fn compact(&mut self, max_bytes: u64) -> Result<Compacted, &'static str> {
+    pub fn compact(&mut self, max_bytes: u64) -> Result<Compacted, Error> {
         let _claim = self.begin_write()?;
         self.write_updates()?;
         self.compact_frame(max_bytes)
     }
 
-    fn compact_frame(&mut self, max_bytes: u64) -> Result<Compacted, &'static str> {
+    fn compact_frame(&mut self, max_bytes: u64) -> Result<Compacted, Error> {
         let mut compacted = Compacted {
             moved: 0,
             done: true,

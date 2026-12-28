@@ -264,7 +264,10 @@ fn locks_can_be_nested_and_do_nothing_when_off() {
     }
     assert_eq!(version_of(&lazy.decompress_all().unwrap()), 1);
     let other = LazySchunk::open_with(&path, 0, LOCKING);
-    assert!(other.unwrap_err().starts_with("Cannot lock the frame"));
+    assert!(other
+        .unwrap_err()
+        .to_string()
+        .starts_with("Cannot lock the frame"));
     assert_eq!(blosc2_schunk_unlock(&lazy), 0);
     let threads = std::thread::scope(|scope| {
         let reading = scope.spawn(|| LazySchunk::open_with(&path, 0, LOCKING).unwrap());
@@ -283,7 +286,10 @@ fn a_lock_that_fails_is_an_error() {
     let (_dir, path) = new_frame(false);
     std::fs::create_dir(sidecar(&path)).unwrap();
     let err = LazySchunk::open_with(&path, 0, LOCKING).unwrap_err();
-    assert!(err.starts_with("Cannot lock the frame"), "{err}");
+    assert!(
+        err.to_string().starts_with("Cannot lock the frame"),
+        "{err}"
+    );
     assert!(LazySchunk::open_with(&path, 0, OFF).is_ok());
     let off = LazySchunk::open_with(&path, 0, OFF).unwrap();
     assert_eq!(blosc2_schunk_lock(&off), 0);
@@ -422,7 +428,10 @@ fn readers_without_locks_never_get_wrong_chunks() {
                     good += 1;
                 }
                 Err(err) => {
-                    assert!(err.contains("rewritten") || err.contains("keeps"), "{err}");
+                    assert!(
+                        err.to_string().contains("rewritten") || err.to_string().contains("keeps"),
+                        "{err}"
+                    );
                     lost += 1;
                 }
             }

@@ -6,17 +6,19 @@ pub(super) fn synthetic_special_chunk_for_params(
     special_type: u8,
     nbytes: usize,
     cparams: &CParams,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Error> {
     if nbytes > i32::MAX as usize {
-        return Err("Invalid frame: special chunk is too large".to_string());
+        return Err(Error::Frame("special chunk is too large"));
     }
     let normalized_cparams = compress::normalized_cparams(cparams);
     let typesize = normalized_cparams.typesize as usize;
     if cparams.typesize <= 0 || cparams.blocksize < 0 {
-        return Err("Invalid frame: invalid special chunk parameters".to_string());
+        return Err(Error::Frame("invalid special chunk parameters"));
     }
     if special_type == BLOSC2_SPECIAL_NAN && !nbytes.is_multiple_of(typesize) {
-        return Err("Invalid frame: special chunk size is not a multiple of typesize".to_string());
+        return Err(Error::Frame(
+            "special chunk size is not a multiple of typesize",
+        ));
     }
     let blocksize = compress::checked_blocksize(cparams, nbytes as i32)?;
     let mut chunk = vec![0u8; BLOSC_EXTENDED_HEADER_LENGTH];
@@ -33,7 +35,7 @@ pub(super) fn synthetic_special_chunk_for_params(
     };
     header
         .try_write(&mut chunk)
-        .map_err(|_| "Invalid frame: cannot build special chunk".to_string())?;
+        .map_err(|_| Error::Frame("cannot build special chunk"))?;
     Ok(chunk)
 }
 
@@ -42,20 +44,20 @@ pub(super) fn validate_compressed_chunk_for_schunk(
     schunk: &Schunk,
     chunk: &[u8],
     is_replacement: bool,
-) -> Result<usize, &'static str> {
+) -> Result<usize, Error> {
     let cbytes = validate_compressed_chunk_bytes(chunk)?;
     let vlblocks = ChunkHeader::read(chunk)?.vl_blocks();
     let totals = *schunk.contents()?.totals();
     if totals.nchunks > usize::from(is_replacement) && totals.vlblocks != vlblocks {
-        return Err("Cannot mix regular and VL-block chunks");
+        return Err(Error::NotAllowed("Cannot mix regular and VL-block chunks"));
     }
     Ok(cbytes)
 }
 
-pub(super) fn validate_compressed_chunk_bytes(chunk: &[u8]) -> Result<usize, &'static str> {
+pub(super) fn validate_compressed_chunk_bytes(chunk: &[u8]) -> Result<usize, Error> {
     let (_, cbytes, _) = compress::chunk_sizes(chunk)?;
     if cbytes > chunk.len() {
-        return Err("Chunk truncated");
+        return Err(Error::Chunk("Chunk truncated"));
     }
     compress::validate_chunk(&chunk[..cbytes])?;
     Ok(cbytes)

@@ -1,7 +1,7 @@
 //! New arrays from parts of others, chunk by chunk, so that they can be larger than memory.
 
 use super::*;
-pub(super) use crate::schunk::{BuildError, NewFile};
+pub(super) use crate::schunk::NewFile;
 use crate::schunk::{ChunkReader, ChunkSnapshot, ChunkWriter, SchunkBuilder};
 
 /// Items to read at once for new chunks. Chunks of the source are then not unpacked for each
@@ -49,7 +49,7 @@ impl Part<'_> {
     }
 
     /// Read the items of the box `start..stop` that come from here into a buffer of that box.
-    fn read(&self, start: &[i64], stop: &[i64], out: &mut [u8]) -> Result<(), &'static str> {
+    fn read(&self, start: &[i64], stop: &[i64], out: &mut [u8]) -> Result<(), Error> {
         let Some((from, to)) = self.overlap(start, stop) else {
             return Ok(());
         };
@@ -61,7 +61,9 @@ impl Part<'_> {
             .zip(&strides)
             .map(|(n, stride)| n as usize * stride)
             .sum();
-        let out = out.get_mut(offset..).ok_or("B2ND slice buffer too small")?;
+        let out = out
+            .get_mut(offset..)
+            .ok_or(Error::TooSmall("B2ND slice buffer too small"))?;
         self.array
             .read_slice_into(&self.position(&from), &self.position(&to), &shape, out)
     }
@@ -87,7 +89,7 @@ impl<'a> StoredChunks<'a> {
         chunks: &'a ChunkSnapshot<'a>,
         meta: &B2ndMeta,
         cparams: &CParams,
-    ) -> Result<Option<Self>, &'static str> {
+    ) -> Result<Option<Self>, Error> {
         // The number of threads does not change the chunks.
         let mut own_cparams = array.schunk.cparams.clone();
         own_cparams.nthreads = cparams.nthreads;
@@ -124,7 +126,7 @@ impl<'a> StoredChunks<'a> {
         &mut self,
         start: &[i64],
         stop: &[i64],
-    ) -> Result<Option<ChunkBytes>, &'static str> {
+    ) -> Result<Option<ChunkBytes>, Error> {
         let meta = &self.array.meta;
         let mut index = Vec::with_capacity(start.len());
         let mut is_whole = true;
@@ -140,7 +142,7 @@ impl<'a> StoredChunks<'a> {
         let chunk = self.chunks.chunk(idx)?;
         let (nbytes, cbytes, _) = compress::chunk_sizes(&chunk)?;
         if chunk.len() != cbytes {
-            return Err("Chunk truncated");
+            return Err(Error::Chunk("Chunk truncated"));
         }
         let header = ChunkHeader::read(&chunk)?;
         if nbytes != self.chunk_nbytes
@@ -210,21 +212,21 @@ pub(super) fn schunk_for_array(
     mut cparams: CParams,
     dparams: DParams,
     metalayers: &[(&str, &[u8])],
-) -> Result<Schunk, &'static str> {
+) -> Result<Schunk, Error> {
     meta.validate()?;
     let typesize = b2nd_cparams_typesize(&cparams)?;
     b2nd_validate_cparams_for_array(&cparams)?;
     let chunk_nbytes = extchunk_nitems(meta)?
         .checked_mul(typesize)
-        .ok_or("B2ND chunk too large")?;
+        .ok_or(Error::TooLarge("B2ND chunk too large"))?;
     if chunk_nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
-        return Err("B2ND chunk too large");
+        return Err(Error::TooLarge("B2ND chunk too large"));
     }
     let block_nbytes = product_i32(&meta.blockshape)?
         .checked_mul(typesize)
-        .ok_or("B2ND block too large")?;
+        .ok_or(Error::Invalid("B2ND block too large"))?;
     if block_nbytes > BLOSC2_MAXBLOCKSIZE {
-        return Err("B2ND block too large");
+        return Err(Error::Invalid("B2ND block too large"));
     }
     cparams.blocksize = block_nbytes as i32;
 
@@ -247,7 +249,7 @@ pub(super) fn build_array(
     schunk: Schunk,
     parts: &[Part<'_>],
     file: Option<NewFile<'_>>,
-) -> Result<B2ndArray, BuildError> {
+) -> Result<B2ndArray, Error> {
     let typesize = b2nd_cparams_typesize(&schunk.cparams)?;
     let chunk_nbytes = schunk.chunksize;
     let layout = B2ndLayout::new(&meta, typesize)?;
@@ -319,7 +321,7 @@ pub(super) fn build_array(
         let shape: Vec<i64> = start.iter().zip(&stop).map(|(a, b)| b - a).collect();
         let nbytes = product_i64(&shape)?
             .checked_mul(typesize)
-            .ok_or("B2ND buffer too large")?;
+            .ok_or(Error::Invalid("B2ND buffer too large"))?;
         if items.len() < nbytes {
             drop(std::mem::take(&mut items));
             items = zeroed_buffer(nbytes)?;
@@ -361,7 +363,7 @@ pub(super) fn build_array(
 mod tests {
     use super::*;
     use crate::compress::PrefilterParams;
-    use crate::schunk::{PARTLY_WRITTEN, PART_BYTES_FOR_TEST};
+    use crate::schunk::PART_BYTES_FOR_TEST;
 
     fn meta(shape: &[i64], chunks: &[i32], blocks: &[i32]) -> B2ndMeta {
         B2ndMeta::new(shape.into(), chunks.into(), blocks.into(), "<i2", 0).unwrap()
@@ -573,7 +575,7 @@ mod tests {
 
     #[test]
     fn changes_in_parts_give_the_same_as_in_one() {
-        type Change<'a> = &'a dyn Fn(&mut B2ndArray) -> Result<(), &'static str>;
+        type Change<'a> = &'a dyn Fn(&mut B2ndArray) -> Result<(), Error>;
         let fresh = numbers(4000, 100);
         let other = array(meta(&[21, 13], &[8, 10], &[4, 5]), 5, 500);
         let changes: [Change<'_>; 9] = [
@@ -650,13 +652,13 @@ mod tests {
         let mut array = open();
         assert_ne!(
             array.set_slice(&[0, 0], &[24, 25], &new),
-            Err(PARTLY_WRITTEN)
+            Err(Error::PartlyWritten)
         );
         assert_eq!(array.to_dense_buffer().unwrap(), old);
 
         let mut array = open();
         let result = in_parts(1, || array.set_slice(&[0, 0], &[24, 25], &new));
-        assert_eq!(result, Err(PARTLY_WRITTEN));
+        assert_eq!(result, Err(Error::PartlyWritten));
         let mut expected = old.clone();
         for row in 0..16 {
             let len = if row < 8 { 25 } else { 10 };
@@ -671,15 +673,15 @@ mod tests {
         let result = in_parts(1, || {
             array.set_orthogonal_selection(&[rows, vec![0]], &new[..48])
         });
-        assert_eq!(result, Err(PARTLY_WRITTEN));
+        assert_eq!(result, Err(Error::PartlyWritten));
         let mut array = open();
         let result = in_parts(1, || array.schunk.set_slice(0, &new));
-        assert_eq!(result, Err(PARTLY_WRITTEN));
+        assert_eq!(result, Err(Error::PartlyWritten));
 
         // The new cells that were not reached are zeros, not hidden items.
         let mut array = open();
         let result = in_parts(1, || array.append(1, &[24, 5], &new[..240]));
-        assert_eq!(result, Err(PARTLY_WRITTEN));
+        assert_eq!(result, Err(Error::PartlyWritten));
         for array in [array, B2ndArray::open(&path).unwrap()] {
             assert_eq!(array.shape(), [24, 30]);
             let data = array.to_dense_buffer().unwrap();

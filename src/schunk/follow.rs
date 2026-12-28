@@ -62,10 +62,6 @@ impl std::ops::Deref for Present<'_> {
 
 const TRIES: usize = 50;
 
-fn lock_failed(err: std::io::Error) -> String {
-    err.to_string()
-}
-
 impl LazySchunk {
     /// Open the frame file or sparse directory at `path`, like `blosc2_schunk_open_offset_udio`
     /// of C. With locking on, reads always show the present state of the frame, but the public
@@ -74,21 +70,20 @@ impl LazySchunk {
         path: impl AsRef<Path>,
         offset: u64,
         params: StdioParams,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Error> {
         let path = normalized_path(path.as_ref());
         let path = path.as_ref();
         if !params.is_locking() {
             return Self::load(path, offset, None);
         }
-        let is_sparse =
-            wait_for_frame(path, offset).map_err(|err| format!("Failed to open frame: {err}"))?;
-        let lock = FrameLock::new(path, is_sparse).map_err(lock_failed)?;
+        let is_sparse = wait_for_frame(path, offset).map_err(Error::io("Failed to open frame"))?;
+        let lock = FrameLock::new(path, is_sparse).map_err(Error::lock)?;
         Self::load(path, offset, Some(lock))
     }
 
-    fn load(path: &Path, offset: u64, lock: Option<Arc<FrameLock>>) -> Result<Self, String> {
+    fn load(path: &Path, offset: u64, lock: Option<Arc<FrameLock>>) -> Result<Self, Error> {
         let guard = lock.as_ref().map(FrameLock::shared).transpose();
-        let guard = guard.map_err(lock_failed)?;
+        let guard = guard.map_err(Error::lock)?;
         let seq = guard.as_ref().map_or(0, FrameLockGuard::seq);
         let watch = |file, mark, index| {
             Some(Watch {
@@ -108,13 +103,13 @@ impl LazySchunk {
         }
         for _ in 0..TRIES {
             let file = open_frame_file(path);
-            let file = file.map_err(|err| format!("Failed to open frame file: {err}"))?;
+            let file = file.map_err(Error::io("Failed to open frame file"))?;
             let before = Mark::read(&file, offset);
             let schunk = frame::read_lazy_frame_at(path, offset);
             let after = Mark::read(&file, offset);
             let metadata = file
                 .metadata()
-                .map_err(|err| format!("Failed to stat frame file: {err}"))?;
+                .map_err(Error::io("Failed to stat frame file"))?;
             let is_same_file = |schunk: &Self| schunk.version.check(&metadata).is_ok();
             match schunk {
                 Ok(mut schunk) if before == after && before.is_some() && is_same_file(&schunk) => {
@@ -126,7 +121,7 @@ impl LazySchunk {
                 _ => std::thread::sleep(Duration::from_millis(1)),
             }
         }
-        Err("The frame keeps being changed".into())
+        Err(Error::Changed("The frame keeps being changed"))
     }
 
     fn frame_lock_of_watch(&self) -> Option<(&Watch, &Arc<FrameLock>)> {
@@ -153,14 +148,14 @@ impl LazySchunk {
     }
 
     /// Lock the frame for reading, if locking is on, and get its present state.
-    pub(super) fn present(&self) -> Result<Present<'_>, String> {
+    pub(super) fn present(&self) -> Result<Present<'_>, Error> {
         let Some((watch, lock)) = self.frame_lock_of_watch() else {
             return Ok(Present {
                 schunk: Ok(self),
                 _guard: None,
             });
         };
-        let guard = lock.shared().map_err(lock_failed)?;
+        let guard = lock.shared().map_err(Error::lock)?;
         let schunk = if self.is_present(&guard) {
             Ok(self)
         } else {
@@ -184,11 +179,11 @@ impl LazySchunk {
     ///
     /// This is `blosc2_schunk_refresh` of C, for readers of a frame that another process
     /// adds chunks to. It works with and without locking.
-    pub fn refresh(&mut self) -> Result<bool, String> {
+    pub fn refresh(&mut self) -> Result<bool, Error> {
         let offset = self.watch.as_ref().map_or(self.frame_offset, |w| w.offset);
         let lock = self.watch.as_ref().and_then(|watch| watch.lock.clone());
         let guard = lock.as_ref().map(FrameLock::shared).transpose();
-        let guard = guard.map_err(lock_failed)?;
+        let guard = guard.map_err(Error::lock)?;
         let is_present = match (&guard, &self.watch) {
             (Some(guard), _) => self.is_present(guard),
             (None, None) => false,
@@ -246,8 +241,8 @@ impl LazySchunk {
         &self,
         idx: usize,
         file: &File,
-        read: impl Fn(&Self, &File) -> Result<T, String>,
-    ) -> Result<T, String> {
+        read: impl Fn(&Self, &File) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let place = |schunk: &Self| {
             let chunk = schunk.chunks.get(idx);
             chunk.map(|chunk| (chunk.offset, chunk.special, chunk.nbytes))
@@ -272,14 +267,14 @@ impl LazySchunk {
                 continue;
             }
             if place(&now) != place(self) {
-                return Err(FRAME_REWRITTEN.into());
+                return Err(FRAME_REWRITTEN);
             }
             let result = read(&now, file);
             if now.is_intact(file) {
                 return result;
             }
         }
-        Err("The frame keeps being changed".into())
+        Err(Error::Changed("The frame keeps being changed"))
     }
 }
 
@@ -288,7 +283,7 @@ pub trait LockableSchunk {
     /// The lock of this handle, or `None` if it has no frame on disk or locking is off.
     fn frame_lock(&self) -> Option<&Arc<FrameLock>>;
     /// Take over what others have changed in the frame. Tells whether there was anything.
-    fn refresh_frame(&mut self) -> Result<bool, String>;
+    fn refresh_frame(&mut self) -> Result<bool, Error>;
 }
 
 impl LockableSchunk for LazySchunk {
@@ -296,7 +291,7 @@ impl LockableSchunk for LazySchunk {
         self.frame_lock_of_watch().map(|(_, lock)| lock)
     }
 
-    fn refresh_frame(&mut self) -> Result<bool, String> {
+    fn refresh_frame(&mut self) -> Result<bool, Error> {
         self.refresh()
     }
 }

@@ -187,10 +187,9 @@ impl Drop for Pin {
 impl Pin {
     /// For a version that was just read. The caller keeps this process from changing the
     /// frame meanwhile.
-    pub(super) fn of_read(path: &Path, index: Option<IndexFile>) -> Result<Arc<Self>, String> {
+    pub(super) fn of_read(path: &Path, index: Option<IndexFile>) -> Result<Arc<Self>, Error> {
         let path = &fixed_sframe_path(path);
-        let dir =
-            SparseDir::of(path).map_err(|err| format!("Failed to read sframe directory: {err}"))?;
+        let dir = SparseDir::of(path).map_err(Error::io("Failed to read sframe directory"))?;
         // Dropping it can take the lock.
         let latest;
         let mut state = lock_recovering(&dir.state);
@@ -381,7 +380,7 @@ impl SparseFrame {
 
     /// Read the index of the frame at `offset` in the index file. Returns also a schunk with
     /// its metadata.
-    pub(in crate::schunk) fn open(path: &Path, offset: u64) -> Result<(Self, Schunk), String> {
+    pub(in crate::schunk) fn open(path: &Path, offset: u64) -> Result<(Self, Schunk), Error> {
         // This can call codecs of the user, so it must not be done under the lock.
         let decode = |bytes: &[u8], header_size: usize, trailer: usize| {
             // The kind of frame is checked already.
@@ -393,7 +392,7 @@ impl SparseFrame {
             after_sframe_step("read index");
             // It would only give errors for the chunks that are gone.
             if !has_sframe_chunks(path, offset, &index) {
-                return Err(FRAME_REWRITTEN.into());
+                return Err(FRAME_REWRITTEN);
             }
             Self::of_index(path, offset, index)
         };
@@ -404,7 +403,7 @@ impl SparseFrame {
         path: &Path,
         offset: u64,
         index: SframeIndex<Schunk>,
-    ) -> Result<(Self, Schunk), String> {
+    ) -> Result<(Self, Schunk), Error> {
         let (header, tail) = index.bytes.split_at(index.header_size);
         let cbytes = i64::from_be_bytes(header[39..47].try_into().unwrap());
         // Else there is more in the index file than this frame.
@@ -534,8 +533,8 @@ impl SparseFrame {
     pub(in crate::schunk) fn read_file<T>(
         &self,
         id: u64,
-        read: impl Fn(&SparseChunk) -> Result<T, &'static str>,
-    ) -> Result<T, &'static str> {
+        read: impl Fn(&SparseChunk) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let path = sframe_chunk_path_for_id(&self.path, id).map_err(|_| READ_FAILED)?;
         let mut lock = None;
         loop {
@@ -552,10 +551,10 @@ impl SparseFrame {
                 Ok((result, modified)) => (result, modified),
                 Err(err) => {
                     let what = match self.is_in(&self.path) {
-                        true => READ_FAILED,
+                        true => Error::io(READ_FAILED)(err),
                         false => FRAME_CHANGED,
                     };
-                    (Err(what), Err(err))
+                    (Err(what), Err(std::io::ErrorKind::Other.into()))
                 }
             };
             if modified.is_ok() && self.is_own(modified) {
@@ -569,7 +568,7 @@ impl SparseFrame {
         }
     }
 
-    fn header_in(&self, chunk: &SparseChunk) -> Result<ChunkHeader, &'static str> {
+    fn header_in(&self, chunk: &SparseChunk) -> Result<ChunkHeader, Error> {
         let mut start = [0; BLOSC_EXTENDED_HEADER_LENGTH];
         let len = chunk.len().min(start.len() as u64) as usize;
         let start = &mut start[..len];
@@ -578,19 +577,19 @@ impl SparseFrame {
     }
 
     /// `start` are the first bytes of a chunk file with `len` bytes.
-    fn check_header(&self, start: &[u8], len: u64) -> Result<ChunkHeader, &'static str> {
-        const DAMAGED: &str = "Invalid frame: damaged chunk";
+    fn check_header(&self, start: &[u8], len: u64) -> Result<ChunkHeader, Error> {
+        const DAMAGED: Error = Error::Frame("damaged chunk");
         let start = &start[..start.len().min(BLOSC_EXTENDED_HEADER_LENGTH)];
         let header = read_frame_chunk_header(start).map_err(|_| DAMAGED)?;
         validate_embedded_chunk_header(&header, &self.stored.spec()).map_err(|_| DAMAGED)?;
         match header.cbytes as u64 > len {
-            true => Err("Invalid frame: sparse chunk size mismatch"),
+            true => Err(Error::Frame("sparse chunk size mismatch")),
             false => Ok(header),
         }
     }
 
     /// The chunk that a mark in the index stands for.
-    fn special_chunk(&self, idx: usize, mark: u64) -> Result<Vec<u8>, &'static str> {
+    fn special_chunk(&self, idx: usize, mark: u64) -> Result<Vec<u8>, Error> {
         let stored = &self.stored;
         special_chunk_from_offset(
             mark,
@@ -601,12 +600,14 @@ impl SparseFrame {
             stored.blocksize(),
             &stored.spec(),
         )
-        .map_err(|_| "Invalid frame: special chunk without a size")
+        .map_err(|_| Error::Frame("special chunk without a size"))
     }
 
-    fn offset(&self, idx: usize) -> Result<u64, &'static str> {
+    fn offset(&self, idx: usize) -> Result<u64, Error> {
         let offset = self.stored.offsets.get(idx);
-        offset.copied().ok_or("Chunk index out of range")
+        offset
+            .copied()
+            .ok_or(Error::OutOfRange("Chunk index out of range"))
     }
 }
 
@@ -615,7 +616,7 @@ impl ChunkSource for SparseFrame {
         self.stored.offsets.len()
     }
 
-    fn read(&self, idx: usize) -> Result<ChunkBytes, &'static str> {
+    fn read(&self, idx: usize) -> Result<ChunkBytes, Error> {
         self.read_blocks(idx, None, &OneByOne)
             .map(StoredChunk::whole)
     }
@@ -625,7 +626,7 @@ impl ChunkSource for SparseFrame {
         idx: usize,
         mask_of: Option<&MaskOf<'_>>,
         reads: &dyn Reads,
-    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+    ) -> Result<StoredChunk<ChunkBytes>, Error> {
         let id = self.offset(idx)?;
         if special_type_from_offset(id).is_some() {
             let chunk = self.special_chunk(idx, id)?;
@@ -643,7 +644,7 @@ impl ChunkSource for SparseFrame {
             let len = first.max(FIRST_READ as u64).min(file.len()) as usize;
             let mut head = Vec::new();
             head.try_reserve_exact(len)
-                .map_err(|_| "Failed to allocate frame chunk")?;
+                .map_err(|_| Error::OutOfMemory("Failed to allocate frame chunk"))?;
             head.resize(len, 0);
             reads
                 .read(vec![(0, &mut head)], &read_at)
@@ -666,10 +667,10 @@ impl ChunkSource for SparseFrame {
         id.filter(|&id| special_type_from_offset(id).is_none())
     }
 
-    fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str> {
+    fn read_header(&self, idx: usize) -> Result<ChunkHeader, Error> {
         let id = self.offset(idx)?;
         if special_type_from_offset(id).is_some() {
-            return ChunkHeader::read(&self.special_chunk(idx, id)?);
+            return Ok(ChunkHeader::read(&self.special_chunk(idx, id)?)?);
         }
         let header = self.read_file(id, |file| self.header_in(file))?;
         usable_header(header)

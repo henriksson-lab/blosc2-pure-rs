@@ -168,7 +168,7 @@ impl FrameVersion {
         }
     }
 
-    pub(super) fn check(&self, metadata: &std::fs::Metadata) -> Result<(), String> {
+    pub(super) fn check(&self, metadata: &std::fs::Metadata) -> Result<(), Error> {
         // Without inodes these are zeros.
         let inode = inode_of(metadata);
         let is_same = (cfg!(not(unix)) || inode == self.watch.file)
@@ -180,7 +180,7 @@ impl FrameVersion {
                 == self.identity.map(|old| (old.len, old.modified));
         match is_same {
             true => Ok(()),
-            false => Err(FRAME_REWRITTEN.into()),
+            false => Err(FRAME_REWRITTEN),
         }
     }
 
@@ -196,8 +196,8 @@ impl FrameVersion {
     }
 }
 
-pub(super) const FRAME_REWRITTEN: &str =
-    "The frame was rewritten after it was opened, open it again";
+pub(super) const FRAME_REWRITTEN: Error =
+    Error::Changed("The frame was rewritten after it was opened, open it again");
 
 /// Device and inode, or a hash of the path where there are no such things.
 pub(super) fn frame_key(metadata: &std::fs::Metadata, path: &Path) -> (u64, u64) {
@@ -229,16 +229,20 @@ pub(super) const SFRAME_LOCK_TIMEOUT: Duration =
 /// A brief change by another process does not give an error, even if other threads took
 /// all of that time.
 const SFRAME_LOCK_MIN_TIMEOUT: Duration = Duration::from_millis(100);
-pub(super) const FRAME_LOCKED: &str = "Another process keeps the frame locked";
-pub(super) const FRAME_CHANGED: &str =
-    "Somebody else changed the frame; `refresh` goes on with its present version";
-pub(super) const TOO_LARGE: &str =
-    "This change needs a new file for the whole frame, which is too large for that";
-pub(super) const HAS_LINKS: &str =
-    "This change needs a new file for the frame, but the file has other hard links";
-pub(super) const READ_ONLY: &str = "No permission to change the frame";
-pub(super) const NO_ROOM: &str =
-    "Other data follow the frame in the file, and leave no room for this change";
+pub(super) const FRAME_LOCKED: Error =
+    Error::Lock(Cow::Borrowed("Another process keeps the frame locked"));
+pub(super) const FRAME_CHANGED: Error =
+    Error::Changed("Somebody else changed the frame; `refresh` goes on with its present version");
+pub(super) const TOO_LARGE: Error = Error::CannotWrite(
+    "This change needs a new file for the whole frame, which is too large for that",
+);
+pub(super) const HAS_LINKS: Error = Error::CannotWrite(
+    "This change needs a new file for the frame, but the file has other hard links",
+);
+pub(super) const READ_ONLY: Error = Error::CannotWrite("No permission to change the frame");
+pub(super) const NO_ROOM: Error = Error::CannotWrite(
+    "Other data follow the frame in the file, and leave no room for this change",
+);
 
 /// Number of locks of each kind below.
 const LOCKS: usize = 64;
@@ -535,8 +539,8 @@ pub(super) fn sframe_chunk_path(dir: &Path, chunk_id: u32) -> PathBuf {
     dir.join(format!("{chunk_id:08X}.chunk"))
 }
 
-pub(super) fn sframe_chunk_path_for_id(dir: &Path, chunk_id: u64) -> Result<PathBuf, String> {
+pub(super) fn sframe_chunk_path_for_id(dir: &Path, chunk_id: u64) -> Result<PathBuf, Error> {
     let chunk_id = u32::try_from(chunk_id)
-        .map_err(|_| "Invalid frame: sparse chunk ID exceeds filename space".to_string())?;
+        .map_err(|_| Error::Frame("sparse chunk ID exceeds filename space"))?;
     Ok(sframe_chunk_path(dir, chunk_id))
 }

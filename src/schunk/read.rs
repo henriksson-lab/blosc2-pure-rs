@@ -25,12 +25,12 @@ impl ChunkSnapshot<'_> {
     }
 
     /// Compressed bytes of a chunk, which may be read from a file for this.
-    pub(crate) fn chunk(&self, idx: usize) -> Result<ChunkBytes, &'static str> {
+    pub(crate) fn chunk(&self, idx: usize) -> Result<ChunkBytes, Error> {
         self.contents.chunk(idx)
     }
 
     /// Uncompressed size of a chunk.
-    pub(crate) fn chunk_nbytes(&self, idx: usize) -> Result<usize, &'static str> {
+    pub(crate) fn chunk_nbytes(&self, idx: usize) -> Result<usize, Error> {
         self.contents.chunk_nbytes(idx)
     }
 
@@ -65,17 +65,15 @@ impl ChunkSnapshot<'_> {
 
     /// Find a byte slice. If the chunks have different sizes, the first time takes one pass
     /// over the chunk headers.
-    pub(super) fn locate_slice(
-        &self,
-        start: usize,
-        len: usize,
-    ) -> Result<LocatedSlice, &'static str> {
-        let end = start.checked_add(len).ok_or("Slice range overflow")?;
+    pub(super) fn locate_slice(&self, start: usize, len: usize) -> Result<LocatedSlice, Error> {
+        let end = start
+            .checked_add(len)
+            .ok_or(Error::OutOfRange("Slice range overflow"))?;
         let nbytes = self.contents.totals().nbytes;
         let is_inside = i64::try_from(end).is_ok_and(|end| end <= nbytes);
         // C can leave a wrong total in a frame with chunks of different sizes.
         if !is_inside && (self.regular_nbytes().is_some() || start == end) {
-            return Err("Slice range out of bounds");
+            return Err(Error::OutOfRange("Slice range out of bounds"));
         }
         if let Some(size) = self.regular_nbytes().filter(|_| start < end) {
             let chunks = start / size..end.div_ceil(size);
@@ -90,7 +88,7 @@ impl ChunkSnapshot<'_> {
         let before = |pos: usize| ends.partition_point(|&end| end <= pos as u64);
         let start_of = |idx: usize| idx.checked_sub(1).map_or(0, |last| ends[last] as usize);
         if end > start_of(ends.len()) {
-            return Err("Slice range out of bounds");
+            return Err(Error::OutOfRange("Slice range out of bounds"));
         }
         let chunks = match end.checked_sub(1).filter(|_| start < end) {
             Some(last) => before(start)..before(last) + 1,
@@ -109,7 +107,7 @@ impl ChunkSnapshot<'_> {
     }
 
     /// Decompress the chunks of a slice found by [`Self::locate_slice`].
-    pub(super) fn read_slice(&self, slice: &LocatedSlice) -> Result<Vec<u8>, &'static str> {
+    pub(super) fn read_slice(&self, slice: &LocatedSlice) -> Result<Vec<u8>, Error> {
         let &LocatedSlice { start, end, .. } = slice;
         let len = end - start;
         if len == 0 {
@@ -118,13 +116,13 @@ impl ChunkSnapshot<'_> {
         let mut out = output_with_capacity(len)?;
         let mut reader = self.reader();
         // The part of a chunk that belongs to the slice.
-        let part_of = |idx: usize| -> Result<_, &'static str> {
+        let part_of = |idx: usize| -> Result<_, Error> {
             let nbytes = self.chunk_nbytes(idx)?;
             let chunk_start = match self.regular_nbytes() {
                 Some(size) => idx * size,
                 None => idx.checked_sub(1).map_or(Ok(0), |last| {
                     let ends = self.contents.ends()?;
-                    Ok::<_, &'static str>(ends[last] as usize)
+                    Ok::<_, Error>(ends[last] as usize)
                 })?,
             };
             let local_end = end.min(chunk_start + nbytes) - chunk_start;
@@ -146,14 +144,14 @@ impl ChunkSnapshot<'_> {
                 let mask_of = |chunk: &[u8]| blocks_outside(chunk, range.clone());
                 let data = reader.decode(first + nth, &chunk, Some(&mask_of))?;
                 if data.len() != nbytes {
-                    return Err("Chunk uncompressed size mismatch");
+                    return Err(Error::Chunk("Chunk uncompressed size mismatch"));
                 }
                 out.extend_from_slice(data.get(range.clone())?);
                 Ok(())
             },
         )?;
         if out.len() != len {
-            return Err("Slice range out of bounds");
+            return Err(Error::OutOfRange("Slice range out of bounds"));
         }
         Ok(out)
     }
@@ -163,13 +161,13 @@ impl ChunkSnapshot<'_> {
         &self,
         items: &SparseItems,
         size: Option<usize>,
-    ) -> Result<Vec<SparseChunk>, &'static str> {
+    ) -> Result<Vec<SparseChunk>, Error> {
         let nbytes = |idx| self.chunk_nbytes(idx);
         if let Some(size) = size.filter(|&size| size > 0) {
             let chunks = items.chunks_of_size(size);
             for chunk in &chunks {
                 if nbytes(chunk.idx)? != size {
-                    return Err("Chunk uncompressed size mismatch");
+                    return Err(Error::Chunk("Chunk uncompressed size mismatch"));
                 }
             }
             return Ok(chunks);
@@ -213,7 +211,7 @@ pub(crate) struct ChunkReader<'a> {
 
 impl<'a> ChunkReader<'a> {
     /// Get a chunk, and the parameters ready for it.
-    fn take(&mut self, idx: usize) -> Result<ChunkBytes, &'static str> {
+    fn take(&mut self, idx: usize) -> Result<ChunkBytes, Error> {
         let chunk = self.chunks.chunk(idx)?;
         self.prepare(idx, &chunk);
         Ok(chunk)
@@ -225,24 +223,30 @@ impl<'a> ChunkReader<'a> {
         compress::use_typesize_of_chunk(&mut self.dparams, chunk);
     }
 
-    pub(crate) fn read(&mut self, idx: usize) -> Result<Vec<u8>, &'static str> {
+    pub(crate) fn read(&mut self, idx: usize) -> Result<Vec<u8>, Error> {
         let chunk = self.take(idx)?;
-        compress::decompress_chunk_with_dparams(&chunk, &self.dparams)
+        Ok(compress::decompress_chunk_with_dparams(
+            &chunk,
+            &self.dparams,
+        )?)
     }
 
     /// Like [`Self::read`] if the caller has the chunk already.
-    pub(super) fn decompress(
-        &mut self,
-        idx: usize,
-        chunk: &ChunkBytes,
-    ) -> Result<Vec<u8>, &'static str> {
+    pub(super) fn decompress(&mut self, idx: usize, chunk: &ChunkBytes) -> Result<Vec<u8>, Error> {
         self.prepare(idx, chunk);
-        compress::decompress_chunk_with_dparams(chunk, &self.dparams)
+        Ok(compress::decompress_chunk_with_dparams(
+            chunk,
+            &self.dparams,
+        )?)
     }
 
-    fn read_into(&mut self, idx: usize, dest: &mut [u8]) -> Result<usize, &'static str> {
+    fn read_into(&mut self, idx: usize, dest: &mut [u8]) -> Result<usize, Error> {
         let chunk = self.take(idx)?;
-        compress::decompress_chunk_into_with_dparams(&chunk, dest, &self.dparams)
+        Ok(compress::decompress_chunk_into_with_dparams(
+            &chunk,
+            dest,
+            &self.dparams,
+        )?)
     }
 
     /// What reads chunks for this from files.
@@ -267,11 +271,11 @@ impl<'a> ChunkReader<'a> {
         idx: usize,
         chunk: &StoredChunk<ChunkBytes>,
         mask_of: Option<&MaskOf<'_>>,
-    ) -> Result<ChunkBlocks, &'static str> {
+    ) -> Result<ChunkBlocks, Error> {
         let chunk = match chunk {
             StoredChunk::Part(part) => {
                 self.prepare(idx, part.head());
-                return part.decompress(&self.dparams);
+                return Ok(part.decompress(&self.dparams)?);
             }
             StoredChunk::Whole(chunk) => chunk,
         };
@@ -282,7 +286,7 @@ impl<'a> ChunkReader<'a> {
         self.dparams.block_maskout = mask_of.and_then(|mask_of| mask_of(chunk));
         let result = compress::decompress_unmasked_blocks(chunk, &self.dparams);
         self.dparams.block_maskout = None;
-        result
+        Ok(result?)
     }
 
     /// [`Self::decode`] with a mask of full blocks. All blocks are decompressed if the chunk
@@ -292,7 +296,7 @@ impl<'a> ChunkReader<'a> {
         idx: usize,
         chunk: &StoredChunk<ChunkBytes>,
         maskout: Option<&Vec<bool>>,
-    ) -> Result<ChunkBlocks, &'static str> {
+    ) -> Result<ChunkBlocks, Error> {
         self.decode(idx, chunk, Some(&|chunk| usable_maskout(chunk, maskout)))
     }
 
@@ -303,7 +307,7 @@ impl<'a> ChunkReader<'a> {
         chunk: &StoredChunk<ChunkBytes>,
         maskout: Option<&Vec<bool>>,
         nbytes: usize,
-    ) -> Result<Option<ChunkBlocks>, &'static str> {
+    ) -> Result<Option<ChunkBlocks>, Error> {
         if let StoredChunk::Whole(chunk) = chunk {
             if self.dparams.postfilter.is_none() && is_zero(chunk, nbytes) {
                 return Ok(None);
@@ -317,7 +321,7 @@ impl<'a> ChunkReader<'a> {
         &mut self,
         idx: usize,
         maskout: Option<Vec<bool>>,
-    ) -> Result<ChunkBlocks, &'static str> {
+    ) -> Result<ChunkBlocks, Error> {
         let maskout = maskout.as_ref();
         let chunk = self.fetcher().fetch_blocks(idx, maskout, &OneByOne)?;
         self.decode_blocks(idx, &chunk, maskout)
@@ -329,7 +333,7 @@ impl<'a> ChunkReader<'a> {
         items: &SparseItems,
         place: &SparseChunk,
         chunk: &StoredChunk<ChunkBytes>,
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> Result<Vec<u8>, Error> {
         let mask_of = |bytes: &[u8]| items.maskout(place, bytes);
         items.copy(place, &self.decode(place.idx, chunk, Some(&mask_of))?)
     }
@@ -350,7 +354,7 @@ impl Fetcher<'_> {
         idx: usize,
         mask_of: Option<&MaskOf<'_>>,
         reads: &dyn Reads,
-    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+    ) -> Result<StoredChunk<ChunkBytes>, Error> {
         let mask_of = mask_of.filter(|_| !self.needs_all);
         self.contents.chunk_blocks(idx, mask_of, reads)
     }
@@ -361,7 +365,7 @@ impl Fetcher<'_> {
         idx: usize,
         maskout: Option<&Vec<bool>>,
         reads: &dyn Reads,
-    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+    ) -> Result<StoredChunk<ChunkBytes>, Error> {
         let mask_of = |chunk: &[u8]| usable_maskout(chunk, maskout);
         self.fetch(idx, maskout.is_some().then_some(&mask_of), reads)
     }
@@ -371,9 +375,9 @@ impl Fetcher<'_> {
     pub(crate) fn in_order<T: Weight + Send>(
         &self,
         len: usize,
-        fetch: impl Fn(usize, &dyn Reads) -> Result<T, &'static str> + Sync,
-        mut use_item: impl FnMut(usize, T) -> Result<(), &'static str>,
-    ) -> Result<(), &'static str> {
+        fetch: impl Fn(usize, &dyn Reads) -> Result<T, Error> + Sync,
+        mut use_item: impl FnMut(usize, T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if self.contents.is_stored() {
             return read_in_order(len, fetch, use_item);
         }
@@ -394,7 +398,7 @@ fn is_zero(chunk: &[u8], nbytes: usize) -> bool {
     })
 }
 
-pub(super) const INVALID_COORDINATE: &str = "Invalid item coordinate";
+pub(super) const INVALID_COORDINATE: Error = Error::OutOfRange("Invalid item coordinate");
 
 /// Single items to read, in the order in which they are stored.
 pub(super) struct SparseItems {
@@ -414,15 +418,15 @@ pub(super) struct SparseChunk {
 }
 
 impl SparseItems {
-    pub(super) fn new(coords: &[i64], typesize: i32) -> Result<Self, &'static str> {
+    pub(super) fn new(coords: &[i64], typesize: i32) -> Result<Self, Error> {
         let typesize = usize::try_from(typesize).unwrap_or(0);
         if typesize == 0 {
-            return Err("Invalid typesize");
+            return Err(Error::Invalid("Invalid typesize"));
         }
         let mut items = Vec::new();
         items
             .try_reserve_exact(coords.len())
-            .map_err(|_| "Output allocation failed")?;
+            .map_err(|_| Error::OutOfMemory("Output allocation failed"))?;
         for (place, &coord) in coords.iter().enumerate() {
             let start = usize::try_from(coord)
                 .ok()
@@ -455,10 +459,10 @@ impl SparseItems {
     }
 
     /// The chunks with these items if the chunks have the sizes `nbytes`.
-    pub(super) fn chunks_of_sizes<E: From<&'static str>>(
+    pub(super) fn chunks_of_sizes(
         &self,
-        nbytes: impl Iterator<Item = Result<usize, E>>,
-    ) -> Result<Vec<SparseChunk>, E> {
+        nbytes: impl Iterator<Item = Result<usize, Error>>,
+    ) -> Result<Vec<SparseChunk>, Error> {
         let mut chunks = Vec::new();
         let (mut first, mut start) = (0, 0usize);
         for (idx, nbytes) in nbytes.enumerate() {
@@ -466,7 +470,9 @@ impl SparseItems {
                 break;
             }
             let nbytes = nbytes?;
-            let chunk_end = start.checked_add(nbytes).ok_or("Slice offset overflow")?;
+            let chunk_end = start
+                .checked_add(nbytes)
+                .ok_or(Error::OutOfRange("Slice offset overflow"))?;
             let rest = &self.items[first..];
             let end = first + rest.partition_point(|&(pos, _)| pos < chunk_end);
             if end > first {
@@ -480,7 +486,7 @@ impl SparseItems {
             (first, start) = (end, chunk_end);
         }
         if first < self.items.len() {
-            return Err(INVALID_COORDINATE.into());
+            return Err(INVALID_COORDINATE);
         }
         Ok(chunks)
     }
@@ -512,18 +518,14 @@ impl SparseItems {
     }
 
     /// The items of a chunk one after another.
-    pub(super) fn copy(
-        &self,
-        chunk: &SparseChunk,
-        data: &ChunkBlocks,
-    ) -> Result<Vec<u8>, &'static str> {
+    pub(super) fn copy(&self, chunk: &SparseChunk, data: &ChunkBlocks) -> Result<Vec<u8>, Error> {
         if data.len() != chunk.nbytes {
-            return Err("Chunk uncompressed size mismatch");
+            return Err(Error::Chunk("Chunk uncompressed size mismatch"));
         }
         let mut out = output_with_capacity(chunk.items.len() * self.typesize)?;
         for range in self.ranges(chunk) {
             if range.end > chunk.nbytes {
-                return Err("Item is not in a single chunk");
+                return Err(Error::OutOfRange("Item is not in a single chunk"));
             }
             out.extend_from_slice(data.get(range)?);
         }
@@ -539,11 +541,11 @@ impl SparseItems {
     }
 
     /// Size of all items in bytes.
-    pub(super) fn nbytes(&self) -> Result<usize, &'static str> {
+    pub(super) fn nbytes(&self) -> Result<usize, Error> {
         self.items
             .len()
             .checked_mul(self.typesize)
-            .ok_or("Output allocation failed")
+            .ok_or(Error::OutOfMemory("Output allocation failed"))
     }
 }
 
@@ -589,30 +591,34 @@ pub(crate) struct ChunkWriter {
 
 impl ChunkWriter {
     /// Compress `data` like [`Schunk::update_chunk`] would for chunk `nchunk`.
-    pub(crate) fn compress(&mut self, nchunk: usize, data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    pub(crate) fn compress(&mut self, nchunk: usize, data: &[u8]) -> Result<Vec<u8>, Error> {
         self.cparams.nchunk = nchunk as i64;
-        compress::compress_schunk_chunk(data, &self.cparams, self.decode_user_data)
+        Ok(compress::compress_schunk_chunk(
+            data,
+            &self.cparams,
+            self.decode_user_data,
+        )?)
     }
 }
 
 impl Schunk {
     /// Decompress a chunk by index.
     /// Returns the decompressed data.
-    pub fn decompress_chunk(&self, nchunk: i64) -> Result<Vec<u8>, &'static str> {
+    pub fn decompress_chunk(&self, nchunk: i64) -> Result<Vec<u8>, Error> {
         if nchunk < 0 {
-            return Err("Chunk index out of range");
+            return Err(Error::OutOfRange("Chunk index out of range"));
         }
         let idx = nchunk as usize;
         self.chunk_snapshot()?.reader().read(idx)
     }
 
     /// Read a chunk with [`ChunkSnapshot::unmasked_reader`].
-    pub(super) fn decompress_unmasked(&self, idx: usize) -> Result<Vec<u8>, &'static str> {
+    pub(super) fn decompress_unmasked(&self, idx: usize) -> Result<Vec<u8>, Error> {
         self.chunk_snapshot()?.unmasked_reader().read(idx)
     }
 
     /// Decompress one variable-length block from a VL-block chunk.
-    pub fn decompress_vlblock(&self, nchunk: i64, nblock: usize) -> Result<Vec<u8>, &'static str> {
+    pub fn decompress_vlblock(&self, nchunk: i64, nblock: usize) -> Result<Vec<u8>, Error> {
         let idx = usize::try_from(nchunk).unwrap_or(usize::MAX);
         let chunks = self.chunk_snapshot()?;
         let chunk = chunks.chunk(idx);
@@ -621,21 +627,27 @@ impl Schunk {
             Err(_) => self.has_vlblocks(),
         };
         if !vlblocks {
-            return Err("Schunk does not contain VL-block chunks");
+            return Err(Error::NotAllowed("Schunk does not contain VL-block chunks"));
         }
-        compress::decompress_vl_block_with_dparams(&chunk?, nblock, &chunks.dparams(idx))
+        Ok(compress::decompress_vl_block_with_dparams(
+            &chunk?,
+            nblock,
+            &chunks.dparams(idx),
+        )?)
     }
 
     /// Compressed bytes of a chunk. They are read from the file if that has them, or else
     /// shared and not copied. Changes that are made later do not affect them.
-    pub fn chunk(&self, nchunk: i64) -> Result<ChunkBytes, &'static str> {
-        let idx = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
+    pub fn chunk(&self, nchunk: i64) -> Result<ChunkBytes, Error> {
+        let idx =
+            usize::try_from(nchunk).map_err(|_| Error::OutOfRange("Chunk index out of range"))?;
         self.chunk_snapshot()?.chunk(idx)
     }
 
     /// Header of a compressed chunk.
-    pub fn chunk_header(&self, nchunk: i64) -> Result<ChunkHeader, &'static str> {
-        let idx = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
+    pub fn chunk_header(&self, nchunk: i64) -> Result<ChunkHeader, Error> {
+        let idx =
+            usize::try_from(nchunk).map_err(|_| Error::OutOfRange("Chunk index out of range"))?;
         self.chunk_snapshot()?.contents.chunk_header(idx)
     }
 
@@ -647,7 +659,7 @@ impl Schunk {
     /// an error if it cannot be read.
     ///
     /// If file locking is on, nobody can change the frame before the iterator is dropped.
-    pub fn chunks(&self) -> impl ExactSizeIterator<Item = Result<ChunkBytes, &'static str>> {
+    pub fn chunks(&self) -> impl ExactSizeIterator<Item = Result<ChunkBytes, Error>> {
         let present = self.present();
         let contents = match &present {
             Ok(present) => present.get(self).last_contents(),
@@ -655,29 +667,26 @@ impl Schunk {
         };
         (0..contents.len()).map(move |idx| match &present {
             Ok(_) => contents.chunk(idx),
-            Err(err) => Err(*err),
+            Err(err) => Err(err.clone()),
         })
     }
 
     /// Decompress a chunk by index into a caller-provided destination buffer.
     /// Returns the number of bytes written.
-    pub fn decompress_chunk_into(
-        &self,
-        nchunk: i64,
-        dest: &mut [u8],
-    ) -> Result<usize, &'static str> {
+    pub fn decompress_chunk_into(&self, nchunk: i64, dest: &mut [u8]) -> Result<usize, Error> {
         if nchunk < 0 {
-            return Err("Chunk index out of range");
+            return Err(Error::OutOfRange("Chunk index out of range"));
         }
         let idx = nchunk as usize;
         self.chunk_snapshot()?.reader().read_into(idx, dest)
     }
 
     /// Return decompressed bytes spanning the whole super-chunk.
-    pub fn decompress_all(&self) -> Result<Vec<u8>, &'static str> {
+    pub fn decompress_all(&self) -> Result<Vec<u8>, Error> {
         let chunks = self.chunk_snapshot()?;
         let nbytes = chunks.contents.totals().nbytes;
-        let capacity = usize::try_from(nbytes).map_err(|_| "Invalid schunk nbytes")?;
+        let capacity =
+            usize::try_from(nbytes).map_err(|_| Error::Invalid("Invalid schunk nbytes"))?;
         // A small damaged frame can claim an enormous size, so reserve it first.
         let mut out = output_with_capacity(capacity)?;
         if let Some((pool, _)) = compress::thread_pool_for_jobs(self.dparams.nthreads, chunks.len())
@@ -727,7 +736,7 @@ impl Schunk {
     }
 
     /// Read a byte slice spanning one or more chunks.
-    pub fn get_slice(&self, start: usize, len: usize) -> Result<Vec<u8>, &'static str> {
+    pub fn get_slice(&self, start: usize, len: usize) -> Result<Vec<u8>, Error> {
         let chunks = self.chunk_snapshot()?;
         // Only headers are read before the bounds are known to be right.
         let slice = chunks.locate_slice(start, len)?;
@@ -735,7 +744,7 @@ impl Schunk {
     }
 
     /// Read an item slice `[start, stop)` using `self.cparams.typesize`.
-    pub fn get_slice_items(&self, start: usize, stop: usize) -> Result<Vec<u8>, &'static str> {
+    pub fn get_slice_items(&self, start: usize, stop: usize) -> Result<Vec<u8>, Error> {
         let (byte_start, byte_len) =
             item_slice_to_byte_range(start, stop, self.cparams.typesize as usize)?;
         self.get_slice(byte_start, byte_len)
@@ -745,7 +754,7 @@ impl Schunk {
     /// `self.cparams.typesize` bytes; they can be unsorted, and repeated.
     ///
     /// Only the blocks with these items are decompressed.
-    pub fn get_sparse_items(&self, coords: &[i64]) -> Result<Vec<u8>, &'static str> {
+    pub fn get_sparse_items(&self, coords: &[i64]) -> Result<Vec<u8>, Error> {
         let items = SparseItems::new(coords, self.cparams.typesize)?;
         let chunks = self.chunk_snapshot()?;
         let located = chunks.locate_items(&items, None)?;
@@ -762,8 +771,8 @@ impl Schunk {
         &self,
         coords: &[i64],
         chunk_nbytes: usize,
-        out: impl FnOnce() -> Result<&'a mut [u8], &'static str>,
-    ) -> Result<(), &'static str> {
+        out: impl FnOnce() -> Result<&'a mut [u8], Error>,
+    ) -> Result<(), Error> {
         let items = SparseItems::new(coords, self.cparams.typesize)?;
         let chunks = self.chunk_snapshot()?;
         let located = chunks.locate_items(&items, Some(chunk_nbytes))?;
@@ -777,10 +786,10 @@ impl Schunk {
         located: &[SparseChunk],
         reader: &ChunkReader<'_>,
         out: &mut [u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         let out = out
             .get_mut(..items.nbytes()?)
-            .ok_or("Sparse items destination too small")?;
+            .ok_or(Error::TooSmall("Sparse items destination too small"))?;
         let mut reader = reader.clone();
         let pool = compress::thread_pool_for_jobs(self.dparams.nthreads, located.len());
         let Some((pool, _)) = pool else {
@@ -825,7 +834,7 @@ impl Schunk {
 
     /// Return compressed chunk offsets relative to the data section of a new frame, without
     /// free space.
-    pub fn chunk_offsets(&self) -> Result<Vec<u64>, &'static str> {
+    pub fn chunk_offsets(&self) -> Result<Vec<u64>, Error> {
         let present = self.present()?;
         let schunk = present.get(self);
         let contents = schunk.last_contents();
@@ -839,12 +848,12 @@ impl Schunk {
         let layout = frame::FrameParts::new(info, &contents, None).layout(false);
         layout
             .map(|layout| layout.offsets)
-            .map_err(|_| "Failed to read the chunks")
+            .map_err(Error::io("Failed to read the chunks"))
     }
 
     /// C-name-style frame offsets accessor. Like in C, offsets that stand for
     /// special chunks have the top bit set, so they are negative.
-    pub fn frame_get_offsets(&self) -> Result<Vec<i64>, &'static str> {
+    pub fn frame_get_offsets(&self) -> Result<Vec<i64>, Error> {
         let known = match (&self.attached_frame, &self.read_from) {
             (Some(_), _) => self.stored_frame().map(|stored| stored.offsets().to_vec()),
             (None, Some(read)) if self.is_current() => Some(read.offsets.clone()),
@@ -857,13 +866,13 @@ impl Schunk {
     }
 
     /// Return the chunk indexes touched by the half-open byte slice `start..stop`.
-    pub fn get_slice_nchunks(&self, start: usize, stop: usize) -> Result<Vec<i64>, &'static str> {
+    pub fn get_slice_nchunks(&self, start: usize, stop: usize) -> Result<Vec<i64>, Error> {
         if stop < start {
-            return Err("Invalid slice bounds");
+            return Err(Error::Invalid("Invalid slice bounds"));
         }
         let range = self.chunk_range_for_byte_slice(start, stop - start)?;
         range
-            .map(|idx| i64::try_from(idx).map_err(|_| "Chunk index too large"))
+            .map(|idx| i64::try_from(idx).map_err(|_| Error::OutOfRange("Chunk index too large")))
             .collect()
     }
 
@@ -872,7 +881,7 @@ impl Schunk {
         &self,
         start: usize,
         len: usize,
-    ) -> Result<std::ops::Range<usize>, &'static str> {
+    ) -> Result<std::ops::Range<usize>, Error> {
         let chunks = self.chunk_snapshot()?;
         let slice = chunks.locate_slice(start, len)?;
         if len > 0 {
@@ -881,7 +890,9 @@ impl Schunk {
         let mut offset = 0usize;
         for idx in 0..chunks.len() {
             let nbytes = chunks.chunk_nbytes(idx)?;
-            let next_offset = offset.checked_add(nbytes).ok_or("Slice offset overflow")?;
+            let next_offset = offset
+                .checked_add(nbytes)
+                .ok_or(Error::OutOfRange("Slice offset overflow"))?;
             if start == offset {
                 return Ok(idx..idx);
             }
@@ -896,17 +907,15 @@ impl Schunk {
 
 /// Compute `start + len` and verify the resulting byte range fits inside the
 /// uncompressed super-chunk.
-pub(super) fn checked_slice_end(
-    start: usize,
-    len: usize,
-    nbytes: i64,
-) -> Result<usize, &'static str> {
+pub(super) fn checked_slice_end(start: usize, len: usize, nbytes: i64) -> Result<usize, Error> {
     if nbytes < 0 {
-        return Err("Invalid schunk nbytes");
+        return Err(Error::Invalid("Invalid schunk nbytes"));
     }
-    let end = start.checked_add(len).ok_or("Slice range overflow")?;
+    let end = start
+        .checked_add(len)
+        .ok_or(Error::OutOfRange("Slice range overflow"))?;
     if end > nbytes as usize {
-        return Err("Slice range out of bounds");
+        return Err(Error::OutOfRange("Slice range out of bounds"));
     }
     Ok(end)
 }
@@ -915,15 +924,17 @@ pub(super) fn item_slice_to_byte_range(
     start: usize,
     stop: usize,
     typesize: usize,
-) -> Result<(usize, usize), &'static str> {
+) -> Result<(usize, usize), Error> {
     if stop < start || typesize == 0 {
-        return Err("Invalid item slice range");
+        return Err(Error::Invalid("Invalid item slice range"));
     }
-    let byte_start = start.checked_mul(typesize).ok_or("Slice range overflow")?;
+    let byte_start = start
+        .checked_mul(typesize)
+        .ok_or(Error::OutOfRange("Slice range overflow"))?;
     let byte_len = stop
         .checked_sub(start)
         .and_then(|len| len.checked_mul(typesize))
-        .ok_or("Slice range overflow")?;
+        .ok_or(Error::OutOfRange("Slice range overflow"))?;
     Ok((byte_start, byte_len))
 }
 
@@ -1149,7 +1160,10 @@ mod tests {
         schunk
             .fill_special(1 << 48, BLOSC2_SPECIAL_ZERO, 1 << 30)
             .unwrap();
-        assert_eq!(schunk.decompress_all(), Err("Output allocation failed"));
+        assert_eq!(
+            schunk.decompress_all(),
+            Err(Error::OutOfMemory("Output allocation failed"))
+        );
         assert_eq!(CALLS.load(AtomicOrdering::SeqCst), 0);
     }
 
@@ -1584,7 +1598,10 @@ mod tests {
         let all = schunk.chunks();
         assert_eq!(all.len(), 2);
         for idx in [-1, 2, i64::MAX] {
-            assert_eq!(schunk.chunk(idx), Err("Chunk index out of range"));
+            assert_eq!(
+                schunk.chunk(idx),
+                Err(Error::OutOfRange("Chunk index out of range"))
+            );
             assert!(schunk.chunk_header(idx).is_err());
         }
 

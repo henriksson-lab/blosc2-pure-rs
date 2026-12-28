@@ -85,18 +85,17 @@ pub(super) fn encoded_vlmetalayer<'a>(
 
 impl Schunk {
     /// The fixed metalayers with `content` in the b2nd one.
-    pub(super) fn metalayers_with_b2nd(
-        &self,
-        content: &[u8],
-    ) -> Result<Vec<Metalayer>, &'static str> {
+    pub(super) fn metalayers_with_b2nd(&self, content: &[u8]) -> Result<Vec<Metalayer>, Error> {
         let mut metalayers = self.metalayers.clone();
         match metalayers.iter_mut().find(|layer| layer.name == "b2nd") {
             Some(layer) if content.len() > layer.content.len() => {
-                return Err("Fixed-size metalayer cannot grow");
+                return Err(Error::Invalid("Fixed-size metalayer cannot grow"));
             }
             Some(layer) => layer.content[..content.len()].copy_from_slice(content),
             None if self.attached_frame.is_some() && self.nchunks() > 0 => {
-                return Err("Cannot add fixed metalayers to attached frame with chunks");
+                return Err(Error::NotAllowed(
+                    "Cannot add fixed metalayers to attached frame with chunks",
+                ));
             }
             None => metalayers.push(Metalayer {
                 name: "b2nd".to_string(),
@@ -112,23 +111,21 @@ impl Schunk {
     }
 
     /// Add a named fixed-size metalayer.
-    pub fn add_metalayer(&mut self, name: &str, content: &[u8]) -> Result<(), &'static str> {
+    pub fn add_metalayer(&mut self, name: &str, content: &[u8]) -> Result<(), Error> {
         self.add_metalayer_index(name, content).map(|_| ())
     }
 
     /// Add a fixed-size metalayer and return its frame-order index.
-    pub fn add_metalayer_index(
-        &mut self,
-        name: &str,
-        content: &[u8],
-    ) -> Result<usize, &'static str> {
+    pub fn add_metalayer_index(&mut self, name: &str, content: &[u8]) -> Result<usize, Error> {
         validate_metalayer_name(name)?;
         let _claim = self.begin_metadata_change()?;
         if self.metalayers.iter().any(|layer| layer.name == name) {
-            return Err("Metalayer already exists");
+            return Err(Error::Invalid("Metalayer already exists"));
         }
         if self.attached_frame.is_some() && self.nchunks() > 0 {
-            return Err("Cannot add fixed metalayers to attached frame with chunks");
+            return Err(Error::NotAllowed(
+                "Cannot add fixed metalayers to attached frame with chunks",
+            ));
         }
         validate_metalayers_encoded_size(
             self.metalayers
@@ -152,25 +149,21 @@ impl Schunk {
     }
 
     /// Replace an existing fixed-size metalayer payload.
-    pub fn update_metalayer(&mut self, name: &str, content: &[u8]) -> Result<(), &'static str> {
+    pub fn update_metalayer(&mut self, name: &str, content: &[u8]) -> Result<(), Error> {
         self.update_metalayer_index(name, content).map(|_| ())
     }
 
     /// Replace a fixed-size metalayer payload and return its frame-order index.
-    pub fn update_metalayer_index(
-        &mut self,
-        name: &str,
-        content: &[u8],
-    ) -> Result<usize, &'static str> {
+    pub fn update_metalayer_index(&mut self, name: &str, content: &[u8]) -> Result<usize, Error> {
         validate_metalayer_name(name)?;
         let _claim = self.begin_metadata_change()?;
         let pos = self
             .metalayers
             .iter()
             .position(|layer| layer.name == name)
-            .ok_or("Metalayer does not exist")?;
+            .ok_or(Error::NotFound("Metalayer does not exist"))?;
         if content.len() > self.metalayers[pos].content.len() {
-            return Err("Fixed-size metalayer cannot grow");
+            return Err(Error::Invalid("Fixed-size metalayer cannot grow"));
         }
         let mut metalayers = self.metalayers.clone();
         metalayers[pos].content[..content.len()].copy_from_slice(content);
@@ -215,7 +208,7 @@ impl Schunk {
 
     /// Remove a metalayer by name and return its payload, preserving in-memory
     /// state if attached-frame persistence fails.
-    pub fn try_remove_metalayer(&mut self, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
+    pub fn try_remove_metalayer(&mut self, name: &str) -> Result<Option<Vec<u8>>, Error> {
         let _claim = self.begin_metadata_change()?;
         let pos = self.metalayers.iter().position(|layer| layer.name == name);
         let Some(pos) = pos else {
@@ -247,18 +240,18 @@ impl Schunk {
     pub fn meta_add_c(&mut self, name: &str, content: &[u8]) -> i32 {
         match self.add_metalayer_index_c(name, content) {
             Ok(idx) => idx as i32,
-            Err(err) => metalayer_error_code(err),
+            Err(err) => schunk_error_code(err),
         }
     }
 
-    fn add_metalayer_index_c(&mut self, name: &str, content: &[u8]) -> Result<usize, &'static str> {
+    fn add_metalayer_index_c(&mut self, name: &str, content: &[u8]) -> Result<usize, Error> {
         validate_metalayer_name(name)?;
         let _claim = self.begin_metadata_change()?;
         if self.metalayers.iter().any(|layer| layer.name == name) {
-            return Err("Metalayer already exists");
+            return Err(Error::Invalid("Metalayer already exists"));
         }
         if self.metalayers.len() >= BLOSC2_MAX_METALAYERS {
-            return Err("Too many metalayers");
+            return Err(Error::Invalid("Too many metalayers"));
         }
         validate_metalayers_encoded_size(
             self.metalayers
@@ -329,16 +322,12 @@ impl Schunk {
     }
 
     /// Add a named variable-length metalayer.
-    pub fn add_vlmetalayer(&mut self, name: &str, content: &[u8]) -> Result<(), &'static str> {
+    pub fn add_vlmetalayer(&mut self, name: &str, content: &[u8]) -> Result<(), Error> {
         self.add_vlmetalayer_inner(name, content, None).map(|_| ())
     }
 
     /// Add a named variable-length metalayer and return its frame-order index.
-    pub fn add_vlmetalayer_index(
-        &mut self,
-        name: &str,
-        content: &[u8],
-    ) -> Result<usize, &'static str> {
+    pub fn add_vlmetalayer_index(&mut self, name: &str, content: &[u8]) -> Result<usize, Error> {
         self.add_vlmetalayer_inner(name, content, None)
     }
 
@@ -349,7 +338,7 @@ impl Schunk {
         name: &str,
         content: &[u8],
         cparams: CParams,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         self.add_vlmetalayer_inner(name, content, Some(cparams))
             .map(|_| ())
     }
@@ -359,11 +348,11 @@ impl Schunk {
         name: &str,
         content: &[u8],
         cparams: Option<CParams>,
-    ) -> Result<usize, &'static str> {
+    ) -> Result<usize, Error> {
         validate_vlmetalayer_name(name)?;
         let _claim = self.begin_metadata_change()?;
         if self.vlmetalayers.iter().any(|layer| layer.name == name) {
-            return Err("VL-metalayer already exists");
+            return Err(Error::Invalid("VL-metalayer already exists"));
         }
         let encoded = match cparams {
             Some(params) => Some(EncodedVlMetalayer::new(
@@ -387,13 +376,9 @@ impl Schunk {
 
     /// Check that one more VL-metalayer still fits the frame trailer, whose name
     /// index has a 16-bit size, and that its payload can be compressed.
-    fn validate_vlmetalayer_addition(
-        &self,
-        name: &str,
-        content: &[u8],
-    ) -> Result<(), &'static str> {
+    fn validate_vlmetalayer_addition(&self, name: &str, content: &[u8]) -> Result<(), Error> {
         if content.len() > BLOSC2_MAX_BUFFERSIZE as usize {
-            return Err("VL-metalayers too large");
+            return Err(Error::Invalid("VL-metalayers too large"));
         }
         validate_vlmetalayers_encoded_size_parts(
             self.vlmetalayers
@@ -409,7 +394,7 @@ impl Schunk {
         pos: usize,
         content: &[u8],
         encoded: Option<&EncodedVlMetalayer>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         let bounds =
             vlmetalayer_size_bounds(&self.vlmetalayers, &self.vlmetalayer_encoded).enumerate();
         let bounds = bounds.map(|(idx, layer)| match idx == pos {
@@ -432,18 +417,14 @@ impl Schunk {
     }
 
     /// Replace an existing variable-length metalayer payload.
-    pub fn update_vlmetalayer(&mut self, name: &str, content: &[u8]) -> Result<(), &'static str> {
+    pub fn update_vlmetalayer(&mut self, name: &str, content: &[u8]) -> Result<(), Error> {
         self.update_vlmetalayer_inner(name, content, None)
             .map(|_| ())
     }
 
     /// Replace an existing variable-length metalayer payload and return its
     /// frame-order index.
-    pub fn update_vlmetalayer_index(
-        &mut self,
-        name: &str,
-        content: &[u8],
-    ) -> Result<usize, &'static str> {
+    pub fn update_vlmetalayer_index(&mut self, name: &str, content: &[u8]) -> Result<usize, Error> {
         self.update_vlmetalayer_inner(name, content, None)
     }
 
@@ -454,7 +435,7 @@ impl Schunk {
         name: &str,
         content: &[u8],
         cparams: CParams,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         self.update_vlmetalayer_inner(name, content, Some(cparams))
             .map(|_| ())
     }
@@ -464,14 +445,14 @@ impl Schunk {
         name: &str,
         content: &[u8],
         cparams: Option<CParams>,
-    ) -> Result<usize, &'static str> {
+    ) -> Result<usize, Error> {
         validate_vlmetalayer_name(name)?;
         let _claim = self.begin_metadata_change()?;
         let pos = self
             .vlmetalayers
             .iter()
             .position(|layer| layer.name == name)
-            .ok_or("VL-metalayer does not exist")?;
+            .ok_or(Error::NotFound("VL-metalayer does not exist"))?;
         let encoded = match cparams {
             Some(params) => Some(EncodedVlMetalayer::new(
                 content,
@@ -516,7 +497,7 @@ impl Schunk {
 
     /// Remove a variable-length metalayer by name and return its payload,
     /// preserving in-memory state if attached-frame persistence fails.
-    pub fn try_remove_vlmetalayer(&mut self, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
+    pub fn try_remove_vlmetalayer(&mut self, name: &str) -> Result<Option<Vec<u8>>, Error> {
         let _claim = self.begin_metadata_change()?;
         let pos = self
             .vlmetalayers
@@ -557,7 +538,7 @@ impl Schunk {
     pub fn vlmeta_add_c(&mut self, name: &str, content: &[u8]) -> i32 {
         match self.add_vlmetalayer_index_c(name, content, None) {
             Ok(idx) => idx as i32,
-            Err(err) => metalayer_error_code(err),
+            Err(err) => schunk_error_code(err),
         }
     }
 
@@ -566,17 +547,17 @@ impl Schunk {
         name: &str,
         content: &[u8],
         cparams: Option<CParams>,
-    ) -> Result<usize, &'static str> {
+    ) -> Result<usize, Error> {
         validate_vlmetalayer_name(name)?;
         let _claim = self.begin_metadata_change()?;
         if content.len() > BLOSC2_MAX_BUFFERSIZE as usize {
-            return Err("VL-metalayer content too large");
+            return Err(Error::Invalid("VL-metalayer content too large"));
         }
         if self.vlmetalayers.iter().any(|layer| layer.name == name) {
-            return Err("VL-metalayer already exists");
+            return Err(Error::Invalid("VL-metalayer already exists"));
         }
         if self.vlmetalayers.len() >= BLOSC2_MAX_VLMETALAYERS {
-            return Err("Too many VL-metalayers");
+            return Err(Error::Invalid("Too many VL-metalayers"));
         }
         let encoded = match cparams {
             Some(params) => Some(EncodedVlMetalayer::new(
@@ -603,7 +584,7 @@ impl Schunk {
     pub fn vlmeta_update_c(&mut self, name: &str, content: &[u8]) -> i32 {
         match self.update_vlmetalayer_index_c(name, content, None) {
             Ok(idx) => idx as i32,
-            Err(err) => metalayer_error_code(err),
+            Err(err) => schunk_error_code(err),
         }
     }
 
@@ -612,17 +593,17 @@ impl Schunk {
         name: &str,
         content: &[u8],
         cparams: Option<CParams>,
-    ) -> Result<usize, &'static str> {
+    ) -> Result<usize, Error> {
         validate_vlmetalayer_name(name)?;
         let _claim = self.begin_metadata_change()?;
         if content.len() > BLOSC2_MAX_BUFFERSIZE as usize {
-            return Err("VL-metalayer content too large");
+            return Err(Error::Invalid("VL-metalayer content too large"));
         }
         let pos = self
             .vlmetalayers
             .iter()
             .position(|layer| layer.name == name)
-            .ok_or("VL-metalayer does not exist")?;
+            .ok_or(Error::NotFound("VL-metalayer does not exist"))?;
         let encoded = match cparams {
             Some(params) => Some(EncodedVlMetalayer::new(
                 content,
@@ -659,7 +640,7 @@ impl Schunk {
     }
 
     /// Copy the VL-metalayers to a new schunk in memory, which is useless after an error.
-    pub(crate) fn copy_vlmetalayers_to(&self, dst: &mut Schunk) -> Result<(), &'static str> {
+    pub(crate) fn copy_vlmetalayers_to(&self, dst: &mut Schunk) -> Result<(), Error> {
         for (idx, layer) in self.vlmetalayers.iter().enumerate() {
             let encoded = match self.encoded_vlmetalayer(idx) {
                 Some(encoded) => encoded.clone(),
@@ -669,7 +650,7 @@ impl Schunk {
                         .iter()
                         .any(|other| other.name == layer.name)
                     {
-                        return Err("VL-metalayer already exists");
+                        return Err(Error::Invalid("VL-metalayer already exists"));
                     }
                     let bytes = compress_vlmetalayer_content(&layer.content)?;
                     EncodedVlMetalayer::new(&layer.content, bytes)
@@ -679,7 +660,7 @@ impl Schunk {
             dst.vlmetalayer_encoded.push(Some(encoded));
         }
         if dst.vlmetalayers.len() > BLOSC2_MAX_VLMETALAYERS {
-            return Err("Too many VL-metalayers");
+            return Err(Error::Invalid("Too many VL-metalayers"));
         }
         // This looks at the content of all layers, so only do it once.
         validate_vlmetalayers_encoded_size_parts(vlmetalayer_encoded_sizes(
@@ -737,7 +718,7 @@ pub(super) fn validate_info(info: &FrameInfo<'_>) -> std::io::Result<()> {
     let (layers, encoded) = (info.vlmetalayers, info.vlmetalayer_encoded);
     let fixed = info.metalayers.iter();
     let result = match layers.len() > BLOSC2_MAX_VLMETALAYERS {
-        true => Err("Too many VL-metalayers"),
+        true => Err(Error::Invalid("Too many VL-metalayers")),
         false => validate_metalayers_encoded_size(
             fixed.map(|layer| (layer.name.as_str(), layer.content.as_slice())),
         )
@@ -755,35 +736,35 @@ pub(super) fn validate_info(info: &FrameInfo<'_>) -> std::io::Result<()> {
 }
 
 /// Check that a metalayer name fits in the on-disk format.
-pub(super) fn validate_metalayer_name(name: &str) -> Result<(), &'static str> {
+pub(super) fn validate_metalayer_name(name: &str) -> Result<(), Error> {
     if name.len() > 31 {
-        return Err("Metalayer name too large");
+        return Err(Error::Invalid("Metalayer name too large"));
     }
     if name.as_bytes().contains(&0) {
-        return Err("Metalayer name contains embedded NUL");
+        return Err(Error::Invalid("Metalayer name contains embedded NUL"));
     }
     Ok(())
 }
 
 /// Check that a VL-metalayer name fits in the on-disk format.
-pub(super) fn validate_vlmetalayer_name(name: &str) -> Result<(), &'static str> {
+pub(super) fn validate_vlmetalayer_name(name: &str) -> Result<(), Error> {
     if name.len() > 31 {
-        return Err("VL-metalayer name too large");
+        return Err(Error::Invalid("VL-metalayer name too large"));
     }
     if name.as_bytes().contains(&0) {
-        return Err("VL-metalayer name contains embedded NUL");
+        return Err(Error::Invalid("VL-metalayer name contains embedded NUL"));
     }
     Ok(())
 }
 
-pub(super) fn compress_vlmetalayer_content(content: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub(super) fn compress_vlmetalayer_content(content: &[u8]) -> Result<Vec<u8>, Error> {
     compress_vlmetalayer_content_with_cparams(content, &CParams::default())
 }
 
 fn compress_vlmetalayer_content_with_cparams(
     content: &[u8],
     cparams: &CParams,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, Error> {
     let mut cparams = cparams.clone();
     // That is for the data of chunks. Callers often pass the parameters of the schunk.
     cparams.prefilter = None;
@@ -796,14 +777,14 @@ fn compress_vlmetalayer_content_with_cparams(
         cparams.typesize = 1;
     }
     // Opening a frame decodes them with the default `DParams`.
-    compress::compress_schunk_chunk(content, &cparams, 0)
+    Ok(compress::compress_schunk_chunk(content, &cparams, 0)?)
 }
 
 /// Reject VL-metalayer sets whose msgpack-encoded trailer would overflow the
 /// signed 32-bit size fields used by the frame format.
 pub(super) fn validate_vlmetalayers_encoded_size_parts<'a>(
     layers: impl Iterator<Item = (&'a str, usize)>,
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     let mut index_len = 3usize + 3; // uint16 size + map16 count
     let mut values_len = 3usize; // array16 count
     for (name, compressed_len) in layers {
@@ -811,21 +792,21 @@ pub(super) fn validate_vlmetalayers_encoded_size_parts<'a>(
         index_len = index_len
             .checked_add(encoded_str_len(name))
             .and_then(|len| len.checked_add(5))
-            .ok_or("VL-metalayers too large")?;
+            .ok_or(Error::Invalid("VL-metalayers too large"))?;
         values_len = values_len
             .checked_add(5)
             .and_then(|len| len.checked_add(compressed_len))
-            .ok_or("VL-metalayers too large")?;
+            .ok_or(Error::Invalid("VL-metalayers too large"))?;
     }
     if index_len > u16::MAX as usize {
-        return Err("VL-metalayer index too large");
+        return Err(Error::Frame("VL-metalayer index too large"));
     }
     if index_len
         .checked_add(values_len)
         .and_then(|len| len.checked_add(23))
         .is_none_or(|len| len > i32::MAX as usize)
     {
-        return Err("VL-metalayers too large");
+        return Err(Error::Invalid("VL-metalayers too large"));
     }
     Ok(())
 }
@@ -845,7 +826,7 @@ fn encoded_str_len(name: &str) -> usize {
 /// signed 32-bit size fields used by the frame format.
 pub(super) fn validate_metalayers_encoded_size<'a>(
     layers: impl Iterator<Item = (&'a str, &'a [u8])>,
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     let mut index_len = 1usize + 1 + 2 + 3; // array3 + uint16 size + map16 count
     let mut values_len = 3usize; // array16 count
     let mut count = 0usize;
@@ -853,26 +834,26 @@ pub(super) fn validate_metalayers_encoded_size<'a>(
         validate_metalayer_name(name)?;
         count += 1;
         if count > BLOSC2_MAX_METALAYERS {
-            return Err("Too many metalayers");
+            return Err(Error::Invalid("Too many metalayers"));
         }
         index_len = index_len
             .checked_add(encoded_str_len(name))
             .and_then(|len| len.checked_add(5))
-            .ok_or("Metalayers too large")?;
+            .ok_or(Error::Invalid("Metalayers too large"))?;
         values_len = values_len
             .checked_add(5)
             .and_then(|len| len.checked_add(content.len()))
-            .ok_or("Metalayers too large")?;
+            .ok_or(Error::Invalid("Metalayers too large"))?;
     }
     if index_len > u16::MAX as usize {
-        return Err("Metalayers too large");
+        return Err(Error::Invalid("Metalayers too large"));
     }
     if index_len
         .checked_add(values_len)
         .and_then(|len| len.checked_add(frame::FRAME_HEADER_MIN_LEN))
         .is_none_or(|len| len > i32::MAX as usize)
     {
-        return Err("Metalayers too large");
+        return Err(Error::Invalid("Metalayers too large"));
     }
     Ok(())
 }
@@ -988,7 +969,7 @@ mod tests {
         );
         assert_eq!(
             schunk.add_metalayer_index_c(&long_name, b"x"),
-            Err("Metalayer name too large")
+            Err(Error::Invalid("Metalayer name too large"))
         );
         assert_eq!(
             blosc2_meta_exists(&schunk, &long_name),
@@ -1005,7 +986,7 @@ mod tests {
         );
         assert_eq!(
             vl_schunk.add_vlmetalayer_index_c(&long_name, b"vl", None),
-            Err("VL-metalayer name too large")
+            Err(Error::Invalid("VL-metalayer name too large"))
         );
         assert_eq!(
             blosc2_vlmeta_exists(&vl_schunk, &long_name),
@@ -1020,7 +1001,7 @@ mod tests {
         }
         assert_eq!(
             full_fixed.add_metalayer_index_c(&long_name, b"x"),
-            Err("Metalayer name too large")
+            Err(Error::Invalid("Metalayer name too large"))
         );
 
         let mut full_vl = Schunk::new(CParams::default(), DParams::default());
@@ -1033,7 +1014,7 @@ mod tests {
         full_vl.vlmetalayer_encoded = vec![None; BLOSC2_MAX_VLMETALAYERS];
         assert_eq!(
             full_vl.add_vlmetalayer_index_c(&long_name, b"vl", None),
-            Err("VL-metalayer name too large")
+            Err(Error::Invalid("VL-metalayer name too large"))
         );
     }
 
@@ -1048,7 +1029,7 @@ mod tests {
         assert!(schunk.add_metalayer(&large_name, b"data").is_err());
         assert_eq!(
             schunk.add_metalayer("nul\0name", b"data"),
-            Err("Metalayer name contains embedded NUL")
+            Err(Error::Invalid("Metalayer name contains embedded NUL"))
         );
         assert_eq!(
             blosc2_meta_add(&mut schunk, "nul\0name", b"data"),
@@ -1095,11 +1076,11 @@ mod tests {
         );
         assert_eq!(
             schunk.update_metalayer("fixed", b"abcd"),
-            Err("Metalayer does not exist")
+            Err(Error::NotFound("Metalayer does not exist"))
         );
         assert_eq!(
             schunk.add_vlmetalayer("nul\0vl", b"data"),
-            Err("VL-metalayer name contains embedded NUL")
+            Err(Error::Invalid("VL-metalayer name contains embedded NUL"))
         );
         assert_eq!(
             blosc2_vlmeta_add(&mut schunk, "nul\0vl", b"data", None),
@@ -1146,12 +1127,12 @@ mod tests {
 
         assert!(schunk.try_remove_metalayer("fixed").is_err());
         assert_eq!(schunk.metalayer("fixed"), Some(&b"old"[..]));
-        assert_eq!(schunk.meta_delete_c("fixed"), BLOSC2_ERROR_FAILURE);
+        assert_eq!(schunk.meta_delete_c("fixed"), BLOSC2_ERROR_FILE_OPEN);
         assert_eq!(schunk.metalayer("fixed"), Some(&b"old"[..]));
 
         assert!(schunk.try_remove_vlmetalayer("vl").is_err());
         assert_eq!(schunk.vlmetalayer("vl"), Some(&b"old-vl"[..]));
-        assert_eq!(schunk.vlmeta_delete_c("vl"), BLOSC2_ERROR_FAILURE);
+        assert_eq!(schunk.vlmeta_delete_c("vl"), BLOSC2_ERROR_FILE_OPEN);
         assert_eq!(schunk.vlmetalayer("vl"), Some(&b"old-vl"[..]));
     }
 

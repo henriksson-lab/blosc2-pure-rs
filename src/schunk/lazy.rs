@@ -36,7 +36,7 @@ impl<'a> LazyReader<'a> {
         idx: usize,
         mask_of: Option<&MaskOf<'_>>,
         reads: &dyn Reads,
-    ) -> Result<StoredChunk<Vec<u8>>, String> {
+    ) -> Result<StoredChunk<Vec<u8>>, Error> {
         let mask_of = mask_of.filter(|_| !self.needs_all);
         self.now
             .read_blocks(idx, Vec::new(), &self.file, mask_of, reads)
@@ -50,13 +50,13 @@ impl<'a> LazyReader<'a> {
         idx: usize,
         chunk: &StoredChunk<Vec<u8>>,
         mask_of: Option<&MaskOf<'_>>,
-    ) -> Result<ChunkBlocks, String> {
+    ) -> Result<ChunkBlocks, Error> {
         let idx = idx as i64;
         let chunk = match chunk {
             StoredChunk::Part(part) => {
                 self.schunk
                     .set_lazy_dparams_for_chunk(dparams, idx, part.head());
-                return part.decompress(dparams).map_err(str::to_string);
+                return Ok(part.decompress(dparams)?);
             }
             StoredChunk::Whole(chunk) => chunk,
         };
@@ -68,7 +68,7 @@ impl<'a> LazyReader<'a> {
         dparams.block_maskout = mask_of.and_then(|mask_of| mask_of(chunk));
         let result = compress::decompress_unmasked_blocks(chunk, dparams);
         dparams.block_maskout = None;
-        result.map_err(str::to_string)
+        Ok(result?)
     }
 }
 
@@ -164,7 +164,7 @@ impl LazyChunksOnUse {
         idx: usize,
         chunk: &mut LazyChunkRef,
         file: &File,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let (start, data_end, limit) = match self.data {
             Some((data_start, data_end)) => {
                 let offset = self.offsets[idx];
@@ -180,7 +180,7 @@ impl LazyChunksOnUse {
             None => {
                 let file_len = file
                     .metadata()
-                    .map_err(|e| format!("Failed to stat sparse frame chunk: {e}"))?
+                    .map_err(Error::io("Failed to stat sparse frame chunk"))?
                     .len();
                 (0, file_len, file_len)
             }
@@ -188,12 +188,12 @@ impl LazyChunksOnUse {
         let cbytes = frame::check_regular_chunk_at(file, start, data_end, chunk.nbytes)?;
         if cbytes as u64 > data_end - start {
             return Err(match self.data {
-                Some(_) => "Invalid frame: chunk extends past data section".into(),
-                None => "Invalid frame: sparse chunk size mismatch".into(),
+                Some(_) => Error::Frame("chunk extends past data section"),
+                None => Error::Frame("sparse chunk size mismatch"),
             });
         }
         if cbytes as u64 > limit - start {
-            return Err("Invalid frame: chunk offsets partially overlap".into());
+            return Err(Error::Frame("chunk offsets partially overlap"));
         }
         chunk.cbytes = cbytes;
         self.cbytes[idx].store(cbytes as u32, Ordering::Relaxed);
@@ -201,8 +201,8 @@ impl LazyChunksOnUse {
     }
 }
 
-pub(super) const UNKNOWN_CHUNK_SIZE: &str =
-    "Invalid frame: C did not store the size of this special chunk, so it cannot be read";
+pub(super) const UNKNOWN_CHUNK_SIZE: Error =
+    Error::Frame("C did not store the size of this special chunk, so it cannot be read");
 
 /// A file-backed super-chunk that loads compressed chunks on demand.
 ///
@@ -277,19 +277,17 @@ pub struct LazySchunk {
 /// points back into the frame.
 pub trait SchunkLazyChunkAccessor {
     /// Return `(chunk, needs_free)`, following the C accessor's ownership flag.
-    fn lazychunk_for_c(&self, nchunk: i64) -> Result<(Vec<u8>, bool), String>;
+    fn lazychunk_for_c(&self, nchunk: i64) -> Result<(Vec<u8>, bool), Error>;
 }
 
 impl SchunkLazyChunkAccessor for Schunk {
-    fn lazychunk_for_c(&self, nchunk: i64) -> Result<(Vec<u8>, bool), String> {
-        self.chunk(nchunk)
-            .map(|chunk| (chunk.into_vec(), false))
-            .map_err(str::to_string)
+    fn lazychunk_for_c(&self, nchunk: i64) -> Result<(Vec<u8>, bool), Error> {
+        self.chunk(nchunk).map(|chunk| (chunk.into_vec(), false))
     }
 }
 
 impl SchunkLazyChunkAccessor for LazySchunk {
-    fn lazychunk_for_c(&self, nchunk: i64) -> Result<(Vec<u8>, bool), String> {
+    fn lazychunk_for_c(&self, nchunk: i64) -> Result<(Vec<u8>, bool), Error> {
         self.lazy_chunk(nchunk).map(|chunk| (chunk, true))
     }
 }
@@ -323,7 +321,7 @@ impl LazySchunk {
                                 .and_then(|()| chunks.check(idx, &mut chunk, file))
                                 .and_then(|()| match self.is_intact(file) {
                                     true => Ok(()),
-                                    false => Err(FRAME_REWRITTEN.into()),
+                                    false => Err(FRAME_REWRITTEN),
                                 }),
                             None => self
                                 .open_chunk_file(&chunk)
@@ -337,7 +335,7 @@ impl LazySchunk {
     }
 
     /// Look at the header of a chunk in `file`, unless that was done before.
-    fn check_chunk(&self, idx: usize, chunk: &mut LazyChunkRef, file: &File) -> Result<(), String> {
+    fn check_chunk(&self, idx: usize, chunk: &mut LazyChunkRef, file: &File) -> Result<(), Error> {
         match &self.chunks {
             LazyChunks::OnUse(chunks) if chunk.cbytes == 0 => chunks.check(idx, chunk, file),
             _ => Ok(()),
@@ -345,17 +343,18 @@ impl LazySchunk {
     }
 
     /// Decompress a chunk by index, reading only that compressed chunk from the frame file.
-    pub fn decompress_chunk(&self, nchunk: i64) -> Result<Vec<u8>, String> {
+    pub fn decompress_chunk(&self, nchunk: i64) -> Result<Vec<u8>, Error> {
         let now = self.present()?;
         let reader = LazyReader::new(self, &now);
-        let nchunk = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
+        let nchunk =
+            usize::try_from(nchunk).map_err(|_| Error::OutOfRange("Chunk index out of range"))?;
         let chunk = reader.fetch(nchunk, None, &OneByOne)?;
         let data = reader.decode(&mut self.lazy_dparams(&now), nchunk, &chunk, None)?;
         Ok(data.into_vec())
     }
 
     /// Return a compressed chunk by index, reading only that chunk from disk.
-    pub fn compressed_chunk_bytes(&self, nchunk: i64) -> Result<Vec<u8>, String> {
+    pub fn compressed_chunk_bytes(&self, nchunk: i64) -> Result<Vec<u8>, Error> {
         self.present()?
             .read_chunk_bytes(nchunk, Vec::new(), &OnceLock::new())
     }
@@ -365,7 +364,7 @@ impl LazySchunk {
         &self,
         nchunk: i64,
         chunk: &'a mut Vec<u8>,
-    ) -> Result<&'a [u8], String> {
+    ) -> Result<&'a [u8], Error> {
         self.compressed_chunk_bytes_into_with_file(nchunk, chunk, None)
     }
 
@@ -373,13 +372,13 @@ impl LazySchunk {
     ///
     /// Sparse frames store each materialized chunk in a separate file, so they
     /// intentionally keep using per-chunk opens and return `None`.
-    pub fn open_reusable_frame_file(&self) -> Result<Option<File>, String> {
+    pub fn open_reusable_frame_file(&self) -> Result<Option<File>, Error> {
         if self.sframe {
             return Ok(None);
         }
         open_frame_file(&self.path)
             .map(Some)
-            .map_err(|e| format!("Failed to open frame file: {e}"))
+            .map_err(Error::io("Failed to open frame file"))
     }
 
     /// Read a compressed chunk using a caller-owned frame file when possible.
@@ -388,7 +387,7 @@ impl LazySchunk {
         nchunk: i64,
         chunk: &'a mut Vec<u8>,
         frame_file: Option<&mut File>,
-    ) -> Result<&'a [u8], String> {
+    ) -> Result<&'a [u8], Error> {
         let now = self.present()?;
         // When this follows a frame, the file may be an old one.
         let is_followed = !std::ptr::eq(&*now, self);
@@ -401,29 +400,29 @@ impl LazySchunk {
         Ok(chunk)
     }
 
-    pub fn lazy_chunk(&self, nchunk: i64) -> Result<Vec<u8>, String> {
+    pub fn lazy_chunk(&self, nchunk: i64) -> Result<Vec<u8>, Error> {
         self.present()?.read_lazy_chunk(nchunk)
     }
 
     /// Decompress one VL-block from a chunk in this file-backed super-chunk.
-    pub fn decompress_vlblock(&self, nchunk: i64, nblock: usize) -> Result<Vec<u8>, String> {
+    pub fn decompress_vlblock(&self, nchunk: i64, nblock: usize) -> Result<Vec<u8>, Error> {
         let now = self.present()?;
         let chunk = now.read_chunk_bytes(nchunk, Vec::new(), &OnceLock::new())?;
-        if !ChunkHeader::read(&chunk)
-            .map_err(|err| err.to_string())?
-            .vl_blocks()
-        {
-            return Err("Schunk does not contain VL-block chunks".into());
+        if !ChunkHeader::read(&chunk)?.vl_blocks() {
+            return Err(Error::NotAllowed("Schunk does not contain VL-block chunks"));
         }
         let mut dparams = self.lazy_dparams(&now);
         self.set_lazy_dparams_for_chunk(&mut dparams, nchunk, &chunk);
-        compress::decompress_vl_block_with_dparams(&chunk, nblock, &dparams).map_err(str::to_string)
+        Ok(compress::decompress_vl_block_with_dparams(
+            &chunk, nblock, &dparams,
+        )?)
     }
 
     /// Return decompressed bytes spanning the whole super-chunk.
-    pub fn decompress_all(&self) -> Result<Vec<u8>, String> {
+    pub fn decompress_all(&self) -> Result<Vec<u8>, Error> {
         let now = self.present()?;
-        let capacity = usize::try_from(now.nbytes).map_err(|_| "Invalid schunk nbytes")?;
+        let capacity =
+            usize::try_from(now.nbytes).map_err(|_| Error::Invalid("Invalid schunk nbytes"))?;
         let mut out = output_with_capacity(capacity)?;
         let mut dparams = self.lazy_dparams(&now);
         let reader = LazyReader::new(self, &now);
@@ -433,7 +432,7 @@ impl LazySchunk {
             |idx, chunk| {
                 let data = reader.decode(&mut dparams, idx, &chunk, None)?;
                 out.extend(data.into_vec());
-                Ok::<_, String>(())
+                Ok::<_, Error>(())
             },
         )?;
         Ok(out)
@@ -447,9 +446,9 @@ impl LazySchunk {
     }
 
     /// Read a byte slice by loading only the compressed chunks touched by the range.
-    pub fn get_slice(&self, start: usize, len: usize) -> Result<Vec<u8>, String> {
+    pub fn get_slice(&self, start: usize, len: usize) -> Result<Vec<u8>, Error> {
         let now = self.present()?;
-        let end = checked_slice_end(start, len, now.nbytes).map_err(str::to_string)?;
+        let end = checked_slice_end(start, len, now.nbytes)?;
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -463,15 +462,18 @@ impl LazySchunk {
         let mut parts = Vec::new();
         let (first, mut chunk_start) = now.chunk_before(start);
         for idx in first..now.chunks.len() {
-            let chunk_ref = now.chunks.get(idx).ok_or("Chunk index out of range")?;
+            let chunk_ref = now
+                .chunks
+                .get(idx)
+                .ok_or(Error::OutOfRange("Chunk index out of range"))?;
             if chunk_ref.unknown_size {
                 // Where the following chunks start is unknown too.
-                return Err(UNKNOWN_CHUNK_SIZE.into());
+                return Err(UNKNOWN_CHUNK_SIZE);
             }
             let nbytes = chunk_ref.nbytes;
             let chunk_end = chunk_start
                 .checked_add(nbytes)
-                .ok_or_else(|| "Slice offset overflow".to_string())?;
+                .ok_or(Error::OutOfRange("Slice offset overflow"))?;
             if chunk_end > start && chunk_start < end {
                 let range = start.saturating_sub(chunk_start)..end.min(chunk_end) - chunk_start;
                 parts.push(Part { idx, nbytes, range });
@@ -498,7 +500,7 @@ impl LazySchunk {
                 let mask_of = |chunk: &[u8]| blocks_outside(chunk, range.clone());
                 let data = reader.decode(&mut dparams, *idx, &chunk, Some(&mask_of))?;
                 if data.len() != *nbytes {
-                    return Err("Lazy chunk uncompressed size mismatch".to_string());
+                    return Err(Error::Chunk("Lazy chunk uncompressed size mismatch"));
                 }
                 out.extend_from_slice(data.get(range.clone())?);
                 Ok(())
@@ -508,24 +510,26 @@ impl LazySchunk {
     }
 
     /// Read an item slice `[start, stop)` using `self.cparams.typesize`.
-    pub fn get_slice_items(&self, start: usize, stop: usize) -> Result<Vec<u8>, String> {
+    pub fn get_slice_items(&self, start: usize, stop: usize) -> Result<Vec<u8>, Error> {
         let (byte_start, byte_len) =
-            item_slice_to_byte_range(start, stop, self.cparams.typesize as usize)
-                .map_err(str::to_string)?;
+            item_slice_to_byte_range(start, stop, self.cparams.typesize as usize)?;
         self.get_slice(byte_start, byte_len)
     }
 
     /// Read single items like [`Schunk::get_sparse_items`], loading only the chunks with them.
-    pub fn get_sparse_items(&self, coords: &[i64]) -> Result<Vec<u8>, String> {
+    pub fn get_sparse_items(&self, coords: &[i64]) -> Result<Vec<u8>, Error> {
         let now = self.present()?;
         let items = SparseItems::new(coords, self.cparams.typesize)?;
         let (skipped, skipped_nbytes) =
             now.chunk_before(items.items.first().map_or(0, |&(pos, _)| pos));
         // The skipped chunks have no items, so they can count as a single one.
         let sizes = (skipped..now.chunks.len()).map(|idx| {
-            let chunk_ref = now.chunks.get(idx).ok_or("Chunk index out of range")?;
+            let chunk_ref = now
+                .chunks
+                .get(idx)
+                .ok_or(Error::OutOfRange("Chunk index out of range"))?;
             if chunk_ref.unknown_size {
-                return Err(UNKNOWN_CHUNK_SIZE.to_string());
+                return Err(UNKNOWN_CHUNK_SIZE);
             }
             Ok(chunk_ref.nbytes)
         });
@@ -548,7 +552,7 @@ impl LazySchunk {
                 let mask_of = |chunk: &[u8]| items.maskout(place, chunk);
                 let data = reader.decode(&mut dparams, idx_of(place), &chunk, Some(&mask_of))?;
                 items.place(place, &items.copy(place, &data)?, &mut out);
-                Ok::<_, String>(())
+                Ok::<_, Error>(())
             },
         )?;
         Ok(out)
@@ -559,22 +563,25 @@ impl LazySchunk {
         &self,
         start: usize,
         len: usize,
-    ) -> Result<std::ops::Range<usize>, String> {
+    ) -> Result<std::ops::Range<usize>, Error> {
         let now = self.present()?;
-        let end = checked_slice_end(start, len, now.nbytes).map_err(str::to_string)?;
+        let end = checked_slice_end(start, len, now.nbytes)?;
         if len == 0 {
             let mut offset = 0usize;
             for idx in 0..now.chunks.len() {
-                let chunk_ref = now.chunks.get(idx).ok_or("Chunk index out of range")?;
+                let chunk_ref = now
+                    .chunks
+                    .get(idx)
+                    .ok_or(Error::OutOfRange("Chunk index out of range"))?;
                 if start <= offset {
                     return Ok(idx..idx);
                 }
                 if chunk_ref.unknown_size {
-                    return Err(UNKNOWN_CHUNK_SIZE.into());
+                    return Err(UNKNOWN_CHUNK_SIZE);
                 }
                 offset = offset
                     .checked_add(chunk_ref.nbytes)
-                    .ok_or_else(|| "Slice offset overflow".to_string())?;
+                    .ok_or(Error::OutOfRange("Slice offset overflow"))?;
             }
             return Ok(now.chunks.len()..now.chunks.len());
         }
@@ -583,14 +590,17 @@ impl LazySchunk {
         let mut last = None;
         let (skipped, mut chunk_start) = now.chunk_before(start);
         for idx in skipped..now.chunks.len() {
-            let chunk_ref = now.chunks.get(idx).ok_or("Chunk index out of range")?;
+            let chunk_ref = now
+                .chunks
+                .get(idx)
+                .ok_or(Error::OutOfRange("Chunk index out of range"))?;
             if chunk_ref.unknown_size {
                 // Where the following chunks start is unknown too.
-                return Err(UNKNOWN_CHUNK_SIZE.into());
+                return Err(UNKNOWN_CHUNK_SIZE);
             }
             let chunk_end = chunk_start
                 .checked_add(chunk_ref.nbytes)
-                .ok_or_else(|| "Slice offset overflow".to_string())?;
+                .ok_or(Error::OutOfRange("Slice offset overflow"))?;
             if chunk_end > start && chunk_start < end {
                 first.get_or_insert(idx);
                 last = Some(idx + 1);
@@ -606,10 +616,10 @@ impl LazySchunk {
 
     /// Open the file that holds a chunk, provided that the frame is still the one
     /// that was opened. The file stays as it is even if the frame is replaced then.
-    fn open_chunk_file(&self, chunk_ref: &LazyChunkRef) -> Result<File, String> {
+    fn open_chunk_file(&self, chunk_ref: &LazyChunkRef) -> Result<File, Error> {
         if !self.sframe {
-            let file = open_frame_file(&self.path)
-                .map_err(|e| format!("Failed to open frame file: {e}"))?;
+            let file =
+                open_frame_file(&self.path).map_err(Error::io("Failed to open frame file"))?;
             self.check_frame_file(&file)?;
             return Ok(file);
         }
@@ -620,7 +630,7 @@ impl LazySchunk {
         match std::fs::metadata(&self.path) {
             Ok(dir) => self.version.check(&dir)?,
             Err(err) if is_sframe_being_replaced(&self.path, &err) => {
-                return Err(FRAME_REWRITTEN.into());
+                return Err(FRAME_REWRITTEN);
             }
             Err(_) => {}
         }
@@ -631,10 +641,10 @@ impl LazySchunk {
                 .sframe_index
                 .is_some_and(|index| !index.is_at(&index_path))
             {
-                return Err(FRAME_REWRITTEN.into());
+                return Err(FRAME_REWRITTEN);
             }
         }
-        let (file, _) = file.map_err(|e| format!("Failed to open sparse frame chunk: {e}"))?;
+        let (file, _) = file.map_err(Error::io("Failed to open sparse frame chunk"))?;
         // C can use the ID of a removed chunk again. Then the file is newer than the index that
         // was read here, unless the clock stood still in between.
         if let Some(index) = &self.sframe_index {
@@ -646,16 +656,16 @@ impl LazySchunk {
                 index.is_index_of(&path, now.and_then(|now| FileIdentity::of(&now)), modified)
             };
             if modified.is_none_or(|time| time > index.file.modified()) && !is_own() {
-                return Err(FRAME_REWRITTEN.into());
+                return Err(FRAME_REWRITTEN);
             }
         }
         Ok(file)
     }
 
-    pub(super) fn check_frame_file(&self, file: &File) -> Result<(), String> {
+    pub(super) fn check_frame_file(&self, file: &File) -> Result<(), Error> {
         let metadata = file
             .metadata()
-            .map_err(|e| format!("Failed to stat frame file: {e}"))?;
+            .map_err(Error::io("Failed to stat frame file"))?;
         self.version.check(&metadata)
     }
 
@@ -666,16 +676,21 @@ impl LazySchunk {
         nchunk: i64,
         buf: Vec<u8>,
         file: &OnceLock<File>,
-    ) -> Result<Vec<u8>, String> {
-        let idx = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
+    ) -> Result<Vec<u8>, Error> {
+        let idx =
+            usize::try_from(nchunk).map_err(|_| Error::OutOfRange("Chunk index out of range"))?;
         self.read_blocks(idx, buf, file, None, &OneByOne)
             .map(StoredChunk::whole)
     }
 
     /// The same with a file from the user.
-    fn read_chunk_from(&self, nchunk: i64, buf: Vec<u8>, file: &File) -> Result<Vec<u8>, String> {
-        let idx = usize::try_from(nchunk).map_err(|_| "Chunk index out of range")?;
-        let chunk = self.chunks.get(idx).ok_or("Chunk index out of range")?;
+    fn read_chunk_from(&self, nchunk: i64, buf: Vec<u8>, file: &File) -> Result<Vec<u8>, Error> {
+        let idx =
+            usize::try_from(nchunk).map_err(|_| Error::OutOfRange("Chunk index out of range"))?;
+        let chunk = self
+            .chunks
+            .get(idx)
+            .ok_or(Error::OutOfRange("Chunk index out of range"))?;
         if self.sframe || chunk.special.is_some() {
             return self.read_chunk_bytes(nchunk, buf, &OnceLock::new());
         }
@@ -691,10 +706,13 @@ impl LazySchunk {
         file: &OnceLock<File>,
         mask_of: Option<&MaskOf<'_>>,
         reads: &dyn Reads,
-    ) -> Result<StoredChunk<Vec<u8>>, String> {
-        let chunk_ref = self.chunks.get(idx).ok_or("Chunk index out of range")?;
+    ) -> Result<StoredChunk<Vec<u8>>, Error> {
+        let chunk_ref = self
+            .chunks
+            .get(idx)
+            .ok_or(Error::OutOfRange("Chunk index out of range"))?;
         if chunk_ref.unknown_size {
-            return Err(UNKNOWN_CHUNK_SIZE.into());
+            return Err(UNKNOWN_CHUNK_SIZE);
         }
         if let Some(special) = chunk_ref.special {
             let cparams = self.special_chunk_cparams();
@@ -723,7 +741,7 @@ impl LazySchunk {
         file: &File,
         mask_of: Option<&MaskOf<'_>>,
         reads: &dyn Reads,
-    ) -> Result<StoredChunk<Vec<u8>>, String> {
+    ) -> Result<StoredChunk<Vec<u8>>, Error> {
         if !self.sframe {
             self.check_frame_file(file)?;
         }
@@ -746,10 +764,13 @@ impl LazySchunk {
         file: &File,
         mask_of: Option<&MaskOf<'_>>,
         reads: &dyn Reads,
-    ) -> Result<StoredChunk<Vec<u8>>, String> {
-        let mut chunk_ref = self.chunks.get(idx).ok_or("Chunk index out of range")?;
+    ) -> Result<StoredChunk<Vec<u8>>, Error> {
+        let mut chunk_ref = self
+            .chunks
+            .get(idx)
+            .ok_or(Error::OutOfRange("Chunk index out of range"))?;
         self.check_chunk(idx, &mut chunk_ref, file)?;
-        let read_failed = |err| format!("Failed to read chunk: {err}");
+        let read_failed = Error::io("Failed to read chunk");
         let start = if self.sframe { 0 } else { chunk_ref.offset };
         let nblocks = chunk_ref.nbytes / self.cparams.blocksize.max(1) as usize + 1;
         let first = match mask_of {
@@ -760,19 +781,18 @@ impl LazySchunk {
         head.resize(first.min(chunk_ref.cbytes), 0);
         reads
             .read(vec![(start, &mut head)], &read_at)
-            .map_err(read_failed)?;
-        let header = ChunkHeader::read(&head)
-            .map_err(|_| "Invalid frame: invalid chunk header".to_string())?;
+            .map_err(&read_failed)?;
+        let header = ChunkHeader::read(&head).map_err(|_| Error::Frame("invalid chunk header"))?;
         if header.cbytes as usize != chunk_ref.cbytes {
-            return Err("Invalid frame: chunk size mismatch".into());
+            return Err(Error::Frame("chunk size mismatch"));
         }
         let chunk = compress::read_chunk(head, &header, mask_of, |pieces| {
             let pieces = pieces.into_iter();
             let pieces = pieces.map(|(at, buf)| (start + at as u64, buf)).collect();
-            reads.read(pieces, &read_at).map_err(read_failed)
+            reads.read(pieces, &read_at).map_err(&read_failed)
         })?;
         if let StoredChunk::Whole(chunk) = &chunk {
-            compress::validate_chunk(chunk).map_err(|err| format!("Invalid frame: {err}"))?;
+            compress::validate_chunk(chunk).map_err(Error::in_frame)?;
         }
         Ok(chunk)
     }
@@ -787,16 +807,16 @@ impl LazySchunk {
         }
     }
 
-    fn read_lazy_chunk(&self, nchunk: i64) -> Result<Vec<u8>, String> {
+    fn read_lazy_chunk(&self, nchunk: i64) -> Result<Vec<u8>, Error> {
         if nchunk < 0 {
-            return Err("Chunk index out of range".into());
+            return Err(Error::OutOfRange("Chunk index out of range"));
         }
         let chunk_ref = self
             .chunks
             .get(nchunk as usize)
-            .ok_or_else(|| "Chunk index out of range".to_string())?;
+            .ok_or(Error::OutOfRange("Chunk index out of range"))?;
         if chunk_ref.unknown_size {
-            return Err(UNKNOWN_CHUNK_SIZE.into());
+            return Err(UNKNOWN_CHUNK_SIZE);
         }
         if let Some(special) = chunk_ref.special {
             let cparams = self.special_chunk_cparams();
@@ -813,11 +833,11 @@ impl LazySchunk {
     }
 
     /// The part of [`Self::read_lazy_chunk`] for chunks that are stored.
-    fn read_lazy_chunk_from(&self, nchunk: i64, file: &File) -> Result<Vec<u8>, String> {
+    fn read_lazy_chunk_from(&self, nchunk: i64, file: &File) -> Result<Vec<u8>, Error> {
         let mut chunk_ref = self
             .chunks
             .get(nchunk as usize)
-            .ok_or("Chunk index out of range")?;
+            .ok_or(Error::OutOfRange("Chunk index out of range"))?;
         self.check_chunk(nchunk as usize, &mut chunk_ref, file)?;
         let chunk_offset = if self.sframe { 0 } else { chunk_ref.offset };
         let mut header_buf = vec![0u8; chunk_ref.cbytes.min(BLOSC_EXTENDED_HEADER_LENGTH)];
@@ -831,14 +851,14 @@ impl LazySchunk {
                 "Failed to read chunk"
             },
         )?;
-        let header = ChunkHeader::read(&header_buf)
-            .map_err(|_| "Invalid frame: invalid chunk header".to_string())?;
+        let header =
+            ChunkHeader::read(&header_buf).map_err(|_| Error::Frame("invalid chunk header"))?;
         let source_header_len = header.header_len();
         if header.cbytes < source_header_len as i32 || header.blocksize <= 0 {
-            return Err("Invalid frame: invalid chunk header".into());
+            return Err(Error::Frame("invalid chunk header"));
         }
         if header.cbytes as usize != chunk_ref.cbytes {
-            return Err("Invalid frame: chunk size mismatch".into());
+            return Err(Error::Frame("chunk size mismatch"));
         }
 
         let special_type = header.special_type();
@@ -859,38 +879,38 @@ impl LazySchunk {
             return Ok(lazy);
         }
         if special_type != BLOSC2_NO_SPECIAL {
-            return Err("Invalid frame: invalid lazy chunk special type".into());
+            return Err(Error::Frame("invalid lazy chunk special type"));
         }
 
         let nblocks = if header.vl_blocks() {
             usize::try_from(header.blocksize)
-                .map_err(|_| "Invalid frame: invalid chunk block count".to_string())?
+                .map_err(|_| Error::Frame("invalid chunk block count"))?
         } else {
             header.nblocks()
         };
         if nblocks == 0 || nblocks > i32::MAX as usize {
-            return Err("Invalid frame: invalid chunk block count".into());
+            return Err(Error::Frame("invalid chunk block count"));
         }
         let bstarts_len = nblocks
             .checked_mul(std::mem::size_of::<i32>())
-            .ok_or_else(|| "Invalid frame: lazy chunk size overflow".to_string())?;
+            .ok_or(Error::Frame("lazy chunk size overflow"))?;
         let lazy_header_len = BLOSC_EXTENDED_HEADER_LENGTH;
         let dict_section_len = if !header.memcpyed() && header.use_dict() {
             let dict_size_pos = source_header_len
                 .checked_add(bstarts_len)
-                .ok_or_else(|| "Invalid frame: lazy chunk size overflow".to_string())?;
+                .ok_or(Error::Frame("lazy chunk size overflow"))?;
             let dict_size_end = dict_size_pos
                 .checked_add(4)
-                .ok_or_else(|| "Invalid frame: lazy chunk size overflow".to_string())?;
+                .ok_or(Error::Frame("lazy chunk size overflow"))?;
             if dict_size_end > chunk_ref.cbytes {
-                return Err("Invalid frame: lazy chunk extends past chunk".into());
+                return Err(Error::Frame("lazy chunk extends past chunk"));
             }
             let mut dict_size_bytes = [0u8; 4];
             frame::read_exact_at(
                 file,
                 chunk_offset
                     .checked_add(dict_size_pos as u64)
-                    .ok_or_else(|| "Invalid frame: lazy chunk offset overflow".to_string())?,
+                    .ok_or(Error::Frame("lazy chunk offset overflow"))?,
                 &mut dict_size_bytes,
                 if self.sframe {
                     "Failed to read sparse frame chunk"
@@ -900,16 +920,16 @@ impl LazySchunk {
             )?;
             let dict_size = i32::from_le_bytes(dict_size_bytes);
             if dict_size <= 0 || dict_size as usize > BLOSC2_MAXDICTSIZE {
-                return Err("Invalid frame: invalid lazy chunk dictionary".into());
+                return Err(Error::Frame("invalid lazy chunk dictionary"));
             }
             let section_len = 4usize
                 .checked_add(dict_size as usize)
-                .ok_or_else(|| "Invalid frame: lazy chunk size overflow".to_string())?;
+                .ok_or(Error::Frame("lazy chunk size overflow"))?;
             if dict_size_pos
                 .checked_add(section_len)
                 .is_none_or(|end| end > chunk_ref.cbytes)
             {
-                return Err("Invalid frame: lazy chunk extends past chunk".into());
+                return Err(Error::Frame("lazy chunk extends past chunk"));
             }
             section_len
         } else {
@@ -918,16 +938,16 @@ impl LazySchunk {
         let trailer_offset = lazy_header_len
             .checked_add(bstarts_len)
             .and_then(|len| len.checked_add(dict_section_len))
-            .ok_or_else(|| "Invalid frame: lazy chunk size overflow".to_string())?;
+            .ok_or(Error::Frame("lazy chunk size overflow"))?;
         let trailer_len = std::mem::size_of::<i32>()
             .checked_add(std::mem::size_of::<i64>())
             .and_then(|len| len.checked_add(bstarts_len))
-            .ok_or_else(|| "Invalid frame: lazy chunk size overflow".to_string())?;
+            .ok_or(Error::Frame("lazy chunk size overflow"))?;
         let lazy_len = trailer_offset
             .checked_add(trailer_len)
-            .ok_or_else(|| "Invalid frame: lazy chunk size overflow".to_string())?;
+            .ok_or(Error::Frame("lazy chunk size overflow"))?;
         if lazy_len > i32::MAX as usize {
-            return Err("Invalid frame: lazy chunk too large".into());
+            return Err(Error::Frame("lazy chunk too large"));
         }
 
         let memcpyed = header.memcpyed();
@@ -942,10 +962,10 @@ impl LazySchunk {
             source_header_len
                 .checked_add(bstarts_len)
                 .and_then(|len| len.checked_add(dict_section_len))
-                .ok_or_else(|| "Invalid frame: lazy chunk size overflow".to_string())?
+                .ok_or(Error::Frame("lazy chunk size overflow"))?
         };
         if source_streams_offset > chunk_ref.cbytes {
-            return Err("Invalid frame: lazy chunk extends past chunk".into());
+            return Err(Error::Frame("lazy chunk extends past chunk"));
         }
         let mut lazy = vec![0u8; lazy_len];
         if header.is_extended() {
@@ -966,11 +986,11 @@ impl LazySchunk {
             lazy_header.blosc2_flags |= BLOSC2_LAZY_CHUNK;
             lazy_header
                 .try_write(&mut lazy[..BLOSC_EXTENDED_HEADER_LENGTH])
-                .map_err(|_| "Invalid frame: invalid chunk header".to_string())?;
+                .map_err(|_| Error::Frame("invalid chunk header"))?;
             if !memcpyed {
                 let bstarts_start = chunk_offset
                     .checked_add(source_header_len as u64)
-                    .ok_or_else(|| "Invalid frame: lazy chunk offset overflow".to_string())?;
+                    .ok_or(Error::Frame("lazy chunk offset overflow"))?;
                 frame::read_exact_at(
                     file,
                     bstarts_start,
@@ -984,7 +1004,7 @@ impl LazySchunk {
                 if dict_section_len > 0 {
                     let dict_source_start = bstarts_start
                         .checked_add(bstarts_len as u64)
-                        .ok_or_else(|| "Invalid frame: lazy chunk offset overflow".to_string())?;
+                        .ok_or(Error::Frame("lazy chunk offset overflow"))?;
                     let dict_dest_start = lazy_header_len + bstarts_len;
                     frame::read_exact_at(
                         file,
@@ -1006,12 +1026,12 @@ impl LazySchunk {
             lazy[trailer_offset + 4..trailer_offset + 12]
                 .copy_from_slice(&(chunk_ref.offset as i64).to_le_bytes());
         } else {
-            let nchunk_i32 = i32::try_from(nchunk)
-                .map_err(|_| "Invalid frame: chunk index out of range".to_string())?;
+            let nchunk_i32 =
+                i32::try_from(nchunk).map_err(|_| Error::Frame("chunk index out of range"))?;
             let frame_relative_offset = chunk_ref
                 .offset
                 .checked_sub(self.frame_offset)
-                .ok_or_else(|| "Invalid frame: chunk offset before frame".to_string())?;
+                .ok_or(Error::Frame("chunk offset before frame"))?;
             lazy[trailer_offset..trailer_offset + 4].copy_from_slice(&nchunk_i32.to_le_bytes());
             lazy[trailer_offset + 4..trailer_offset + 12]
                 .copy_from_slice(&(frame_relative_offset as i64).to_le_bytes());
@@ -1066,23 +1086,23 @@ impl LazySchunk {
     }
 }
 
-fn lazy_memcpy_block_csizes(header: &ChunkHeader, nblocks: usize) -> Result<Vec<i32>, String> {
-    let blocksize = usize::try_from(header.blocksize)
-        .map_err(|_| "Invalid frame: invalid chunk blocksize".to_string())?;
-    let nbytes = usize::try_from(header.nbytes)
-        .map_err(|_| "Invalid frame: invalid chunk nbytes".to_string())?;
+fn lazy_memcpy_block_csizes(header: &ChunkHeader, nblocks: usize) -> Result<Vec<i32>, Error> {
+    let blocksize =
+        usize::try_from(header.blocksize).map_err(|_| Error::Frame("invalid chunk blocksize"))?;
+    let nbytes =
+        usize::try_from(header.nbytes).map_err(|_| Error::Frame("invalid chunk nbytes"))?;
     if blocksize == 0 || nblocks == 0 {
-        return Err("Invalid frame: invalid chunk block count".into());
+        return Err(Error::Frame("invalid chunk block count"));
     }
     let mut csizes = vec![
         i32::try_from(blocksize)
-            .map_err(|_| "Invalid frame: chunk blocksize too large".to_string())?;
+            .map_err(|_| Error::Frame("chunk blocksize too large"))?;
         nblocks
     ];
     let leftover = nbytes % blocksize;
     if leftover != 0 {
-        csizes[nblocks - 1] = i32::try_from(leftover)
-            .map_err(|_| "Invalid frame: chunk blocksize too large".to_string())?;
+        csizes[nblocks - 1] =
+            i32::try_from(leftover).map_err(|_| Error::Frame("chunk blocksize too large"))?;
     }
     Ok(csizes)
 }
@@ -1091,20 +1111,19 @@ fn lazy_memcpy_block_csizes(header: &ChunkHeader, nblocks: usize) -> Result<Vec<
 fn lazy_compressed_block_csizes(
     bstarts: &[u8],
     streams: std::ops::RangeInclusive<usize>,
-) -> Result<Vec<i32>, String> {
+) -> Result<Vec<i32>, Error> {
     if bstarts.is_empty() || !bstarts.len().is_multiple_of(4) {
-        return Err("Invalid frame: invalid block starts".into());
+        return Err(Error::Frame("invalid block starts"));
     }
     let mut starts = Vec::with_capacity(bstarts.len() / 4);
     for (idx, bytes) in bstarts.chunks_exact(4).enumerate() {
         let start = i32::from_le_bytes(bytes.try_into().unwrap());
         if start < 0 {
-            return Err("Invalid frame: invalid block start".into());
+            return Err(Error::Frame("invalid block start"));
         }
-        let start =
-            usize::try_from(start).map_err(|_| "Invalid frame: invalid block start".to_string())?;
+        let start = usize::try_from(start).map_err(|_| Error::Frame("invalid block start"))?;
         if !streams.contains(&start) {
-            return Err("Invalid frame: block start out of range".into());
+            return Err(Error::Frame("block start out of range"));
         }
         starts.push((start, idx));
     }
@@ -1118,10 +1137,10 @@ fn lazy_compressed_block_csizes(
             .map(|&(next, _)| next)
             .unwrap_or(*streams.end());
         if end < start {
-            return Err("Invalid frame: invalid block start order".into());
+            return Err(Error::Frame("invalid block start order"));
         }
         csizes[idx] = i32::try_from(end - start)
-            .map_err(|_| "Invalid frame: block compressed size too large".to_string())?;
+            .map_err(|_| Error::Frame("block compressed size too large"))?;
     }
     Ok(csizes)
 }
@@ -1683,7 +1702,7 @@ mod tests {
                 }
                 std::fs::rename(&new, &path).unwrap();
                 // With another inode, or with the same one.
-                assert_eq!(schunk.decompress_chunk(0), Err(FRAME_REWRITTEN.into()));
+                assert_eq!(schunk.decompress_chunk(0), Err(FRAME_REWRITTEN));
                 if inode_of(&std::fs::metadata(&path).unwrap()) == inode_of(&metadata) {
                     break;
                 }
@@ -1768,9 +1787,6 @@ mod tests {
         };
         let read = || [0, 0].map(|idx| schunk.decompress_chunk(idx).err());
         let (errors, _) = with_chunk_hook(swap, read);
-        assert_eq!(
-            errors,
-            [Some(FRAME_REWRITTEN.into()), Some(FRAME_REWRITTEN.into())]
-        );
+        assert_eq!(errors, [Some(FRAME_REWRITTEN), Some(FRAME_REWRITTEN)]);
     }
 }

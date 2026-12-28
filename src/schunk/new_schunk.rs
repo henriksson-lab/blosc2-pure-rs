@@ -28,39 +28,10 @@ enum FrameStream {
     Sparse(frame::SframeStreamWriter),
 }
 
-/// An error of the chunks, or of the file.
-#[derive(Debug)]
-pub(crate) enum BuildError {
-    Data(&'static str),
-    File(String),
-}
-
-impl From<&'static str> for BuildError {
-    fn from(err: &'static str) -> Self {
-        Self::Data(err)
-    }
-}
-
-impl From<std::io::Error> for BuildError {
-    fn from(err: std::io::Error) -> Self {
-        Self::File(format!("Failed to write frame: {err}"))
-    }
-}
-
-impl BuildError {
-    /// The error of a schunk that is built in memory.
-    pub(crate) fn in_memory(self) -> &'static str {
-        match self {
-            Self::Data(err) => err,
-            Self::File(_) => "Failed to write frame",
-        }
-    }
-}
-
 impl<'a> SchunkBuilder<'a> {
     /// `schunk` has the parameters and all metadata, but no chunks. In a file they all must
     /// have the same size, except for a smaller last one.
-    pub(crate) fn new(schunk: Schunk, file: Option<NewFile<'a>>) -> Result<Self, BuildError> {
+    pub(crate) fn new(schunk: Schunk, file: Option<NewFile<'a>>) -> Result<Self, Error> {
         let file = match file {
             None => None,
             Some(file) => {
@@ -91,7 +62,7 @@ impl<'a> SchunkBuilder<'a> {
         self.schunk.chunk_writer()
     }
 
-    pub(crate) fn append(&mut self, chunk: ChunkBytes) -> Result<(), BuildError> {
+    pub(crate) fn append(&mut self, chunk: ChunkBytes) -> Result<(), Error> {
         match &mut self.file {
             None => self.chunks.push(chunk),
             Some((_, FrameStream::Contiguous(_, stream))) => {
@@ -103,7 +74,7 @@ impl<'a> SchunkBuilder<'a> {
     }
 
     /// The new schunk, attached to its file if there is one.
-    pub(crate) fn finish(mut self) -> Result<Schunk, BuildError> {
+    pub(crate) fn finish(mut self) -> Result<Schunk, Error> {
         let Some((file, stream)) = self.file else {
             if !self.chunks.is_empty() {
                 self.schunk.append_chunks(self.chunks)?;
@@ -118,7 +89,7 @@ impl<'a> SchunkBuilder<'a> {
             }
             FrameStream::Sparse(stream) => stream.finish()?,
         }
-        let mut opened = Schunk::open_frame_at(file.path, 0).map_err(BuildError::File)?;
+        let mut opened = Schunk::open_frame_at(file.path, 0)?;
         // Like in C, it keeps working with the parameters that it was made with.
         opened.cparams = self.schunk.cparams;
         opened.dparams = self.schunk.dparams;
@@ -130,9 +101,6 @@ impl<'a> SchunkBuilder<'a> {
 /// parts, each of which is complete in the file. With the last chunk, it should not come to
 /// what [`frame_file`] would do in parts again.
 const PART_BYTES: usize = 48 << 20;
-
-/// A change that was done in parts failed after the first one.
-pub(crate) const PARTLY_WRITTEN: &str = "Only a part of the change was written, then it failed";
 
 #[cfg(test)]
 thread_local! {
@@ -209,7 +177,7 @@ mod tests {
         let mut schunk = open_new(&path, &old);
         let new = noise(2, 3 * CHUNK);
         FAIL_AFTER_FIRST_CHUNK.set(true);
-        assert_eq!(schunk.set_slice(0, &new), Err(PARTLY_WRITTEN));
+        assert_eq!(schunk.set_slice(0, &new), Err(Error::PartlyWritten));
         let expected = [&new[..CHUNK], &old[CHUNK..]].concat();
         let is_as_expected = |schunk: &Schunk| schunk.get_slice(0, old.len()).unwrap() == expected;
         assert!(is_as_expected(&schunk));

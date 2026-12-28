@@ -134,14 +134,14 @@ impl ContiguousFrame {
 
     /// Damage of single chunks is an error when they are read, but nothing can be at a
     /// place without room for a chunk.
-    fn check_offsets(&self) -> Result<(), String> {
+    fn check_offsets(&self) -> Result<(), Error> {
         let end = self.snapshot.cbytes();
         let is_right = |&offset: &u64| {
             offset >> 63 != 0 || offset.saturating_add(BLOSC_EXTENDED_HEADER_LENGTH as u64) <= end
         };
         match self.snapshot.chunk_offsets().iter().all(is_right) {
             true => Ok(()),
-            false => Err("Invalid frame: chunk offset out of bounds".into()),
+            false => Err(Error::Frame("chunk offset out of bounds")),
         }
     }
 
@@ -155,7 +155,7 @@ impl ContiguousFrame {
         &self,
         path: &Path,
         max_bytes: u64,
-    ) -> Result<(Self, Result<Compacted, &'static str>), &'static str> {
+    ) -> Result<(Self, Result<Compacted, Error>), Error> {
         let compact = || {
             let mut options = std::fs::OpenOptions::new();
             let (file, _change) = open_frame_file_for_change(path, options.read(true))?;
@@ -174,14 +174,14 @@ impl ContiguousFrame {
     }
 
     /// What the file has now, or `None` if that is still the same.
-    pub(super) fn refreshed(&self) -> Result<Option<Self>, &'static str> {
+    pub(super) fn refreshed(&self) -> Result<Option<Self>, Error> {
         let snapshot = self
             .store
             .refresh(&self.snapshot)
             .map_err(|err| match err {
-                FrameError::Io(_) => "Failed to open the attached frame",
+                FrameError::Io(err) => Error::io("Failed to open the attached frame")(err),
                 FrameError::Changed => FRAME_CHANGED,
-                _ => "Somebody else changed the frame, and it cannot be read now",
+                _ => Error::Changed("Somebody else changed the frame, and it cannot be read now"),
             })?;
         Ok(snapshot.map(|snapshot| self.with_snapshot(snapshot)))
     }
@@ -195,7 +195,7 @@ impl ContiguousFrame {
 /// What is known about all chunks of a frame without reading them. Only the headers of the
 /// first and last ones are looked at. Damaged ones are for whoever reads them, so the only
 /// error is that somebody else changed the frame meanwhile.
-fn totals_of(frame: &Stored) -> Result<Totals, &'static str> {
+fn totals_of(frame: &Stored) -> Result<Totals, Error> {
     let source = frame.source();
     let offsets = frame.offsets();
     let nchunks = source.len();
@@ -214,7 +214,7 @@ fn totals_of(frame: &Stored) -> Result<Totals, &'static str> {
     };
     let is_stored = |idx: usize| offsets[idx] >> 63 == 0;
     let header = |idx: usize| match source.read_header(idx) {
-        Err(FRAME_CHANGED) => Err(FRAME_CHANGED),
+        Err(err @ Error::Changed(_)) => Err(err),
         header => Ok(header.ok()),
     };
     let last_header = match is_stored(last) {
@@ -314,7 +314,7 @@ pub(super) fn store_frame(
     frame: &AttachedFrame,
     old: Option<Stored>,
     change: &Change<'_>,
-) -> Result<Stored, &'static str> {
+) -> Result<Stored, Error> {
     let written = validate_info(&change.info).map_err(StoreError::from);
     let written = written.and_then(|()| match (frame.storage, old) {
         (FrameStorage::Contiguous, Some(Stored::InPlace(old))) => {
@@ -341,7 +341,7 @@ pub(super) fn store_frame(
     written.map_err(message_of)
 }
 
-fn message_of(err: StoreError) -> &'static str {
+fn message_of(err: StoreError) -> Error {
     match err {
         StoreError::Locked => FRAME_LOCKED,
         StoreError::Changed => FRAME_CHANGED,
@@ -349,9 +349,9 @@ fn message_of(err: StoreError) -> &'static str {
         StoreError::TooLarge => TOO_LARGE,
         StoreError::HasLinks => HAS_LINKS,
         StoreError::ReadOnly => READ_ONLY,
-        StoreError::PartlyWritten => PARTLY_WRITTEN,
-        StoreError::Unreadable(err) => err,
-        StoreError::Io(_) => "Failed to write attached frame",
+        StoreError::PartlyWritten => Error::PartlyWritten,
+        StoreError::Other(err) => err,
+        StoreError::Io(err) => Error::io("Failed to write attached frame")(err),
     }
 }
 
@@ -374,7 +374,7 @@ fn change_contiguous_frame(
             let chunk = change.chunks.edited_chunk(chunk);
             Ok((
                 idx,
-                Cow::Owned(chunk.map_err(StoreError::Unreadable)?.into_vec()),
+                Cow::Owned(chunk.map_err(StoreError::Other)?.into_vec()),
             ))
         });
         Edit {
@@ -559,8 +559,8 @@ impl Drop for ContiguousFrameStagingFile {
 pub(super) fn read_unchanged_frame<T>(
     file: &mut std::fs::File,
     offset: u64,
-    mut read: impl FnMut(&mut std::fs::File) -> Result<T, String>,
-) -> Result<T, String> {
+    mut read: impl FnMut(&mut std::fs::File) -> Result<T, Error>,
+) -> Result<T, Error> {
     let start = |file: &mut std::fs::File| {
         let mut start = [0; frame::FRAME_HEADER_MIN_LEN];
         let read = frame::read_exact_at(file, offset, &mut start, "");
@@ -574,7 +574,7 @@ pub(super) fn read_unchanged_frame<T>(
             return result;
         }
     }
-    Err("Another process keeps changing the frame".into())
+    Err(Error::Changed("Another process keeps changing the frame"))
 }
 
 /// Length of the frame at `offset`. The file may be replaced at any time, so
@@ -611,25 +611,25 @@ pub(super) fn declared_frame_len(file: &mut std::fs::File, offset: u64) -> std::
 fn read_declared_frame_from_reader_at<R: Read + Seek>(
     reader: &mut R,
     offset: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Error> {
     let end = reader
         .seek(SeekFrom::End(0))
-        .map_err(|e| format!("Failed to seek to frame end: {e}"))?;
+        .map_err(Error::io("Failed to seek to frame end"))?;
     if offset > end {
-        return Err("Frame offset beyond end of reader".into());
+        return Err(Error::Invalid("Frame offset beyond end of reader"));
     }
     let remaining = end - offset;
     reader
         .seek(SeekFrom::Start(offset))
-        .map_err(|e| format!("Failed to seek to frame: {e}"))?;
+        .map_err(Error::io("Failed to seek to frame"))?;
     let remaining_usize = usize::try_from(remaining)
-        .map_err(|_| "Frame is too large for this platform".to_string())?;
+        .map_err(|_| Error::TooLarge("Frame is too large for this platform"))?;
     let mut prefix = vec![0u8; remaining_usize.min(frame::FRAME_HEADER_MIN_LEN)];
     let mut read = 0usize;
     while read < prefix.len() {
         match reader
             .read(&mut prefix[read..])
-            .map_err(|e| format!("Failed to read frame: {e}"))?
+            .map_err(Error::io("Failed to read frame"))?
         {
             0 => break,
             n => read += n,
@@ -637,16 +637,16 @@ fn read_declared_frame_from_reader_at<R: Read + Seek>(
     }
     prefix.truncate(read);
     let frame_len = frame::declared_frame_size_prefix(&prefix)
-        .ok_or_else(|| "Invalid frame: missing declared frame size".to_string())?;
+        .ok_or(Error::Frame("missing declared frame size"))?;
     if frame_len > remaining_usize {
-        return Err("Invalid frame size".into());
+        return Err(Error::Frame("size"));
     }
     let mut frame_buf = prefix;
-    resize_zeroed_fallible(&mut frame_buf, frame_len, "frame")?;
+    resize_zeroed_fallible(&mut frame_buf, frame_len)?;
     if frame_len > read {
         reader
             .read_exact(&mut frame_buf[read..])
-            .map_err(|e| format!("Failed to read frame: {e}"))?;
+            .map_err(Error::io("Failed to read frame"))?;
     }
     Ok(frame_buf)
 }
@@ -657,8 +657,8 @@ impl Schunk {
     /// This gives an error if chunks of an attached frame cannot be read, or if metalayers
     /// that were edited directly do not fit in a frame. See
     /// [`frame::write_frame_to_writer`] for frames that are too large for memory.
-    pub fn to_contiguous_frame(&self) -> std::io::Result<Vec<u8>> {
-        frame::write_frame(self)
+    pub fn to_contiguous_frame(&self) -> Result<Vec<u8>, Error> {
+        Ok(frame::write_frame(self)?)
     }
 
     /// Return the C-style frame length estimate.
@@ -666,34 +666,36 @@ impl Schunk {
     /// Attached schunks report the current attached frame length. Unattached
     /// schunks match `blosc2_schunk_frame_len`: compressed data bytes plus the
     /// offsets table size.
-    pub fn frame_len(&self) -> Result<i64, &'static str> {
+    pub fn frame_len(&self) -> Result<i64, Error> {
         let known = match (&self.attached_frame, &self.read_from) {
             (Some(_), _) => self.stored_frame().map(|stored| stored.frame_len()),
             (None, Some(read)) if self.is_current() => read.frame_len,
             _ => None,
         };
         if let Some(frame_len) = known {
-            return i64::try_from(frame_len).map_err(|_| "Frame too large");
+            return i64::try_from(frame_len).map_err(|_| Error::TooLarge("Frame too large"));
         }
         let offsets_len = self
             .nchunks()
             .checked_mul(std::mem::size_of::<i64>() as i64)
-            .ok_or("Frame too large")?;
+            .ok_or(Error::TooLarge("Frame too large"))?;
         let cbytes = match self.is_current() {
             true => self.cbytes,
             false => self.last_contents().totals().cbytes,
         };
-        cbytes.checked_add(offsets_len).ok_or("Frame too large")
+        cbytes
+            .checked_add(offsets_len)
+            .ok_or(Error::TooLarge("Frame too large"))
     }
 
     /// Return the exact serialized contiguous frame length in bytes.
-    pub fn serialized_frame_len(&self) -> Result<i64, &'static str> {
+    pub fn serialized_frame_len(&self) -> Result<i64, Error> {
         let present = self.present()?;
         let schunk = present.get(self);
         let contents = schunk.last_contents();
         let layout = schunk.frame_parts(&contents).layout(false);
-        let layout = layout.map_err(|_| "Failed to read the chunks")?;
-        i64::try_from(layout.frame_len()).map_err(|_| "Frame too large")
+        let layout = layout.map_err(Error::io("Failed to read the chunks"))?;
+        i64::try_from(layout.frame_len()).map_err(|_| Error::TooLarge("Frame too large"))
     }
 
     /// The frame this schunk was read from if it still holds the same data.
@@ -707,7 +709,7 @@ impl Schunk {
     }
 
     /// Deserialize from a contiguous frame buffer.
-    pub fn from_contiguous_frame(data: &[u8]) -> Result<Self, String> {
+    pub fn from_contiguous_frame(data: &[u8]) -> Result<Self, Error> {
         frame::read_frame(data)
     }
 
@@ -724,7 +726,7 @@ impl Schunk {
 
     /// Deserialize from an owned contiguous frame buffer and keep that buffer, so
     /// that [`blosc2_schunk_to_buffer`] can return it as long as nothing changes.
-    pub fn from_owned_contiguous_frame(data: Vec<u8>) -> Result<Self, String> {
+    pub fn from_owned_contiguous_frame(data: Vec<u8>) -> Result<Self, Error> {
         let mut schunk = frame::read_frame(&data)?;
         let metalayers = Arc::new((schunk.metalayers.clone(), schunk.vlmetalayers.clone()));
         schunk.borrowed_frame = Some(BorrowedFrame {
@@ -738,18 +740,18 @@ impl Schunk {
     ///
     /// An existing file is replaced once the new one is complete, even if it is
     /// read-only. Other hard links to it keep the old content.
-    pub fn to_file(&self, path: &str) -> std::io::Result<()> {
+    pub fn to_file(&self, path: &str) -> Result<(), Error> {
         self.write_contiguous_frame_file_len(path).map(|_| ())
     }
 
     /// Write to a file in b2frame format, returning the written frame length.
-    pub fn write_contiguous_frame_file_len(&self, path: &str) -> std::io::Result<i64> {
+    pub fn write_contiguous_frame_file_len(&self, path: &str) -> Result<i64, Error> {
         let path = normalize_urlpath(path);
         self.write_contiguous_frame_path(path)
     }
 
     /// Write to a file path in b2frame format, returning the written frame length.
-    pub fn write_contiguous_frame_path(&self, path: impl AsRef<Path>) -> std::io::Result<i64> {
+    pub fn write_contiguous_frame_path(&self, path: impl AsRef<Path>) -> Result<i64, Error> {
         let path = normalized_path(path.as_ref());
         let target = &resolve_symlink(path.as_ref());
         let write = |schunk: &Self| {
@@ -760,14 +762,13 @@ impl Schunk {
             staging.publish(target).map(|_| stored)
         };
         let stored: StoredFrame = self.replace_frame(path.as_ref(), false, write, publish)?;
-        i64::try_from(stored.frame_len())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Frame too large"))
+        i64::try_from(stored.frame_len()).map_err(|_| Error::TooLarge("Frame too large"))
     }
 
     /// Append this schunk as a contiguous frame to `path`.
     ///
     /// Returns the byte offset where the frame starts.
-    pub fn append_contiguous_frame_file(&self, path: impl AsRef<Path>) -> std::io::Result<u64> {
+    pub fn append_contiguous_frame_file(&self, path: impl AsRef<Path>) -> Result<u64, Error> {
         let path = normalized_path(path.as_ref());
         let path = path.as_ref();
         let own_lock = self.lock_of(path, false)?.filter(|(_, is_own)| *is_own);
@@ -803,7 +804,7 @@ impl Schunk {
         &self,
         path: &Path,
         write_frame: impl FnOnce(&mut BufWriter<&std::fs::File>) -> std::io::Result<()>,
-    ) -> std::io::Result<u64> {
+    ) -> Result<u64, Error> {
         validate_info(&self.frame_info())?;
         let _guard = self.lock_to_replace(path, false)?;
         let mut options = std::fs::OpenOptions::new();
@@ -832,13 +833,13 @@ impl Schunk {
     }
 
     /// Write to a sparse frame directory.
-    pub fn write_sparse_frame_dir(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+    pub fn write_sparse_frame_dir(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         let path = normalized_path(path.as_ref());
-        frame::write_sframe_dir(self, path.as_ref())
+        Ok(frame::write_sframe_dir(self, path.as_ref())?)
     }
 
     /// Write this super-chunk using its current frame storage kind.
-    pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         match self.storage {
             FrameStorage::Contiguous => self.write_contiguous_frame_path(path).map(|_| ()),
             FrameStorage::Sparse => self.write_sparse_frame_dir(path),
@@ -885,7 +886,7 @@ impl Schunk {
     /// After an operation that failed, C can leave a frame whose header describes
     /// fewer chunks than the file holds. Like C, this then shows what the header says,
     /// without an error, and the next change that rewrites the frame drops the rest.
-    pub fn open(path: &str) -> Result<Self, String> {
+    pub fn open(path: &str) -> Result<Self, Error> {
         Self::open_with(path, 0, StdioParams::default())
     }
 
@@ -901,15 +902,15 @@ impl Schunk {
         path: impl AsRef<Path>,
         offset: u64,
         params: StdioParams,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Error> {
         let path = normalized_path(path.as_ref());
         let path = path.as_ref();
         let (is_sparse, lock) = match params.is_locking() {
             false => (is_frame_dir(path), None),
             true => {
-                let is_sparse = wait_for_frame(path, offset)
-                    .map_err(|err| format!("Failed to open frame: {err}"))?;
-                let lock = FrameLock::new(path, is_sparse).map_err(|err| err.to_string())?;
+                let is_sparse =
+                    wait_for_frame(path, offset).map_err(Error::io("Failed to open frame"))?;
+                let lock = FrameLock::new(path, is_sparse).map_err(Error::lock)?;
                 (is_sparse, Some(lock))
             }
         };
@@ -920,14 +921,15 @@ impl Schunk {
         Self::open_attached(AttachedFrame::new(path, storage, offset, lock))
     }
 
-    fn open_attached(frame: AttachedFrame) -> Result<Self, String> {
+    fn open_attached(frame: AttachedFrame) -> Result<Self, Error> {
         let guard = frame.lock.as_ref().map(FrameLock::shared).transpose();
-        let _guard = guard.map_err(|err| err.to_string())?;
+        let _guard = guard.map_err(Error::lock)?;
         let mut schunk = match frame.storage {
             FrameStorage::Contiguous => {
                 let file = ContiguousFrame::open(&frame).map_err(|err| match err {
-                    FrameError::Io(err) => format!("Failed to read file: {err}"),
-                    err => err.to_string(),
+                    FrameError::Io(err) => Error::io("Failed to read file")(err),
+                    FrameError::Corrupt(what) => Error::Frame(what),
+                    err => Error::io("Failed to read file")(std::io::Error::other(err)),
                 })?;
                 Self::from_contiguous_file(&file)?
             }
@@ -939,7 +941,7 @@ impl Schunk {
     }
 
     /// Everything but the attached path. This reads no chunks.
-    pub(super) fn from_contiguous_file(frame: &ContiguousFrame) -> Result<Self, String> {
+    pub(super) fn from_contiguous_file(frame: &ContiguousFrame) -> Result<Self, Error> {
         let snapshot = &frame.snapshot;
         frame.check_offsets()?;
         let schunk = frame::schunk_from_header(snapshot.header(), snapshot.trailer())?;
@@ -947,9 +949,9 @@ impl Schunk {
     }
 
     /// The same for a sparse frame.
-    pub(super) fn from_sparse_dir(frame: &AttachedFrame) -> Result<Self, String> {
+    pub(super) fn from_sparse_dir(frame: &AttachedFrame) -> Result<Self, Error> {
         let guard = frame.lock.as_ref().map(FrameLock::shared).transpose();
-        let guard = guard.map_err(|_| frame_lock::LOCK_FAILED)?;
+        let guard = guard.map_err(Error::lock)?;
         let mut tries = 1..=3;
         loop {
             let (stored, schunk) = frame::SparseFrame::open(&frame.path, frame.offset)?;
@@ -967,7 +969,7 @@ impl Schunk {
 
     /// Add the chunks to what the metadata of a frame say. They stay where they are, and
     /// damaged ones are errors once they are used.
-    fn with_stored_frame(mut self, stored: Stored) -> Result<Self, String> {
+    fn with_stored_frame(mut self, stored: Stored) -> Result<Self, Error> {
         let source = stored.source();
         let has_chunksize = match &stored {
             Stored::InPlace(frame) => frame.snapshot.chunksize() > 0,
@@ -991,7 +993,7 @@ impl Schunk {
     /// This is useful for files containing multiple concatenated frames or an
     /// embedded frame preceded by an application-specific prefix. Changes are
     /// written back as described for [`Self::open`].
-    pub fn open_frame_at(path: impl AsRef<Path>, offset: u64) -> Result<Self, String> {
+    pub fn open_frame_at(path: impl AsRef<Path>, offset: u64) -> Result<Self, Error> {
         Self::open_with(path, offset, StdioParams::default())
     }
 
@@ -1002,16 +1004,16 @@ impl Schunk {
     pub fn read_frame_from_reader_at<R: Read + Seek>(
         mut reader: R,
         offset: u64,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Error> {
         reader
             .seek(SeekFrom::Start(offset))
-            .map_err(|e| format!("Failed to seek to frame: {e}"))?;
+            .map_err(Error::io("Failed to seek to frame"))?;
         let data = read_declared_frame_from_reader_at(&mut reader, offset)?;
         Self::from_contiguous_frame(&data)
     }
 
     /// Open a sparse frame directory.
-    pub fn open_sparse_frame(path: impl AsRef<Path>) -> Result<Self, String> {
+    pub fn open_sparse_frame(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = normalized_path(path.as_ref());
         let path = path.as_ref();
         if is_frame_dir(path) {
@@ -1021,17 +1023,17 @@ impl Schunk {
     }
 
     /// Open a b2frame file or sparse frame directory lazily, keeping compressed chunks on disk until read.
-    pub fn open_lazy_frame(path: impl AsRef<Path>) -> Result<LazySchunk, String> {
+    pub fn open_lazy_frame(path: impl AsRef<Path>) -> Result<LazySchunk, Error> {
         LazySchunk::open_with(path, 0, StdioParams::default())
     }
 
     /// Open a contiguous frame lazily from `offset` bytes in a file.
-    pub fn open_lazy_frame_at(path: impl AsRef<Path>, offset: u64) -> Result<LazySchunk, String> {
+    pub fn open_lazy_frame_at(path: impl AsRef<Path>, offset: u64) -> Result<LazySchunk, Error> {
         LazySchunk::open_with(path, offset, StdioParams::default())
     }
 
     /// Open a sparse frame directory lazily.
-    pub fn open_lazy_sparse_frame(path: impl AsRef<Path>) -> Result<LazySchunk, String> {
+    pub fn open_lazy_sparse_frame(path: impl AsRef<Path>) -> Result<LazySchunk, Error> {
         let path = normalized_path(path.as_ref());
         let path = path.as_ref();
         if is_frame_dir(path) {
@@ -1059,7 +1061,7 @@ impl Schunk {
         if own.is_none() && !StdioParams::default().is_locking() || !path.exists() {
             return Ok(None);
         }
-        let lock = FrameLock::new(path, is_sparse)?;
+        let lock = FrameLock::new(path, is_sparse).map_err(Error::lock)?;
         Ok(match own.filter(|own| own.path() == lock.path()) {
             Some(own) => Some((own.clone(), true)),
             None => StdioParams::default().is_locking().then_some((lock, false)),
@@ -1826,7 +1828,7 @@ mod tests {
         assert_eq!(opened.chunksize, 16);
         assert_eq!(
             opened.append_buffer(b"bbbb"),
-            Err("Cannot append two short chunks to frame")
+            Err(Error::NotAllowed("Cannot append two short chunks to frame"))
         );
         assert_eq!(opened.nchunks(), 1);
         assert_eq!(opened.nbytes, 4);
@@ -1863,7 +1865,9 @@ mod tests {
         let mut opened = Schunk::open(path.to_str().unwrap()).unwrap();
         assert_eq!(
             opened.add_metalayer("new", b"meta"),
-            Err("Cannot add fixed metalayers to attached frame with chunks")
+            Err(Error::NotAllowed(
+                "Cannot add fixed metalayers to attached frame with chunks"
+            ))
         );
         assert_eq!(opened.metalayer("new"), None);
 
@@ -1880,13 +1884,13 @@ mod tests {
         c_style.attach(missing_frame, FrameStorage::Contiguous);
         assert_eq!(
             blosc2_meta_add(&mut c_style, "new-c", b"meta"),
-            BLOSC2_ERROR_FAILURE
+            BLOSC2_ERROR_FILE_OPEN
         );
         assert_eq!(c_style.metalayer("new-c"), None);
 
         assert_eq!(
             blosc2_meta_update(&mut c_style, "fixed", b"upd"),
-            BLOSC2_ERROR_FAILURE
+            BLOSC2_ERROR_FILE_OPEN
         );
         assert_eq!(c_style.metalayer("fixed"), Some(&b"old"[..]));
     }
@@ -1902,19 +1906,19 @@ mod tests {
 
         assert_eq!(
             blosc2_vlmeta_add(&mut schunk, "new-vl", b"meta", None),
-            BLOSC2_ERROR_FAILURE
+            BLOSC2_ERROR_FILE_OPEN
         );
         assert_eq!(schunk.vlmetalayer("new-vl"), None);
 
         assert_eq!(
             blosc2_vlmeta_update(&mut schunk, "vl", b"new-vl", None),
-            BLOSC2_ERROR_FAILURE
+            BLOSC2_ERROR_FILE_OPEN
         );
         assert_eq!(schunk.vlmetalayer("vl"), Some(&b"old-vl"[..]));
 
         assert_eq!(
             blosc2_vlmeta_delete(&mut schunk, "vl"),
-            BLOSC2_ERROR_FAILURE
+            BLOSC2_ERROR_FILE_OPEN
         );
         assert_eq!(schunk.vlmetalayer("vl"), Some(&b"old-vl"[..]));
     }
@@ -1971,7 +1975,10 @@ mod tests {
         let err = replacement
             .write_contiguous_frame_path(&frame_path)
             .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::io::Error::from(err).kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
 
         assert_eq!(std::fs::read(&frame_path).unwrap(), old_frame);
         let restored = Schunk::open_frame_at(&frame_path, 0).unwrap();
@@ -1980,7 +1987,7 @@ mod tests {
 
     #[test]
     fn test_attached_mutations_keep_what_surrounds_the_frame() {
-        type Mutation = fn(&mut Schunk) -> Result<(), &'static str>;
+        type Mutation = fn(&mut Schunk) -> Result<(), Error>;
         let mutations: [Mutation; 6] = [
             |s| s.append_buffer(&mixed_data(4000)).map(|_| ()),
             |s| s.insert_buffer(0, &mixed_data(4000)).map(|_| ()),

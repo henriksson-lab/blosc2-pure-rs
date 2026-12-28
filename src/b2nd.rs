@@ -25,29 +25,30 @@ mod build;
 use crate::compress::{self, CParams, ChunkBlocks, DParams};
 use crate::constants::{
     BLOSC2_ERROR_DATA, BLOSC2_ERROR_FAILURE, BLOSC2_ERROR_FILE_OPEN, BLOSC2_ERROR_FILE_WRITE,
-    BLOSC2_ERROR_INVALID_HEADER, BLOSC2_ERROR_INVALID_INDEX, BLOSC2_ERROR_INVALID_PARAM,
-    BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED, BLOSC2_ERROR_METALAYER_NOT_FOUND, BLOSC2_ERROR_NULL_POINTER,
-    BLOSC2_ERROR_SUCCESS, BLOSC2_ERROR_WRITE_BUFFER, BLOSC2_MAXBLOCKSIZE, BLOSC2_MAX_BUFFERSIZE,
-    BLOSC2_MAX_METALAYERS, BLOSC2_SPECIAL_NAN, BLOSC2_SPECIAL_UNINIT, BLOSC2_SPECIAL_ZERO,
-    BLOSC_BITSHUFFLE, BLOSC_BLIZZ, BLOSC_CODEC_NDLZ, BLOSC_CODEC_ZFP_FIXED_ACCURACY,
-    BLOSC_CODEC_ZFP_FIXED_PRECISION, BLOSC_CODEC_ZFP_FIXED_RATE, BLOSC_SHUFFLE,
+    BLOSC2_ERROR_INVALID_INDEX, BLOSC2_ERROR_INVALID_PARAM, BLOSC2_ERROR_LOCK,
+    BLOSC2_ERROR_METALAYER_NOT_FOUND, BLOSC2_ERROR_NULL_POINTER, BLOSC2_ERROR_SUCCESS,
+    BLOSC2_ERROR_WRITE_BUFFER, BLOSC2_MAXBLOCKSIZE, BLOSC2_MAX_BUFFERSIZE, BLOSC2_MAX_METALAYERS,
+    BLOSC2_SPECIAL_NAN, BLOSC2_SPECIAL_UNINIT, BLOSC2_SPECIAL_ZERO, BLOSC_BITSHUFFLE, BLOSC_BLIZZ,
+    BLOSC_CODEC_NDLZ, BLOSC_CODEC_ZFP_FIXED_ACCURACY, BLOSC_CODEC_ZFP_FIXED_PRECISION,
+    BLOSC_CODEC_ZFP_FIXED_RATE, BLOSC_SHUFFLE,
 };
+use crate::error::Error;
 use crate::filters::filter_can_be_lossy;
 use crate::header::ChunkHeader;
 use crate::schunk::{
     blosc2_schunk_to_buffer, ChunkBytes, Compacted, FrameStorage, Schunk, SchunkBuilder,
-    StdioParams, PARTLY_WRITTEN,
+    StdioParams,
 };
 use crate::utils::normalized_path;
-use build::{build_array, schunk_for_array, BuildError, NewFile, Part, StoredChunks};
+use build::{build_array, schunk_for_array, NewFile, Part, StoredChunks};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Name of the fixed-size metalayer that carries the b2nd shape descriptor.
 pub const B2ND_METALAYER_NAME: &str = "b2nd";
-const CHUNK_COUNT_MISMATCH: &str = "B2ND chunk count does not match metadata";
-const CHUNK_SIZE_MISMATCH: &str = "B2ND chunk size does not match metadata";
+const CHUNK_COUNT_MISMATCH: Error = Error::Frame("B2ND chunk count does not match metadata");
+const CHUNK_SIZE_MISMATCH: Error = Error::Frame("B2ND chunk size does not match metadata");
 /// Legacy Caterva metalayer name used by older b2nd frames.
 const CATERVA_METALAYER_NAME: &str = "caterva";
 /// Version of the b2nd metalayer format; must not exceed 127.
@@ -125,7 +126,7 @@ pub fn b2nd_create_ctx(
     cparams: CParams,
     dparams: DParams,
     metalayers: Vec<(String, Vec<u8>)>,
-) -> Result<B2ndContext, &'static str> {
+) -> Result<B2ndContext, Error> {
     b2nd_create_ctx_impl(
         meta,
         cparams,
@@ -142,7 +143,7 @@ pub fn b2nd_create_ctx_with_storage(
     dparams: DParams,
     metalayers: Vec<(String, Vec<u8>)>,
     storage: B2ndStorage,
-) -> Result<B2ndContext, &'static str> {
+) -> Result<B2ndContext, Error> {
     b2nd_create_ctx_impl(meta, cparams, dparams, metalayers, Some(storage))
 }
 
@@ -152,7 +153,7 @@ fn b2nd_create_ctx_impl(
     dparams: DParams,
     metalayers: Vec<(String, Vec<u8>)>,
     storage: Option<B2ndStorage>,
-) -> Result<B2ndContext, &'static str> {
+) -> Result<B2ndContext, Error> {
     meta.validate()?;
     let typesize = b2nd_cparams_typesize(&cparams)?;
     b2nd_validate_ctx_plugin_codecs(&cparams)?;
@@ -173,7 +174,7 @@ fn b2nd_create_ctx_impl_c(
     dparams: DParams,
     metalayers: Vec<(String, Vec<u8>)>,
     storage: B2ndStorage,
-) -> Result<B2ndContext, &'static str> {
+) -> Result<B2ndContext, Error> {
     let typesize = b2nd_cparams_typesize(&cparams)?;
     b2nd_validate_ctx_metalayers(&metalayers)?;
     b2nd_validate_ctx_shapes(&meta)?;
@@ -201,7 +202,7 @@ fn b2nd_create_ctx_parts_impl_c(
     dparams: DParams,
     metalayers: Vec<(String, Vec<u8>)>,
     storage: B2ndStorage,
-) -> Result<B2ndContext, &'static str> {
+) -> Result<B2ndContext, Error> {
     let typesize = b2nd_cparams_typesize(&cparams)?;
     b2nd_validate_ctx_metalayers(&metalayers)?;
     b2nd_validate_ctx_plugin_codecs(&cparams)?;
@@ -225,46 +226,47 @@ fn b2nd_create_ctx_parts_impl_c(
     })
 }
 
-fn b2nd_validate_ctx_metalayers(metalayers: &[(String, Vec<u8>)]) -> Result<(), &'static str> {
+fn b2nd_validate_ctx_metalayers(metalayers: &[(String, Vec<u8>)]) -> Result<(), Error> {
     if metalayers.len() > B2ND_MAX_METALAYERS {
-        return Err("Too many B2ND context metalayers");
+        return Err(Error::Invalid("Too many B2ND context metalayers"));
     }
     Ok(())
 }
 
 /// The checks of C for a context. A dimension without chunks is allowed here even if
 /// there are items, as a slice taken with the context has a shape of its own.
-fn b2nd_validate_ctx_shapes(meta: &B2ndMeta) -> Result<(), &'static str> {
+fn b2nd_validate_ctx_shapes(meta: &B2ndMeta) -> Result<(), Error> {
     let ndim = meta.shape.len();
     if ndim > B2ND_MAX_DIM {
-        return Err("Invalid B2ND ndim");
+        return Err(Error::Invalid("Invalid B2ND ndim"));
     }
     if meta.chunkshape.len() != ndim || meta.blockshape.len() != ndim {
-        return Err("B2ND shape ranks differ");
+        return Err(Error::Invalid("B2ND shape ranks differ"));
     }
     if meta.shape.iter().any(|&dim| dim < 0) {
-        return Err("Invalid B2ND shape");
+        return Err(Error::Invalid("Invalid B2ND shape"));
     }
     for (&chunk, &block) in meta.chunkshape.iter().zip(&meta.blockshape) {
         if chunk < 0 || block < 0 || (block == 0 && chunk != 0) {
-            return Err("Invalid B2ND chunk or block shape");
+            return Err(Error::Invalid("Invalid B2ND chunk or block shape"));
         }
     }
     Ok(())
 }
 
-fn b2nd_c_context_blocksize(blockshape: &[i32], typesize: usize) -> Result<i32, &'static str> {
-    let typesize = i32::try_from(typesize).map_err(|_| "B2ND block too large")?;
+fn b2nd_c_context_blocksize(blockshape: &[i32], typesize: usize) -> Result<i32, Error> {
+    let typesize = i32::try_from(typesize).map_err(|_| Error::Invalid("B2ND block too large"))?;
     let block_nitems = blockshape.iter().try_fold(1i32, |acc, &dim| {
-        acc.checked_mul(dim).ok_or("B2ND block too large")
+        acc.checked_mul(dim)
+            .ok_or(Error::Invalid("B2ND block too large"))
     })?;
     block_nitems
         .checked_mul(typesize)
         .filter(|&nbytes| nbytes <= BLOSC2_MAXBLOCKSIZE as i32)
-        .ok_or("B2ND block too large")
+        .ok_or(Error::Invalid("B2ND block too large"))
 }
 
-fn b2nd_validate_ctx_plugin_codecs(cparams: &CParams) -> Result<(), &'static str> {
+fn b2nd_validate_ctx_plugin_codecs(cparams: &CParams) -> Result<(), Error> {
     if matches!(
         cparams.compcode,
         BLOSC_CODEC_ZFP_FIXED_ACCURACY
@@ -275,12 +277,14 @@ fn b2nd_validate_ctx_plugin_codecs(cparams: &CParams) -> Result<(), &'static str
         .iter()
         .any(|&filter| matches!(filter, BLOSC_SHUFFLE | BLOSC_BITSHUFFLE))
     {
-        return Err("ZFP cannot be run in presence of SHUFFLE / BITSHUFFLE");
+        return Err(Error::Invalid(
+            "ZFP cannot be run in presence of SHUFFLE / BITSHUFFLE",
+        ));
     }
     Ok(())
 }
 
-fn b2nd_validate_cparams_for_array(cparams: &CParams) -> Result<(), &'static str> {
+fn b2nd_validate_cparams_for_array(cparams: &CParams) -> Result<(), Error> {
     b2nd_validate_ctx_plugin_codecs(cparams)
 }
 
@@ -375,7 +379,7 @@ pub fn b2nd_free_ctx_c(_ctx: Option<B2ndContext>) -> i32 {
 }
 
 /// C-name alias for [`B2ndMeta::serialize`].
-pub fn b2nd_serialize_meta(meta: &B2ndMeta) -> Result<Vec<u8>, &'static str> {
+pub fn b2nd_serialize_meta(meta: &B2ndMeta) -> Result<Vec<u8>, Error> {
     meta.serialize()
 }
 
@@ -397,7 +401,7 @@ pub fn b2nd_serialize_meta_c(meta: &B2ndMeta, dest: &mut [u8]) -> i32 {
 }
 
 /// C-name alias for [`B2ndMeta::deserialize`].
-pub fn b2nd_deserialize_meta(data: &[u8]) -> Result<B2ndMeta, &'static str> {
+pub fn b2nd_deserialize_meta(data: &[u8]) -> Result<B2ndMeta, Error> {
     B2ndMeta::deserialize(data)
 }
 
@@ -423,7 +427,7 @@ pub fn b2nd_serialize_meta_parts(
     blockshape: Vec<i32>,
     dtype: Option<&str>,
     dtype_format: i8,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, Error> {
     B2ndMeta::new(
         shape,
         chunkshape,
@@ -440,14 +444,14 @@ fn b2nd_serialize_meta_parts_raw_c(
     blockshape: Vec<i32>,
     dtype: &str,
     dtype_format: i8,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, Error> {
     let dtype = dtype.as_bytes();
     if dtype.len() > i32::MAX as usize {
-        return Err("B2ND dtype too large");
+        return Err(Error::Invalid("B2ND dtype too large"));
     }
     let ndim = shape.len();
     if chunkshape.len() < ndim || blockshape.len() < ndim {
-        return Err("B2ND shape ranks differ");
+        return Err(Error::Invalid("B2ND shape ranks differ"));
     }
     let mut out = Vec::with_capacity(3 + 3 * (3 + ndim * 9) + 6 + dtype.len());
     out.push(0x90 + 7);
@@ -505,17 +509,13 @@ pub fn b2nd_serialize_meta_parts_c(
             dest[..encoded.len()].copy_from_slice(&encoded);
             i32::try_from(encoded.len()).unwrap_or(BLOSC2_ERROR_INVALID_PARAM)
         }
-        Err("B2ND dtype too large") => BLOSC2_ERROR_FAILURE,
+        Err(Error::Invalid("B2ND dtype too large")) => BLOSC2_ERROR_FAILURE,
         Err(_) => BLOSC2_ERROR_INVALID_PARAM,
     }
 }
 
 /// C-name alias for [`B2ndArray::uninit`].
-pub fn b2nd_uninit(
-    meta: B2ndMeta,
-    cparams: CParams,
-    dparams: DParams,
-) -> Result<B2ndArray, &'static str> {
+pub fn b2nd_uninit(meta: B2ndMeta, cparams: CParams, dparams: DParams) -> Result<B2ndArray, Error> {
     B2ndArray::uninit(meta, cparams, dparams)
 }
 
@@ -543,11 +543,7 @@ pub fn b2nd_uninit_ctx_c(ctx: &B2ndContext) -> (i32, Option<B2ndArray>) {
 }
 
 /// C-name alias for [`B2ndArray::empty`].
-pub fn b2nd_empty(
-    meta: B2ndMeta,
-    cparams: CParams,
-    dparams: DParams,
-) -> Result<B2ndArray, &'static str> {
+pub fn b2nd_empty(meta: B2ndMeta, cparams: CParams, dparams: DParams) -> Result<B2ndArray, Error> {
     B2ndArray::empty(meta, cparams, dparams)
 }
 
@@ -575,11 +571,7 @@ pub fn b2nd_empty_ctx_c(ctx: &B2ndContext) -> (i32, Option<B2ndArray>) {
 }
 
 /// C-name alias for [`B2ndArray::zeros`].
-pub fn b2nd_zeros(
-    meta: B2ndMeta,
-    cparams: CParams,
-    dparams: DParams,
-) -> Result<B2ndArray, &'static str> {
+pub fn b2nd_zeros(meta: B2ndMeta, cparams: CParams, dparams: DParams) -> Result<B2ndArray, Error> {
     B2ndArray::zeros(meta, cparams, dparams)
 }
 
@@ -607,11 +599,7 @@ pub fn b2nd_zeros_ctx_c(ctx: &B2ndContext) -> (i32, Option<B2ndArray>) {
 }
 
 /// C-name alias for [`B2ndArray::nans`].
-pub fn b2nd_nans(
-    meta: B2ndMeta,
-    cparams: CParams,
-    dparams: DParams,
-) -> Result<B2ndArray, &'static str> {
+pub fn b2nd_nans(meta: B2ndMeta, cparams: CParams, dparams: DParams) -> Result<B2ndArray, Error> {
     B2ndArray::nans(meta, cparams, dparams)
 }
 
@@ -649,7 +637,7 @@ pub fn b2nd_nans_ctx_c(ctx: &B2ndContext) -> (i32, Option<B2ndArray>) {
     };
     let array = match finish_ctx_array_storage(ctx, array) {
         Ok(array) => array,
-        Err(err) => return (b2nd_ctx_storage_error_code(&err), None),
+        Err(err) => return (b2nd_array_error_code(err), None),
     };
     if !valid_nan_typesize {
         return (BLOSC2_ERROR_DATA, Some(array));
@@ -663,7 +651,7 @@ pub fn b2nd_full(
     value: &[u8],
     cparams: CParams,
     dparams: DParams,
-) -> Result<B2ndArray, &'static str> {
+) -> Result<B2ndArray, Error> {
     B2ndArray::full(meta, value, cparams, dparams)
 }
 
@@ -711,7 +699,7 @@ pub fn b2nd_from_cbuffer(
     data: &[u8],
     cparams: CParams,
     dparams: DParams,
-) -> Result<B2ndArray, &'static str> {
+) -> Result<B2ndArray, Error> {
     B2ndArray::from_dense_buffer(meta, data, cparams, dparams)
 }
 
@@ -798,27 +786,27 @@ fn b2nd_fill_created_array_from_cbuffer_c(
 }
 
 /// C-name alias for [`B2ndArray::from_schunk`].
-pub fn b2nd_from_schunk(schunk: Schunk) -> Result<B2ndArray, &'static str> {
+pub fn b2nd_from_schunk(schunk: Schunk) -> Result<B2ndArray, Error> {
     B2ndArray::from_schunk(schunk)
 }
 
 /// C-style status adapter for [`B2ndArray::from_schunk`].
 pub fn b2nd_from_schunk_c(schunk: Schunk) -> (i32, Option<B2ndArray>) {
-    match B2ndArray::from_schunk(schunk) {
-        Ok(array) => (BLOSC2_ERROR_SUCCESS, Some(array)),
-        Err("Schunk does not contain a B2ND metalayer")
-        | Err("Missing b2nd metalayer")
-        | Err("Missing caterva metalayer") => (BLOSC2_ERROR_METALAYER_NOT_FOUND, None),
-        Err("Invalid B2ND ndim") => (BLOSC2_ERROR_FAILURE, None),
-        Err(CHUNK_COUNT_MISMATCH | CHUNK_SIZE_MISMATCH) => (BLOSC2_ERROR_INVALID_HEADER, None),
-        Err(_) => (BLOSC2_ERROR_INVALID_PARAM, None),
+    if let Err(err) = meta_of_schunk(&schunk) {
+        let code = match err {
+            // As C says for metadata that it cannot read.
+            Error::Frame(_) => BLOSC2_ERROR_FAILURE,
+            err => b2nd_array_error_code(err),
+        };
+        return (code, None);
     }
+    b2nd_array_result_to_c(B2ndArray::from_schunk(schunk))
 }
 
 /// C-name alias for [`B2ndArray::from_contiguous_frame`].
-pub fn b2nd_from_cframe(frame: &[u8], copy: bool) -> Result<B2ndArray, String> {
+pub fn b2nd_from_cframe(frame: &[u8], copy: bool) -> Result<B2ndArray, Error> {
     if !copy {
-        return Err("copy=false requires owned frame buffer".into());
+        return Err(Error::Invalid("copy=false requires owned frame buffer"));
     }
     B2ndArray::from_contiguous_frame(frame)
 }
@@ -829,9 +817,12 @@ pub fn b2nd_from_cframe_c(frame: &[u8], cframe_len: i64, copy: bool) -> (i32, Op
         Ok(frame) => frame,
         Err(_) => return (BLOSC2_ERROR_FAILURE, None),
     };
-    match b2nd_from_cframe(frame, copy) {
-        Ok(array) => (BLOSC2_ERROR_SUCCESS, Some(array)),
-        Err(err) => (b2nd_frame_error_code(&err), None),
+    if !copy {
+        return (BLOSC2_ERROR_INVALID_PARAM, None);
+    }
+    match Schunk::from_contiguous_frame(frame) {
+        Ok(schunk) => b2nd_from_schunk_c(schunk),
+        Err(_) => (BLOSC2_ERROR_FAILURE, None),
     }
 }
 
@@ -850,7 +841,7 @@ pub fn b2nd_refresh(array: &mut B2ndArray) -> i32 {
 }
 
 /// C-name alias for [`B2ndArray::to_contiguous_frame`].
-pub fn b2nd_to_cframe(array: &B2ndArray) -> std::io::Result<Vec<u8>> {
+pub fn b2nd_to_cframe(array: &B2ndArray) -> Result<Vec<u8>, Error> {
     array.to_contiguous_frame()
 }
 
@@ -889,22 +880,19 @@ pub fn b2nd_free_option_c(array: Option<B2ndArray>) -> i32 {
 }
 
 /// C-name alias for [`B2ndArray::open`].
-pub fn b2nd_open(path: impl AsRef<Path>) -> Result<B2ndArray, String> {
+pub fn b2nd_open(path: impl AsRef<Path>) -> Result<B2ndArray, Error> {
     B2ndArray::open(path)
 }
 
 /// C-style status adapter for [`B2ndArray::open`].
 pub fn b2nd_open_c(path: impl AsRef<Path>) -> (i32, Option<B2ndArray>) {
-    match B2ndArray::open(path) {
-        Ok(array) => (BLOSC2_ERROR_SUCCESS, Some(array)),
-        Err(err) => (b2nd_open_error_code(&err), None),
-    }
+    b2nd_open_offset_c(path, 0)
 }
 
 /// C-name alias for [`B2ndArray::open_frame_at`].
-pub fn b2nd_open_offset(path: impl AsRef<Path>, offset: i64) -> Result<B2ndArray, String> {
+pub fn b2nd_open_offset(path: impl AsRef<Path>, offset: i64) -> Result<B2ndArray, Error> {
     if offset < 0 {
-        return Err("Invalid frame offset".into());
+        return Err(Error::Invalid("Invalid frame offset"));
     }
     B2ndArray::open_frame_at(path, offset as u64)
 }
@@ -913,11 +901,13 @@ pub fn b2nd_open_offset(path: impl AsRef<Path>, offset: i64) -> Result<B2ndArray
 pub fn b2nd_open_offset_c(path: impl AsRef<Path>, offset: i64) -> (i32, Option<B2ndArray>) {
     let offset = match u64::try_from(offset) {
         Ok(offset) => offset,
-        Err(_) => return (BLOSC2_ERROR_NULL_POINTER, None),
+        Err(_) => return (BLOSC2_ERROR_FAILURE, None),
     };
-    match B2ndArray::open_frame_at(path, offset) {
-        Ok(array) => (BLOSC2_ERROR_SUCCESS, Some(array)),
-        Err(err) => (b2nd_open_error_code(&err), None),
+    // C has this code for everything that is wrong with the frame.
+    match Schunk::open_frame_at(path, offset) {
+        Ok(schunk) => b2nd_from_schunk_c(schunk),
+        Err(Error::Lock(_)) => (BLOSC2_ERROR_LOCK, None),
+        Err(_) => (BLOSC2_ERROR_FAILURE, None),
     }
 }
 
@@ -926,19 +916,22 @@ pub fn b2nd_save(array: &B2ndArray, path: impl AsRef<Path>) -> i32 {
     array
         .save(path)
         .map(|()| BLOSC2_ERROR_SUCCESS)
-        .unwrap_or_else(|err| b2nd_file_write_error_code(&err))
+        .unwrap_or_else(b2nd_file_write_error_code)
 }
 
 /// C-name alias for [`B2ndArray::save_append`].
 pub fn b2nd_save_append(array: &B2ndArray, path: impl AsRef<Path>) -> i64 {
     match array.save_append(path) {
         Ok(offset) => i64::try_from(offset).unwrap_or(i64::from(BLOSC2_ERROR_FILE_WRITE)),
-        Err(err) => i64::from(b2nd_file_write_error_code(&err)),
+        Err(err) => i64::from(b2nd_file_write_error_code(err)),
     }
 }
 
-fn b2nd_file_write_error_code(err: &std::io::Error) -> i32 {
-    match err.kind() {
+fn b2nd_file_write_error_code(err: Error) -> i32 {
+    if let Error::Lock(_) = err {
+        return BLOSC2_ERROR_LOCK;
+    }
+    match std::io::Error::from(err).kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
             BLOSC2_ERROR_FILE_OPEN
         }
@@ -947,7 +940,7 @@ fn b2nd_file_write_error_code(err: &std::io::Error) -> i32 {
 }
 
 /// C-name alias for [`B2ndArray::to_dense_buffer`].
-pub fn b2nd_to_cbuffer_vec(array: &B2ndArray) -> Result<Vec<u8>, &'static str> {
+pub fn b2nd_to_cbuffer_vec(array: &B2ndArray) -> Result<Vec<u8>, Error> {
     array.to_dense_buffer()
 }
 
@@ -1110,7 +1103,7 @@ pub fn b2nd_print_meta_to_buffer_c(array: &B2ndArray, dest: &mut [u8], buffersiz
 }
 
 /// C-name alias for [`B2ndArray::expand_dims_view`].
-pub fn b2nd_expand_dims(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray, &'static str> {
+pub fn b2nd_expand_dims(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray, Error> {
     b2nd_expand_dims_view_c(array, axes)
 }
 
@@ -1136,7 +1129,7 @@ pub fn b2nd_expand_dims_final_c(
 }
 
 /// C-name alias for [`B2ndArray::squeeze_view`].
-pub fn b2nd_squeeze(array: &B2ndArray) -> Result<B2ndArray, &'static str> {
+pub fn b2nd_squeeze(array: &B2ndArray) -> Result<B2ndArray, Error> {
     array.squeeze_view()
 }
 
@@ -1146,7 +1139,7 @@ pub fn b2nd_squeeze_c(array: &B2ndArray) -> (i32, Option<B2ndArray>) {
 }
 
 /// C-name alias for [`B2ndArray::squeeze_index_view`].
-pub fn b2nd_squeeze_index(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray, &'static str> {
+pub fn b2nd_squeeze_index(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray, Error> {
     b2nd_squeeze_index_view_c(array, axes)
 }
 
@@ -1154,7 +1147,7 @@ pub fn b2nd_squeeze_index(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray,
 pub fn b2nd_squeeze_index_c(array: &B2ndArray, axes: &[bool]) -> (i32, Option<B2ndArray>) {
     match b2nd_squeeze_index_view_c(array, axes) {
         Ok(array) => (BLOSC2_ERROR_SUCCESS, Some(array)),
-        Err(err) => (b2nd_squeeze_error_code(err), None),
+        Err(err) => (b2nd_selection_error_code(err), None),
     }
 }
 
@@ -1164,7 +1157,7 @@ pub fn b2nd_copy(
     meta: B2ndMeta,
     cparams: CParams,
     dparams: DParams,
-) -> Result<B2ndArray, &'static str> {
+) -> Result<B2ndArray, Error> {
     array.copy_with_meta(meta, cparams, dparams)
 }
 
@@ -1208,7 +1201,7 @@ pub fn b2nd_concatenate(
     meta: B2ndMeta,
     cparams: CParams,
     dparams: DParams,
-) -> Result<Option<B2ndArray>, &'static str> {
+) -> Result<Option<B2ndArray>, Error> {
     if copy {
         array
             .concatenate_with_meta(other, axis, meta, cparams, dparams)
@@ -1317,7 +1310,7 @@ pub fn b2nd_get_slice(
     meta: B2ndMeta,
     cparams: CParams,
     dparams: DParams,
-) -> Result<B2ndArray, &'static str> {
+) -> Result<B2ndArray, Error> {
     b2nd_get_slice_array_with_meta_c(array, start, stop, meta, cparams, dparams, &[])
 }
 
@@ -1380,7 +1373,7 @@ pub fn b2nd_get_slice_cbuffer_vec(
     start: &[i64],
     stop: &[i64],
     buffershape: &[i64],
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, Error> {
     array.slice_to_dense_buffer(start, stop, buffershape)
 }
 
@@ -1460,7 +1453,7 @@ pub fn b2nd_get_slice_cbuffer_c(
         let slice = validate_slice_bounds(&array.meta, start, stop)?;
         let required_len = dense_region_required_len(buffershape, &slice.extents, typesize)?;
         if buffersize < required_len {
-            return Err("Invalid B2ND destination buffer size");
+            return Err(Error::Invalid("Invalid B2ND destination buffer size"));
         }
         Ok(Some((slice, typesize, required_len)))
     })();
@@ -1508,7 +1501,7 @@ pub fn b2nd_get_slice_nchunks_vec(
     array: &B2ndArray,
     start: &[i64],
     stop: &[i64],
-) -> Result<Vec<i64>, &'static str> {
+) -> Result<Vec<i64>, Error> {
     array.get_slice_nchunks(start, stop)
 }
 
@@ -1521,14 +1514,11 @@ pub fn b2nd_get_slice_nchunks(
     slice_nchunks_to_c(array.get_slice_nchunks(start, stop))
 }
 
-fn slice_nchunks_to_c(result: Result<Vec<i64>, &'static str>) -> (i64, Option<Vec<i64>>) {
+fn slice_nchunks_to_c(result: Result<Vec<i64>, Error>) -> (i64, Option<Vec<i64>>) {
     match result {
         Ok(chunks) if chunks.is_empty() => (0, None),
         Ok(chunks) => (chunks.len() as i64, Some(chunks)),
-        Err(CHUNK_COUNT_MISMATCH | CHUNK_SIZE_MISMATCH) => {
-            (i64::from(BLOSC2_ERROR_INVALID_HEADER), None)
-        }
-        Err(_) => (i64::from(BLOSC2_ERROR_INVALID_PARAM), None),
+        Err(err) => (i64::from(b2nd_array_error_code(err)), None),
     }
 }
 
@@ -1550,17 +1540,17 @@ fn slice_nchunks(
     schunk: &Schunk,
     start: &[i64],
     stop: &[i64],
-) -> Result<Vec<i64>, &'static str> {
+) -> Result<Vec<i64>, Error> {
     let ndim = meta.ndim();
     if start.len() != ndim || stop.len() != ndim {
-        return Err("B2ND slice rank does not match array rank");
+        return Err(Error::Invalid("B2ND slice rank does not match array rank"));
     }
     if meta.nitems()? == 0 {
         return Ok(Vec::new());
     }
     for dim in 0..ndim {
         if start[dim] < 0 || stop[dim] < 0 {
-            return Err("Invalid B2ND slice bounds");
+            return Err(Error::Invalid("Invalid B2ND slice bounds"));
         }
         if start[dim] >= stop[dim] || start[dim] >= meta.shape[dim] {
             return Ok(Vec::new());
@@ -1588,11 +1578,13 @@ fn slice_nchunks(
         .collect()
 }
 
-const SHAPE_CHANGED: &str = "Somebody else changed the shape of the B2ND array in the frame \
-    file; this one has the new shape now, and was not resized";
+const SHAPE_CHANGED: Error = Error::Changed(
+    "Somebody else changed the shape of the B2ND array in the frame \
+    file; this one has the new shape now, and was not resized",
+);
 
 /// Number of chunks that `meta` asks for, all of which `schunk` has.
-fn preflight_chunk_count(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, &'static str> {
+fn preflight_chunk_count(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, Error> {
     schunk.check_not_outdated()?;
     let chunk_grid = chunk_grid(meta)?;
     let chunk_count = product_usize(&chunk_grid)?;
@@ -1606,7 +1598,7 @@ fn preflight_chunk_count(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, &'st
 }
 
 /// Check that a super-chunk does not contradict its metadata, as damaged frames do.
-fn check_schunk_matches_meta(meta: &B2ndMeta, schunk: &Schunk) -> Result<(), &'static str> {
+fn check_schunk_matches_meta(meta: &B2ndMeta, schunk: &Schunk) -> Result<(), Error> {
     let nchunks = schunk.nchunks() as usize;
     if product_usize(&chunk_grid(meta)?).map_or(true, |needed| nchunks < needed) {
         return Err(CHUNK_COUNT_MISMATCH);
@@ -1622,12 +1614,12 @@ fn check_schunk_matches_meta(meta: &B2ndMeta, schunk: &Schunk) -> Result<(), &'s
 
 /// Padded chunk size in bytes. The metadata may come from a damaged frame,
 /// so check it against the super-chunk before anything is allocated from it.
-fn checked_chunk_nbytes(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, &'static str> {
+fn checked_chunk_nbytes(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, Error> {
     let chunk_nbytes = extchunk_nitems(meta)?
         .checked_mul(b2nd_cparams_typesize(&schunk.cparams)?)
-        .ok_or("B2ND chunk too large")?;
+        .ok_or(Error::TooLarge("B2ND chunk too large"))?;
     if chunk_nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
-        return Err("B2ND chunk too large");
+        return Err(Error::TooLarge("B2ND chunk too large"));
     }
     if schunk.nchunks() > 0 {
         let stored = match schunk.chunksize {
@@ -1643,7 +1635,7 @@ fn checked_chunk_nbytes(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, &'sta
 }
 
 /// The shapes and dtype that the b2nd or caterva metalayer of `schunk` holds.
-fn meta_of_schunk(schunk: &Schunk) -> Result<B2ndMeta, &'static str> {
+fn meta_of_schunk(schunk: &Schunk) -> Result<B2ndMeta, Error> {
     meta_of_layers(&schunk.metalayers, b2nd_cparams_typesize(&schunk.cparams)?)
 }
 
@@ -1655,10 +1647,7 @@ pub(crate) fn array_meta(
     meta_of_layers(layers, b2nd_cparams_typesize(cparams).ok()?).ok()
 }
 
-fn meta_of_layers(
-    layers: &[crate::schunk::Metalayer],
-    typesize: usize,
-) -> Result<B2ndMeta, &'static str> {
+fn meta_of_layers(layers: &[crate::schunk::Metalayer], typesize: usize) -> Result<B2ndMeta, Error> {
     let content = |name: &str| {
         let layer = layers.iter().find(|layer| layer.name == name);
         layer.map(|layer| &layer.content[..])
@@ -1668,7 +1657,7 @@ fn meta_of_layers(
     } else if let Some(content) = content(CATERVA_METALAYER_NAME) {
         B2ndMeta::deserialize_caterva(content, typesize)
     } else {
-        Err("Schunk does not contain a B2ND metalayer")
+        Err(Error::NotB2nd("Schunk does not contain a B2ND metalayer"))
     }
 }
 
@@ -1777,7 +1766,7 @@ pub fn b2nd_get_sparse_cbuffer(
 ) -> i32 {
     let present = match array.present() {
         Ok(present) => present,
-        Err(err) => return b2nd_selection_error_code(err),
+        Err(err) => return b2nd_array_error_code(err),
     };
     let array = present.get();
     if coords.is_empty() {
@@ -1793,7 +1782,7 @@ pub fn b2nd_get_sparse_cbuffer(
     }
     match array.select_sparse_into(coords, || Ok(dest)) {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
-        Err(err) => b2nd_selection_error_code(err),
+        Err(err) => b2nd_array_error_code(err),
     }
 }
 
@@ -1801,7 +1790,7 @@ pub fn b2nd_get_sparse_cbuffer(
 pub fn b2nd_get_orthogonal_selection(
     array: &B2ndArray,
     selection: &[Vec<i64>],
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, Error> {
     array.select_orthogonal(selection)
 }
 
@@ -1810,7 +1799,7 @@ pub fn b2nd_get_orthogonal_selection_cbuffer(
     array: &B2ndArray,
     selection: &[Vec<i64>],
     buffershape: &[i64],
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, Error> {
     array.orthogonal_selection_to_dense_buffer(selection, buffershape)
 }
 
@@ -1867,7 +1856,7 @@ impl B2ndArray {
         buffershape: &[i64],
         dest: &mut [u8],
         buffersize: usize,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         let (coords, extents, _) = validate_orthogonal_selection(&self.meta, selection)?;
         validate_orthogonal_buffershape(buffershape, &extents)?;
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
@@ -1878,7 +1867,7 @@ impl B2ndArray {
         let dest = dest
             .get_mut(..buffersize)
             .and_then(|dest| dest.get_mut(..required_len))
-            .ok_or("B2ND destination too small")?;
+            .ok_or(Error::TooSmall("B2ND destination too small"))?;
         self.read_orthogonal_selection_chunks(&coords, buffershape, dest, typesize)
     }
 }
@@ -1933,7 +1922,7 @@ pub fn b2nd_set_orthogonal_selection(
     array: &mut B2ndArray,
     selection: &[Vec<i64>],
     data: &[u8],
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     array.set_orthogonal_selection(selection, data)
 }
 
@@ -1943,7 +1932,7 @@ pub fn b2nd_set_orthogonal_selection_cbuffer(
     selection: &[Vec<i64>],
     buffershape: &[i64],
     data: &[u8],
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     array.set_orthogonal_selection_from_dense_buffer(selection, buffershape, data)
 }
 
@@ -2038,7 +2027,7 @@ pub fn b2nd_resize(
     array: &mut B2ndArray,
     new_shape: Vec<i64>,
     start: Option<&[i64]>,
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     array.resize_with_start(new_shape, start)
 }
 
@@ -2056,7 +2045,7 @@ pub fn b2nd_insert(
     data: &[u8],
     axis: usize,
     start: i64,
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     array.insert_dense_buffer(axis, start, data)
 }
 
@@ -2102,7 +2091,7 @@ pub fn b2nd_insert_axis_c(
 /// the appended items then end up in the wrong place or are not reachable at all.
 /// Use [`B2ndArray::append`] or [`B2ndArray::append_dense_buffer`] to always
 /// append dense data.
-pub fn b2nd_append(array: &mut B2ndArray, data: &[u8], axis: usize) -> Result<(), &'static str> {
+pub fn b2nd_append(array: &mut B2ndArray, data: &[u8], axis: usize) -> Result<(), Error> {
     array.atomic_mutation(|array| {
         // The C API accepts an entire padded chunk in addition to dense input.
         if array.try_append_full_chunk(axis, None, data)? {
@@ -2134,12 +2123,7 @@ pub fn b2nd_append_axis_c(array: &mut B2ndArray, data: &[u8], buffersize: i64, a
 }
 
 /// C-name alias for [`B2ndArray::delete`].
-pub fn b2nd_delete(
-    array: &mut B2ndArray,
-    axis: usize,
-    start: i64,
-    len: i64,
-) -> Result<(), &'static str> {
+pub fn b2nd_delete(array: &mut B2ndArray, axis: usize, start: i64, len: i64) -> Result<(), Error> {
     array.delete(axis, start, len)
 }
 
@@ -2187,28 +2171,29 @@ fn b2nd_checked_cbuffer_prefix(data: &[u8], buffersize: i64) -> Result<&[u8], i3
     data.get(..buffersize).ok_or(BLOSC2_ERROR_INVALID_PARAM)
 }
 
-fn b2nd_special_size_preflight(meta: &B2ndMeta, cparams: &CParams) -> Result<(), &'static str> {
+fn b2nd_special_size_preflight(meta: &B2ndMeta, cparams: &CParams) -> Result<(), Error> {
     meta.validate()?;
     let typesize = b2nd_cparams_typesize(cparams)?;
     let chunk_nbytes = extchunk_nitems(meta)?
         .checked_mul(typesize)
-        .ok_or("B2ND chunk too large")?;
+        .ok_or(Error::TooLarge("B2ND chunk too large"))?;
     if chunk_nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
-        return Err("B2ND chunk too large");
+        return Err(Error::TooLarge("B2ND chunk too large"));
     }
     let block_nbytes = product_i32(&meta.blockshape)?
         .checked_mul(typesize)
-        .ok_or("B2ND block too large")?;
+        .ok_or(Error::Invalid("B2ND block too large"))?;
     if block_nbytes > BLOSC2_MAXBLOCKSIZE {
-        return Err("B2ND block too large");
+        return Err(Error::Invalid("B2ND block too large"));
     }
     Ok(())
 }
 
-fn b2nd_cparams_typesize(cparams: &CParams) -> Result<usize, &'static str> {
-    let typesize = usize::try_from(cparams.typesize).map_err(|_| "Invalid typesize")?;
+fn b2nd_cparams_typesize(cparams: &CParams) -> Result<usize, Error> {
+    let typesize =
+        usize::try_from(cparams.typesize).map_err(|_| Error::Invalid("Invalid typesize"))?;
     if typesize == 0 {
-        return Err("Invalid typesize");
+        return Err(Error::Invalid("Invalid typesize"));
     }
     Ok(typesize)
 }
@@ -2249,7 +2234,7 @@ fn b2nd_c_shaped_selection(
     Ok(out)
 }
 
-fn b2nd_array_result_to_c(result: Result<B2ndArray, &'static str>) -> (i32, Option<B2ndArray>) {
+fn b2nd_array_result_to_c(result: Result<B2ndArray, Error>) -> (i32, Option<B2ndArray>) {
     match result {
         Ok(array) => (BLOSC2_ERROR_SUCCESS, Some(array)),
         Err(err) => (b2nd_array_error_code(err), None),
@@ -2258,12 +2243,12 @@ fn b2nd_array_result_to_c(result: Result<B2ndArray, &'static str>) -> (i32, Opti
 
 fn b2nd_ctx_array_result_to_c(
     ctx: &B2ndContext,
-    result: Result<B2ndArray, &'static str>,
+    result: Result<B2ndArray, Error>,
 ) -> (i32, Option<B2ndArray>) {
     match result {
         Ok(array) => match finish_ctx_array_storage(ctx, array) {
             Ok(array) => (BLOSC2_ERROR_SUCCESS, Some(array)),
-            Err(err) => (b2nd_ctx_storage_error_code(&err), None),
+            Err(err) => (b2nd_array_error_code(err), None),
         },
         Err(err) => (b2nd_array_error_code(err), None),
     }
@@ -2272,18 +2257,18 @@ fn b2nd_ctx_array_result_to_c(
 /// Build an array where the context wants it. A new file gets the chunks one by one.
 fn b2nd_ctx_build_to_c(
     ctx: &B2ndContext,
-    build: impl FnOnce(Option<NewFile<'_>>) -> Result<B2ndArray, BuildError>,
+    build: impl FnOnce(Option<NewFile<'_>>) -> Result<B2ndArray, Error>,
 ) -> (i32, Option<B2ndArray>) {
     let storage = ctx.storage.as_ref();
     let target = storage.and_then(|storage| Some((storage.contiguous, storage.urlpath.as_ref()?)));
     // Without items there are no chunks for a file.
     let target = target.filter(|_| !ctx.meta.shape.contains(&0));
     let Some((contiguous, path)) = target else {
-        return b2nd_ctx_array_result_to_c(ctx, build(None).map_err(BuildError::in_memory));
+        return b2nd_ctx_array_result_to_c(ctx, build(None));
     };
     let path = normalized_path(path.as_path());
     if path.as_ref().exists() {
-        return (b2nd_ctx_storage_error_code(DESTINATION_EXISTS), None);
+        return (b2nd_array_error_code(DESTINATION_EXISTS), None);
     }
     let file = NewFile {
         path: path.as_ref(),
@@ -2294,8 +2279,7 @@ fn b2nd_ctx_build_to_c(
     };
     match build(Some(file)) {
         Ok(array) => (BLOSC2_ERROR_SUCCESS, Some(array)),
-        Err(BuildError::Data(err)) => (b2nd_array_error_code(err), None),
-        Err(BuildError::File(err)) => (b2nd_ctx_storage_error_code(&err), None),
+        Err(err) => (b2nd_array_error_code(err), None),
     }
 }
 
@@ -2307,7 +2291,7 @@ fn b2nd_get_slice_array_with_meta_c(
     cparams: CParams,
     dparams: DParams,
     metalayers: &[(&str, &[u8])],
-) -> Result<B2ndArray, &'static str> {
+) -> Result<B2ndArray, Error> {
     let extents_as_i64 = slice_extents_without_source_bounds(&array.meta, start, stop)?;
     meta.shape = extents_as_i64.clone();
     if product_i64(&extents_as_i64)? == 0 {
@@ -2320,9 +2304,9 @@ fn b2nd_get_slice_array_with_meta_c(
     array.slice_with_meta_and_metalayers(start, stop, meta, cparams, dparams, metalayers)
 }
 
-const DESTINATION_EXISTS: &str = "B2ND destination already exists";
+const DESTINATION_EXISTS: Error = Error::CannotWrite("B2ND destination already exists");
 
-fn finish_ctx_array_storage(ctx: &B2ndContext, mut array: B2ndArray) -> Result<B2ndArray, String> {
+fn finish_ctx_array_storage(ctx: &B2ndContext, mut array: B2ndArray) -> Result<B2ndArray, Error> {
     let Some(storage) = &ctx.storage else {
         return Ok(array);
     };
@@ -2337,17 +2321,12 @@ fn finish_ctx_array_storage(ctx: &B2ndContext, mut array: B2ndArray) -> Result<B
 
     let path = normalized_path(urlpath.as_path());
     if path.as_ref().exists() {
-        return Err(DESTINATION_EXISTS.to_string());
+        return Err(DESTINATION_EXISTS);
     }
     if storage.contiguous {
-        array
-            .schunk
-            .write_contiguous_frame_path(path.as_ref())
-            .map_err(|err| format!("Failed to write B2ND frame: {err}"))?;
+        array.schunk.write_contiguous_frame_path(path.as_ref())?;
     } else {
-        array
-            .save_sframe(path.as_ref())
-            .map_err(|err| format!("Failed to write B2ND sparse frame: {err}"))?;
+        array.save_sframe(path.as_ref())?;
     }
     let mut opened = B2ndArray::open(path.as_ref())?;
     // Like in C, the array keeps working with the parameters of the context.
@@ -2356,10 +2335,10 @@ fn finish_ctx_array_storage(ctx: &B2ndContext, mut array: B2ndArray) -> Result<B
     Ok(opened)
 }
 
-fn b2nd_expand_dims_view_c(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray, &'static str> {
+fn b2nd_expand_dims_view_c(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray, Error> {
     array.ensure_viewable_metalayers()?;
     if axes.len() > B2ND_MAX_DIM {
-        return Err("Invalid B2ND ndim");
+        return Err(Error::Invalid("Invalid B2ND ndim"));
     }
     let mut old_axis = 0usize;
     let mut meta = array.meta.clone();
@@ -2373,7 +2352,9 @@ fn b2nd_expand_dims_view_c(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray
             meta.blockshape.push(1);
         } else {
             if old_axis == array.meta.ndim() {
-                return Err("B2ND expand_dims axes do not match array rank");
+                return Err(Error::Invalid(
+                    "B2ND expand_dims axes do not match array rank",
+                ));
             }
             meta.shape.push(array.meta.shape[old_axis]);
             meta.chunkshape.push(array.meta.chunkshape[old_axis]);
@@ -2384,87 +2365,38 @@ fn b2nd_expand_dims_view_c(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray
     array.view_with_meta(meta)
 }
 
-fn b2nd_squeeze_index_view_c(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray, &'static str> {
+fn b2nd_squeeze_index_view_c(array: &B2ndArray, axes: &[bool]) -> Result<B2ndArray, Error> {
     let ndim = array.meta.ndim();
     if axes.len() < ndim {
-        return Err("B2ND squeeze axes do not match array rank");
+        return Err(Error::Invalid("B2ND squeeze axes do not match array rank"));
     }
     array.squeeze_index_view(&axes[..ndim])
 }
 
-fn b2nd_array_error_code(err: &str) -> i32 {
+fn b2nd_array_error_code(err: Error) -> i32 {
     match err {
-        "B2ND chunk too large" => BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED,
-        "B2ND dtype too large" | "Invalid B2ND dtype format" => BLOSC2_ERROR_FAILURE,
-        "Schunk does not contain a B2ND metalayer"
-        | "Missing b2nd metalayer"
-        | "Missing caterva metalayer" => BLOSC2_ERROR_METALAYER_NOT_FOUND,
-        _ => BLOSC2_ERROR_INVALID_PARAM,
+        // C has no code of its own for a dtype that cannot be stored.
+        Error::TooLarge("B2ND dtype too large") | Error::Invalid("Invalid B2ND dtype format") => {
+            BLOSC2_ERROR_FAILURE
+        }
+        Error::OutOfRange(_) | Error::NotAllowed(_) | Error::TooSmall(_) => {
+            BLOSC2_ERROR_INVALID_PARAM
+        }
+        // Another shape than the one that the caller knows.
+        Error::Changed(_) => BLOSC2_ERROR_DATA,
+        Error::Io { .. } => match err.code() {
+            BLOSC2_ERROR_FILE_OPEN => BLOSC2_ERROR_FILE_OPEN,
+            _ => BLOSC2_ERROR_FILE_WRITE,
+        },
+        err => err.code(),
     }
 }
 
-fn b2nd_ctx_storage_error_code(err: &str) -> i32 {
-    if err == DESTINATION_EXISTS {
-        BLOSC2_ERROR_FILE_WRITE
-    } else if err.contains("Failed to read file")
-        || err.contains("Failed to open")
-        || err.contains("No such file")
-    {
-        BLOSC2_ERROR_FILE_OPEN
-    } else {
-        BLOSC2_ERROR_FILE_WRITE
-    }
-}
-
-fn b2nd_frame_error_code(err: &str) -> i32 {
-    if matches!(
-        err,
-        "Schunk does not contain a B2ND metalayer"
-            | "Missing b2nd metalayer"
-            | "Missing caterva metalayer"
-    ) {
-        BLOSC2_ERROR_METALAYER_NOT_FOUND
-    } else if err == "copy=false requires owned frame buffer" {
-        BLOSC2_ERROR_INVALID_PARAM
-    } else if matches!(err, CHUNK_COUNT_MISMATCH | CHUNK_SIZE_MISMATCH) {
-        BLOSC2_ERROR_INVALID_HEADER
-    } else {
-        BLOSC2_ERROR_FAILURE
-    }
-}
-
-fn b2nd_squeeze_error_code(err: &str) -> i32 {
+/// For functions that take coordinates or dimensions.
+fn b2nd_selection_error_code(err: Error) -> i32 {
     match err {
-        "Cannot squeeze a non-singleton B2ND dimension" => BLOSC2_ERROR_INVALID_INDEX,
-        _ => BLOSC2_ERROR_INVALID_PARAM,
-    }
-}
-
-fn b2nd_selection_error_code(err: &str) -> i32 {
-    match err {
-        "Invalid B2ND selection coordinate" => BLOSC2_ERROR_INVALID_INDEX,
-        _ => BLOSC2_ERROR_INVALID_PARAM,
-    }
-}
-
-fn b2nd_open_error_code(err: &str) -> i32 {
-    if err.contains("Failed to read file")
-        || err.contains("Failed to open")
-        || err.contains("No such file")
-        || err.contains("Permission denied")
-    {
-        BLOSC2_ERROR_NULL_POINTER
-    } else if matches!(
-        err,
-        "Schunk does not contain a B2ND metalayer"
-            | "Missing b2nd metalayer"
-            | "Missing caterva metalayer"
-    ) {
-        BLOSC2_ERROR_METALAYER_NOT_FOUND
-    } else if matches!(err, CHUNK_COUNT_MISMATCH | CHUNK_SIZE_MISMATCH) {
-        BLOSC2_ERROR_INVALID_HEADER
-    } else {
-        BLOSC2_ERROR_INVALID_PARAM
+        Error::OutOfRange(_) => BLOSC2_ERROR_INVALID_INDEX,
+        err => b2nd_array_error_code(err),
     }
 }
 
@@ -2556,7 +2488,7 @@ impl B2ndMeta {
         blockshape: Vec<i32>,
         dtype: impl Into<String>,
         dtype_format: i8,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         let meta = Self {
             shape,
             chunkshape,
@@ -2574,9 +2506,9 @@ impl B2ndMeta {
         chunkshape: Vec<i32>,
         blockshape: Vec<i32>,
         typesize: usize,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         if typesize == 0 {
-            return Err("Invalid typesize");
+            return Err(Error::Invalid("Invalid typesize"));
         }
         Self::new(
             shape,
@@ -2593,44 +2525,44 @@ impl B2ndMeta {
     }
 
     /// Total number of items in the original (un-padded) array.
-    pub fn nitems(&self) -> Result<usize, &'static str> {
+    pub fn nitems(&self) -> Result<usize, Error> {
         product_i64(&self.shape)
     }
 
     /// Number of items in a single chunk.
-    pub fn chunk_nitems(&self) -> Result<usize, &'static str> {
+    pub fn chunk_nitems(&self) -> Result<usize, Error> {
         product_i32(&self.chunkshape)
     }
 
     /// Check that ranks, sizes and dtype satisfy all b2nd invariants.
-    pub fn validate(&self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<(), Error> {
         let ndim = self.shape.len();
         if ndim > B2ND_MAX_DIM {
-            return Err("Invalid B2ND ndim");
+            return Err(Error::Invalid("Invalid B2ND ndim"));
         }
         if self.chunkshape.len() != ndim || self.blockshape.len() != ndim {
-            return Err("B2ND shape ranks differ");
+            return Err(Error::Invalid("B2ND shape ranks differ"));
         }
         if self.dtype.len() > i32::MAX as usize {
-            return Err("B2ND dtype too large");
+            return Err(Error::Invalid("B2ND dtype too large"));
         }
         if !(0..=127).contains(&self.dtype_format) {
-            return Err("Invalid B2ND dtype format");
+            return Err(Error::Invalid("Invalid B2ND dtype format"));
         }
         for dim in 0..ndim {
             if self.shape[dim] < 0 {
-                return Err("Invalid B2ND shape");
+                return Err(Error::Invalid("Invalid B2ND shape"));
             }
             if self.shape[dim] == 0 {
                 if self.chunkshape[dim] < 0 || self.blockshape[dim] < 0 {
-                    return Err("Invalid B2ND chunk or block shape");
+                    return Err(Error::Invalid("Invalid B2ND chunk or block shape"));
                 }
                 // C allows an empty dimension to have no chunks, but not chunks without blocks.
                 if self.chunkshape[dim] != 0 && self.blockshape[dim] == 0 {
-                    return Err("Invalid B2ND chunk or block shape");
+                    return Err(Error::Invalid("Invalid B2ND chunk or block shape"));
                 }
             } else if self.chunkshape[dim] <= 0 || self.blockshape[dim] <= 0 {
-                return Err("Invalid B2ND chunk or block shape");
+                return Err(Error::Invalid("Invalid B2ND chunk or block shape"));
             }
         }
         self.check_products()
@@ -2638,32 +2570,32 @@ impl B2ndMeta {
 
     /// The limits of C for the sizes that it computes from the shapes: 64 bits for those
     /// of an array and 32 bits for those of a chunk or block.
-    fn check_products(&self) -> Result<(), &'static str> {
+    fn check_products(&self) -> Result<(), Error> {
         let mut padded_shape = Vec::with_capacity(self.ndim());
         for (&dim, &chunk) in self.shape.iter().zip(&self.chunkshape) {
             let chunk = i64::from(chunk);
             padded_shape.push(match chunk {
                 0 => 0,
                 _ => (dim.checked_add((chunk - dim % chunk) % chunk))
-                    .ok_or("B2ND shape too large")?,
+                    .ok_or(Error::Invalid("B2ND shape too large"))?,
             });
         }
         for shape in [&self.shape, &padded_shape] {
             if i64::try_from(product_i64(shape)?).is_err() {
-                return Err("B2ND shape too large");
+                return Err(Error::Invalid("B2ND shape too large"));
             }
         }
         if i32::try_from(product_i32(&self.chunkshape)?).is_err() {
-            return Err("B2ND chunk shape too large");
+            return Err(Error::Invalid("B2ND chunk shape too large"));
         }
         if i32::try_from(product_i32(&self.blockshape)?).is_err() {
-            return Err("B2ND block shape too large");
+            return Err(Error::Invalid("B2ND block shape too large"));
         }
         Ok(())
     }
 
     /// Encode the metadata as a msgpack buffer suitable for the b2nd metalayer.
-    pub fn serialize(&self) -> Result<Vec<u8>, &'static str> {
+    pub fn serialize(&self) -> Result<Vec<u8>, Error> {
         self.validate()?;
         let ndim = self.ndim();
 
@@ -2700,43 +2632,40 @@ impl B2ndMeta {
 
     /// Decode the msgpack buffer stored in the b2nd metalayer back into a
     /// validated [`B2ndMeta`].
-    pub fn deserialize(data: &[u8]) -> Result<Self, &'static str> {
+    pub fn deserialize(data: &[u8]) -> Result<Self, Error> {
         Self::deserialize_inner(data, None)
     }
 
-    fn deserialize_legacy_optional_dtype(
-        data: &[u8],
-        typesize: usize,
-    ) -> Result<Self, &'static str> {
+    fn deserialize_legacy_optional_dtype(data: &[u8], typesize: usize) -> Result<Self, Error> {
         Self::deserialize_legacy_optional_dtype_with_info(data, typesize)
             .map(|decoded| decoded.meta)
     }
 
-    fn deserialize_caterva(data: &[u8], typesize: usize) -> Result<Self, &'static str> {
+    fn deserialize_caterva(data: &[u8], typesize: usize) -> Result<Self, Error> {
         Self::deserialize_caterva_with_info(data, typesize).map(|decoded| decoded.meta)
     }
 
     fn deserialize_legacy_optional_dtype_with_info(
         data: &[u8],
         _typesize: usize,
-    ) -> Result<B2ndMetaDecode, &'static str> {
+    ) -> Result<B2ndMetaDecode, Error> {
         Self::deserialize_inner_with_info(data, Some(B2ND_DEFAULT_DTYPE.to_string()))
     }
 
     fn deserialize_caterva_with_info(
         data: &[u8],
         typesize: usize,
-    ) -> Result<B2ndMetaDecode, &'static str> {
+    ) -> Result<B2ndMetaDecode, Error> {
         Self::deserialize_legacy_optional_dtype_with_info(data, typesize)
     }
 
-    fn deserialize_c(data: &[u8]) -> Result<B2ndMetaDecode, &'static str> {
+    fn deserialize_c(data: &[u8]) -> Result<B2ndMetaDecode, Error> {
         if data.len() < 3 {
-            return Err("Truncated B2ND metadata");
+            return Err(Error::Frame("truncated B2ND metadata"));
         }
         let ndim = data[2] as usize;
         if ndim > B2ND_MAX_DIM {
-            return Err("Invalid B2ND ndim");
+            return Err(Error::Frame("wrong number of B2ND dimensions"));
         }
         let mut pos = 3usize;
 
@@ -2764,19 +2693,22 @@ impl B2ndMeta {
         let (dtype, dtype_format, dtype_present) = if pos == data.len() {
             (String::new(), DTYPE_NUMPY_FORMAT, false)
         } else {
-            let dtype_format = *data.get(pos).ok_or("Truncated B2ND metadata")? as i8;
+            let dtype_format = *data
+                .get(pos)
+                .ok_or(Error::Frame("truncated B2ND metadata"))?
+                as i8;
             pos += 1;
             expect_byte(data, &mut pos, 0xdb)?;
             let dtype_len = read_i32(data, &mut pos)?;
             if dtype_len < 0 {
-                return Err("Invalid B2ND dtype length");
+                return Err(Error::Frame("B2ND dtype length"));
             }
             let dtype_len = dtype_len as usize;
             let end = pos
                 .checked_add(dtype_len)
-                .ok_or("Invalid B2ND dtype length")?;
+                .ok_or(Error::Frame("B2ND dtype length"))?;
             if end > data.len() {
-                return Err("Invalid B2ND metadata length");
+                return Err(Error::Frame("B2ND metadata length"));
             }
             let dtype = String::from_utf8_lossy(&data[pos..end]).into_owned();
             pos = end;
@@ -2797,26 +2729,26 @@ impl B2ndMeta {
         })
     }
 
-    fn deserialize_inner(data: &[u8], legacy_dtype: Option<String>) -> Result<Self, &'static str> {
+    fn deserialize_inner(data: &[u8], legacy_dtype: Option<String>) -> Result<Self, Error> {
         Self::deserialize_inner_with_info(data, legacy_dtype).map(|decoded| decoded.meta)
     }
 
     fn deserialize_inner_with_info(
         data: &[u8],
         legacy_dtype: Option<String>,
-    ) -> Result<B2ndMetaDecode, &'static str> {
+    ) -> Result<B2ndMetaDecode, Error> {
         let mut pos = 0usize;
         let fields = read_array_header(data, &mut pos)?;
         if fields != 7 && !(fields == 5 && legacy_dtype.is_some()) {
-            return Err("Invalid B2ND metadata");
+            return Err(Error::Frame("B2ND metadata"));
         }
         let version = read_fixint(data, &mut pos)?;
         if version != B2ND_METALAYER_VERSION {
-            return Err("Unsupported B2ND metalayer version");
+            return Err(Error::Frame("unsupported B2ND metalayer version"));
         }
         let ndim = read_fixint(data, &mut pos)? as usize;
         if ndim > B2ND_MAX_DIM {
-            return Err("Invalid B2ND ndim");
+            return Err(Error::Frame("wrong number of B2ND dimensions"));
         }
 
         expect_array_header(data, &mut pos, ndim)?;
@@ -2843,7 +2775,7 @@ impl B2ndMeta {
         let (dtype, dtype_format, dtype_present) = match legacy_dtype {
             Some(dtype) if pos == data.len() || fields == 5 => {
                 if pos != data.len() {
-                    return Err("Invalid B2ND metadata length");
+                    return Err(Error::Frame("B2ND metadata length"));
                 }
                 (dtype, DTYPE_NUMPY_FORMAT, false)
             }
@@ -2852,17 +2784,17 @@ impl B2ndMeta {
                 expect_byte(data, &mut pos, 0xdb)?;
                 let dtype_len = read_i32(data, &mut pos)?;
                 if dtype_len < 0 {
-                    return Err("Invalid B2ND dtype length");
+                    return Err(Error::Frame("B2ND dtype length"));
                 }
                 let dtype_len = dtype_len as usize;
                 let end = pos
                     .checked_add(dtype_len)
-                    .ok_or("Invalid B2ND dtype length")?;
+                    .ok_or(Error::Frame("B2ND dtype length"))?;
                 if end > data.len() {
-                    return Err("Invalid B2ND metadata length");
+                    return Err(Error::Frame("B2ND metadata length"));
                 }
                 let dtype = std::str::from_utf8(&data[pos..end])
-                    .map_err(|_| "B2ND dtype is not UTF-8")?
+                    .map_err(|_| Error::Invalid("B2ND dtype is not UTF-8"))?
                     .to_string();
                 // As in C, more bytes may follow: a metalayer keeps its size when a
                 // shorter dtype is stored in it.
@@ -2886,7 +2818,7 @@ impl B2ndArray {
     }
 
     /// Build a b2nd array filled with zeros, stored as Blosc2 special chunks.
-    pub fn zeros(meta: B2ndMeta, cparams: CParams, dparams: DParams) -> Result<Self, &'static str> {
+    pub fn zeros(meta: B2ndMeta, cparams: CParams, dparams: DParams) -> Result<Self, Error> {
         Self::zeros_with_metalayers(meta, cparams, dparams, &[])
     }
 
@@ -2896,17 +2828,13 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         Self::from_special(meta, cparams, dparams, BLOSC2_SPECIAL_ZERO, metalayers)
     }
 
     /// Build a b2nd array filled with uninitialized bytes, stored as Blosc2
     /// special chunks.
-    pub fn uninit(
-        meta: B2ndMeta,
-        cparams: CParams,
-        dparams: DParams,
-    ) -> Result<Self, &'static str> {
+    pub fn uninit(meta: B2ndMeta, cparams: CParams, dparams: DParams) -> Result<Self, Error> {
         Self::uninit_with_metalayers(meta, cparams, dparams, &[])
     }
 
@@ -2916,12 +2844,12 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         Self::from_special(meta, cparams, dparams, BLOSC2_SPECIAL_UNINIT, metalayers)
     }
 
     /// Build a b2nd array with uninitialized storage.
-    pub fn empty(meta: B2ndMeta, cparams: CParams, dparams: DParams) -> Result<Self, &'static str> {
+    pub fn empty(meta: B2ndMeta, cparams: CParams, dparams: DParams) -> Result<Self, Error> {
         Self::empty_with_metalayers(meta, cparams, dparams, &[])
     }
 
@@ -2931,13 +2859,13 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         Self::zeros_with_metalayers(meta, cparams, dparams, metalayers)
     }
 
     /// Build a b2nd array filled with NaNs, stored as Blosc2 special chunks.
     /// Materializing the data requires a 4- or 8-byte floating-point item.
-    pub fn nans(meta: B2ndMeta, cparams: CParams, dparams: DParams) -> Result<Self, &'static str> {
+    pub fn nans(meta: B2ndMeta, cparams: CParams, dparams: DParams) -> Result<Self, Error> {
         Self::nans_with_metalayers(meta, cparams, dparams, &[])
     }
 
@@ -2947,9 +2875,9 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         if cparams.typesize != 4 && cparams.typesize != 8 {
-            return Err("NaN special only valid for 4 or 8 byte types");
+            return Err(Error::Chunk("NaN special only valid for 4 or 8 byte types"));
         }
         Self::from_special(meta, cparams, dparams, BLOSC2_SPECIAL_NAN, metalayers)
     }
@@ -2959,7 +2887,7 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         Self::from_special(meta, cparams, dparams, BLOSC2_SPECIAL_NAN, metalayers)
     }
 
@@ -2969,7 +2897,7 @@ impl B2ndArray {
         value: &[u8],
         cparams: CParams,
         dparams: DParams,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         Self::full_with_metalayers(meta, value, cparams, dparams, &[])
     }
 
@@ -2980,10 +2908,12 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         let typesize = b2nd_cparams_typesize(&cparams)?;
         if value.len() != typesize {
-            return Err("B2ND fill value size does not match typesize");
+            return Err(Error::Invalid(
+                "B2ND fill value size does not match typesize",
+            ));
         }
         Self::from_repeatval(meta, value, cparams, dparams, metalayers)
     }
@@ -2994,7 +2924,7 @@ impl B2ndArray {
         dparams: DParams,
         special: u8,
         metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         let mut schunk = schunk_for_array(&meta, cparams, dparams, metalayers)?;
         let stored_nitems = stored_nitems(&meta)?;
         let chunk_nbytes = schunk.chunksize;
@@ -3009,7 +2939,7 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         let mut schunk = schunk_for_array(&meta, cparams, dparams, metalayers)?;
         let stored_nitems = stored_nitems(&meta)?;
         let chunk_nbytes = schunk.chunksize;
@@ -3029,7 +2959,7 @@ impl B2ndArray {
         data: &[u8],
         cparams: CParams,
         dparams: DParams,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         Self::from_cbuffer_with_metalayers(meta, data, cparams, dparams, &[])
     }
 
@@ -3041,9 +2971,8 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         Self::from_cbuffer_in(meta, data, cparams, dparams, metalayers, None)
-            .map_err(BuildError::in_memory)
     }
 
     fn from_cbuffer_in(
@@ -3053,16 +2982,18 @@ impl B2ndArray {
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
         file: Option<NewFile<'_>>,
-    ) -> Result<Self, BuildError> {
+    ) -> Result<Self, Error> {
         meta.validate()?;
         let typesize = b2nd_cparams_typesize(&cparams)?;
         b2nd_validate_cparams_for_array(&cparams)?;
         let expected_len = meta
             .nitems()?
             .checked_mul(typesize)
-            .ok_or("B2ND buffer too large")?;
+            .ok_or(Error::Invalid("B2ND buffer too large"))?;
         if data.len() < expected_len {
-            return Err("B2ND buffer size does not match shape and typesize".into());
+            return Err(Error::Invalid(
+                "B2ND buffer size does not match shape and typesize",
+            ));
         }
 
         let schunk = schunk_for_array(&meta, cparams, dparams, metalayers)?;
@@ -3086,26 +3017,26 @@ impl B2ndArray {
     /// The super-chunk must have all chunks of the shape, and their size must fit the
     /// chunkshape and the typesize. It may have more chunks. If its chunks have different
     /// sizes, only the data accessors check them.
-    pub fn from_schunk(schunk: Schunk) -> Result<Self, &'static str> {
+    pub fn from_schunk(schunk: Schunk) -> Result<Self, Error> {
         let meta = meta_of_schunk(&schunk)?;
         check_schunk_matches_meta(&meta, &schunk)?;
         Ok(Self::from_parts(meta, schunk))
     }
 
     /// Build a b2nd array from a serialized contiguous frame.
-    pub fn from_contiguous_frame(frame: &[u8]) -> Result<Self, String> {
-        Self::from_schunk(Schunk::from_contiguous_frame(frame)?).map_err(str::to_string)
+    pub fn from_contiguous_frame(frame: &[u8]) -> Result<Self, Error> {
+        Self::from_schunk(Schunk::from_contiguous_frame(frame)?)
     }
 
     /// Open a b2nd array from a contiguous frame file or sparse frame
     /// directory on disk.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_frame_at(path, 0)
     }
 
     /// Open a b2nd array from a contiguous frame embedded at `offset` bytes in
     /// a file.
-    pub fn open_frame_at(path: impl AsRef<Path>, offset: u64) -> Result<Self, String> {
+    pub fn open_frame_at(path: impl AsRef<Path>, offset: u64) -> Result<Self, Error> {
         Self::open_with(path, offset, StdioParams::default())
     }
 
@@ -3116,30 +3047,27 @@ impl B2ndArray {
         path: impl AsRef<Path>,
         offset: u64,
         params: StdioParams,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Error> {
         let schunk = Schunk::open_with(path, offset, params)?;
-        Self::from_schunk(schunk).map_err(str::to_string)
+        Self::from_schunk(schunk)
     }
 
     /// Wait until the array is on the disk, see [`Schunk::flush`].
-    pub fn flush(&self) -> std::io::Result<()> {
+    pub fn flush(&self) -> Result<(), Error> {
         self.schunk.flush()
     }
 
     /// Serialize the array as a contiguous in-memory frame.
-    pub fn to_contiguous_frame(&self) -> std::io::Result<Vec<u8>> {
+    pub fn to_contiguous_frame(&self) -> Result<Vec<u8>, Error> {
         self.schunk.to_contiguous_frame()
     }
 
     /// Write the array at `path`, preserving the source storage kind when the
     /// array was opened from a frame.
-    pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         let path = normalized_path(path.as_ref());
         if path.as_ref().exists() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                DESTINATION_EXISTS,
-            ));
+            return Err(DESTINATION_EXISTS);
         }
         match self.schunk.storage() {
             FrameStorage::Contiguous => self
@@ -3151,19 +3079,19 @@ impl B2ndArray {
     }
 
     /// Write the array as a sparse frame directory.
-    pub fn save_sframe(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+    pub fn save_sframe(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         self.schunk.write_sparse_frame_dir(path)
     }
 
     /// Append the array as a contiguous frame to `path`, returning the frame's
     /// starting byte offset.
-    pub fn save_append(&self, path: impl AsRef<Path>) -> std::io::Result<u64> {
+    pub fn save_append(&self, path: impl AsRef<Path>) -> Result<u64, Error> {
         self.schunk.append_contiguous_frame_file(path)
     }
 
     /// Decompress every chunk and assemble a dense row-major C buffer covering
     /// the full array shape. Blocks that hold only padding are skipped, as in C.
-    pub fn to_dense_buffer(&self) -> Result<Vec<u8>, &'static str> {
+    pub fn to_dense_buffer(&self) -> Result<Vec<u8>, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.to_dense_buffer();
@@ -3174,7 +3102,7 @@ impl B2ndArray {
     }
 
     /// Read all items into `out`, which has exactly the size of the array.
-    fn read_dense_into(&self, out: &mut [u8]) -> Result<(), &'static str> {
+    fn read_dense_into(&self, out: &mut [u8]) -> Result<(), Error> {
         if self.preflight_chunk_count()? == 0 {
             return Ok(());
         }
@@ -3229,14 +3157,16 @@ impl B2ndArray {
     /// NDCELL and NDMEAN arrays. Views of NDLZ arrays can be read but usually not
     /// written. Use [`Self::to_dense_buffer`] on the source and
     /// [`Self::from_dense_buffer`] for such arrays instead.
-    pub fn expand_dims_view(&self, axes: &[bool]) -> Result<Self, &'static str> {
+    pub fn expand_dims_view(&self, axes: &[bool]) -> Result<Self, Error> {
         self.ensure_viewable_metalayers()?;
         if axes.len() > B2ND_MAX_DIM {
-            return Err("Invalid B2ND ndim");
+            return Err(Error::Invalid("Invalid B2ND ndim"));
         }
         let retained = axes.iter().filter(|&&axis| !axis).count();
         if retained != self.meta.ndim() {
-            return Err("B2ND expand_dims axes do not match array rank");
+            return Err(Error::Invalid(
+                "B2ND expand_dims axes do not match array rank",
+            ));
         }
 
         let mut old_axis = 0usize;
@@ -3265,7 +3195,7 @@ impl B2ndArray {
     /// The returned array has independent metadata but shares chunk backing
     /// with the source for B2ND methods. As for [`Self::expand_dims_view`], the
     /// compressed chunks are copied.
-    pub fn squeeze_view(&self) -> Result<Self, &'static str> {
+    pub fn squeeze_view(&self) -> Result<Self, Error> {
         let axes: Vec<bool> = self.meta.shape.iter().map(|&dim| dim == 1).collect();
         self.squeeze_index_view(&axes)
     }
@@ -3280,10 +3210,10 @@ impl B2ndArray {
     /// [`Self::slice_with_meta`] or [`Self::copy_with_meta`] with a chunkshape
     /// of one in the dropped dimensions first. As for [`Self::expand_dims_view`],
     /// the compressed chunks are copied.
-    pub fn squeeze_index_view(&self, axes: &[bool]) -> Result<Self, &'static str> {
+    pub fn squeeze_index_view(&self, axes: &[bool]) -> Result<Self, Error> {
         self.ensure_viewable_metalayers()?;
         if axes.len() != self.meta.ndim() {
-            return Err("B2ND squeeze axes do not match array rank");
+            return Err(Error::Invalid("B2ND squeeze axes do not match array rank"));
         }
 
         let mut meta = self.meta.clone();
@@ -3293,7 +3223,9 @@ impl B2ndArray {
         for (axis, &squeeze_axis) in axes.iter().enumerate() {
             if squeeze_axis {
                 if self.meta.shape[axis] != 1 {
-                    return Err("Cannot squeeze a non-singleton B2ND dimension");
+                    return Err(Error::OutOfRange(
+                        "Cannot squeeze a non-singleton B2ND dimension",
+                    ));
                 }
             } else {
                 meta.shape.push(self.meta.shape[axis]);
@@ -3310,7 +3242,7 @@ impl B2ndArray {
     /// Only the blocks that the slice touches are decompressed, but always as a
     /// whole. As in C, a small file can hold blocks of up to 512 MB, so reading one
     /// item of an untrusted array can take a while. Check [`Self::blockshape`] first.
-    pub fn get_slice(&self, start: &[i64], stop: &[i64]) -> Result<Vec<u8>, &'static str> {
+    pub fn get_slice(&self, start: &[i64], stop: &[i64]) -> Result<Vec<u8>, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.get_slice(start, stop);
@@ -3322,7 +3254,7 @@ impl B2ndArray {
     /// Return the linear chunk indexes touched by the half-open item slice
     /// `start..stop`, matching C-Blosc2 `b2nd_get_slice_nchunks`: there are none for a
     /// slice without items, and `stop` may be past the end.
-    pub fn get_slice_nchunks(&self, start: &[i64], stop: &[i64]) -> Result<Vec<i64>, &'static str> {
+    pub fn get_slice_nchunks(&self, start: &[i64], stop: &[i64]) -> Result<Vec<i64>, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.get_slice_nchunks(start, stop);
@@ -3334,7 +3266,7 @@ impl B2ndArray {
     ///
     /// The new array keeps this array's chunkshape, blockshape, dtype and
     /// compression/decompression parameters.
-    pub fn slice(&self, start: &[i64], stop: &[i64]) -> Result<Self, &'static str> {
+    pub fn slice(&self, start: &[i64], stop: &[i64]) -> Result<Self, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.slice(start, stop);
@@ -3361,7 +3293,7 @@ impl B2ndArray {
         meta: B2ndMeta,
         cparams: CParams,
         dparams: DParams,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         self.slice_with_meta_and_metalayers(start, stop, meta, cparams, dparams, &[])
     }
 
@@ -3382,9 +3314,8 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         self.slice_in(start, stop, meta, cparams, dparams, metalayers, None)
-            .map_err(BuildError::in_memory)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3397,7 +3328,7 @@ impl B2ndArray {
         dparams: DParams,
         metalayers: &[(&str, &[u8])],
         file: Option<NewFile<'_>>,
-    ) -> Result<Self, BuildError> {
+    ) -> Result<Self, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.slice_in(start, stop, meta, cparams, dparams, metalayers, file);
@@ -3416,16 +3347,18 @@ impl B2ndArray {
     }
 
     /// Items are copied verbatim, so source and destination typesize must agree.
-    fn validate_destination_typesize(&self, cparams: &CParams) -> Result<(), &'static str> {
+    fn validate_destination_typesize(&self, cparams: &CParams) -> Result<(), Error> {
         if cparams.typesize != self.schunk.cparams.typesize {
-            return Err("B2ND destination typesize does not match source typesize");
+            return Err(Error::Invalid(
+                "B2ND destination typesize does not match source typesize",
+            ));
         }
         Ok(())
     }
 
     /// A copy of this array in memory, with all metalayers. It needs memory for all compressed
     /// chunks, see [`Schunk::copy_schunk`].
-    pub fn copy_array(&self) -> Result<Self, &'static str> {
+    pub fn copy_array(&self) -> Result<Self, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.copy_array();
@@ -3447,9 +3380,8 @@ impl B2ndArray {
         meta: B2ndMeta,
         cparams: CParams,
         dparams: DParams,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         self.copy_in(meta, cparams, dparams, None)
-            .map_err(BuildError::in_memory)
     }
 
     fn copy_in(
@@ -3458,7 +3390,7 @@ impl B2ndArray {
         mut cparams: CParams,
         dparams: DParams,
         file: Option<NewFile<'_>>,
-    ) -> Result<Self, BuildError> {
+    ) -> Result<Self, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.copy_in(meta, cparams, dparams, file);
@@ -3495,7 +3427,7 @@ impl B2ndArray {
     ///
     /// The result uses this array's chunkshape, blockshape, dtype and
     /// compression parameters and preserves this array's user metalayers.
-    pub fn concatenate(&self, other: &Self, axis: usize) -> Result<Self, &'static str> {
+    pub fn concatenate(&self, other: &Self, axis: usize) -> Result<Self, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.concatenate(other, axis);
@@ -3518,7 +3450,7 @@ impl B2ndArray {
     /// and compression parameters, and this array ends at a chunk border.
     /// Damaged data in them is then only found when they are read, as in C. The same goes
     /// for chunks that a view cannot decode, see [`Self::expand_dims_view`].
-    pub fn concatenate_in_place(&mut self, other: &Self, axis: usize) -> Result<(), &'static str> {
+    pub fn concatenate_in_place(&mut self, other: &Self, axis: usize) -> Result<(), Error> {
         // Also because a view of this array could not be read any more once the shape has
         // changed.
         let other = &other.without_frame()?;
@@ -3548,9 +3480,8 @@ impl B2ndArray {
         meta: B2ndMeta,
         cparams: CParams,
         dparams: DParams,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         self.concatenate_in(other, axis, meta, cparams, dparams, None)
-            .map_err(BuildError::in_memory)
     }
 
     fn concatenate_in(
@@ -3561,7 +3492,7 @@ impl B2ndArray {
         cparams: CParams,
         dparams: DParams,
         file: Option<NewFile<'_>>,
-    ) -> Result<Self, BuildError> {
+    ) -> Result<Self, Error> {
         let other = &other.without_frame()?;
         let own = self.present()?;
         let own = own.get();
@@ -3582,25 +3513,27 @@ impl B2ndArray {
         build_array(meta, schunk, &parts, file)
     }
 
-    fn concatenated_shape(&self, other: &Self, axis: usize) -> Result<Vec<i64>, &'static str> {
+    fn concatenated_shape(&self, other: &Self, axis: usize) -> Result<Vec<i64>, Error> {
         let ndim = self.meta.ndim();
         if ndim == 0 || other.meta.ndim() == 0 {
-            return Err("B2ND concatenation does not support scalar arrays");
+            return Err(Error::Invalid(
+                "B2ND concatenation does not support scalar arrays",
+            ));
         }
         if axis >= ndim || other.meta.ndim() != ndim {
-            return Err("B2ND concatenate rank mismatch");
+            return Err(Error::Invalid("B2ND concatenate rank mismatch"));
         }
         if self.schunk.cparams.typesize != other.schunk.cparams.typesize {
-            return Err("B2ND concatenate typesize mismatch");
+            return Err(Error::Invalid("B2ND concatenate typesize mismatch"));
         }
         let mut new_shape = self.meta.shape.clone();
         for dim in 0..ndim {
             if dim == axis {
                 new_shape[dim] = new_shape[dim]
                     .checked_add(other.meta.shape[dim])
-                    .ok_or("B2ND shape too large")?;
+                    .ok_or(Error::Invalid("B2ND shape too large"))?;
             } else if self.meta.shape[dim] != other.meta.shape[dim] {
-                return Err("B2ND concatenate shape mismatch");
+                return Err(Error::Invalid("B2ND concatenate shape mismatch"));
             }
         }
         Ok(new_shape)
@@ -3613,7 +3546,7 @@ impl B2ndArray {
         start: &[i64],
         stop: &[i64],
         buffershape: &[i64],
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> Result<Vec<u8>, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.slice_to_dense_buffer(start, stop, buffershape);
@@ -3621,16 +3554,18 @@ impl B2ndArray {
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         let slice = validate_slice_bounds(&self.meta, start, stop)?;
         if buffershape.len() != slice.extents.len() {
-            return Err("B2ND buffer rank does not match array rank");
+            return Err(Error::Invalid("B2ND buffer rank does not match array rank"));
         }
         for (extent, &buffer_dim) in slice.extents_as_i64.iter().zip(buffershape) {
             if buffer_dim < *extent {
-                return Err("B2ND buffer shape is smaller than slice shape");
+                return Err(Error::Invalid(
+                    "B2ND buffer shape is smaller than slice shape",
+                ));
             }
         }
         let out_len = product_i64(buffershape)?
             .checked_mul(typesize)
-            .ok_or("B2ND slice too large")?;
+            .ok_or(Error::Invalid("B2ND slice too large"))?;
         // The typesize of a damaged frame can ask for far too much memory.
         self.preflight_chunk_count()?;
         if slice.extents.iter().any(|&extent| extent == 0) {
@@ -3653,7 +3588,7 @@ impl B2ndArray {
         stop: &[i64],
         buffershape: &[i64],
         out: &mut [u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.read_slice_into(start, stop, buffershape, out);
@@ -3665,26 +3600,26 @@ impl B2ndArray {
         }
         validate_slice_buffershape(&slice.extents_as_i64, buffershape)?;
         if out.len() < dense_region_required_len(buffershape, &slice.extents, typesize)? {
-            return Err("Invalid B2ND destination buffer size");
+            return Err(Error::Invalid("Invalid B2ND destination buffer size"));
         }
         self.read_slice_chunks(&slice, buffershape, out, typesize, false)
     }
 
-    fn preflight_dense_cbuffer_len(&self) -> Result<usize, &'static str> {
+    fn preflight_dense_cbuffer_len(&self) -> Result<usize, Error> {
         self.meta.validate()?;
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         self.preflight_chunk_count()?;
         self.meta
             .nitems()?
             .checked_mul(typesize)
-            .ok_or("B2ND buffer too large")
+            .ok_or(Error::Invalid("B2ND buffer too large"))
     }
 
-    fn preflight_chunk_count(&self) -> Result<usize, &'static str> {
+    fn preflight_chunk_count(&self) -> Result<usize, Error> {
         preflight_chunk_count(&self.meta, &self.schunk)
     }
 
-    fn checked_chunk_nbytes(&self) -> Result<usize, &'static str> {
+    fn checked_chunk_nbytes(&self) -> Result<usize, Error> {
         checked_chunk_nbytes(&self.meta, &self.schunk)
     }
 
@@ -3693,7 +3628,7 @@ impl B2ndArray {
         start: &[i64],
         stop: &[i64],
         buffershape: &[i64],
-    ) -> Result<usize, &'static str> {
+    ) -> Result<usize, Error> {
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         let extents_as_i64 = slice_extents_without_source_bounds(&self.meta, start, stop)?;
         validate_slice_buffershape(&extents_as_i64, buffershape)?;
@@ -3702,7 +3637,7 @@ impl B2ndArray {
         }
         product_i64(buffershape)?
             .checked_mul(typesize)
-            .ok_or("B2ND slice too large")
+            .ok_or(Error::Invalid("B2ND slice too large"))
     }
 
     /// Overwrite the half-open item slice `start..stop` from a dense row-major
@@ -3715,12 +3650,7 @@ impl B2ndArray {
     /// [`Self::set_orthogonal_selection`], [`Self::insert`], [`Self::append`] and
     /// [`Self::concatenate_in_place`]; there the array has its new shape after the first part,
     /// and zeros where items are missing.
-    pub fn set_slice(
-        &mut self,
-        start: &[i64],
-        stop: &[i64],
-        data: &[u8],
-    ) -> Result<(), &'static str> {
+    pub fn set_slice(&mut self, start: &[i64], stop: &[i64], data: &[u8]) -> Result<(), Error> {
         self.atomic_mutation(|array| {
             let slice = validate_slice_bounds(&array.meta, start, stop)?;
             array.set_slice_from_dense_buffer(start, stop, &slice.extents_as_i64, data)
@@ -3735,16 +3665,18 @@ impl B2ndArray {
         stop: &[i64],
         buffershape: &[i64],
         data: &[u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         self.atomic_mutation(|array| {
             let typesize = b2nd_cparams_typesize(&array.schunk.cparams)?;
             let slice = validate_slice_bounds(&array.meta, start, stop)?;
             if buffershape.len() != slice.extents.len() {
-                return Err("B2ND buffer rank does not match array rank");
+                return Err(Error::Invalid("B2ND buffer rank does not match array rank"));
             }
             for (extent, &buffer_dim) in slice.extents_as_i64.iter().zip(buffershape) {
                 if buffer_dim < *extent {
-                    return Err("B2ND buffer shape is smaller than slice shape");
+                    return Err(Error::Invalid(
+                        "B2ND buffer shape is smaller than slice shape",
+                    ));
                 }
             }
             if slice.extents.iter().any(|&extent| extent == 0) {
@@ -3752,7 +3684,9 @@ impl B2ndArray {
             }
             let required_len = dense_region_required_len(buffershape, &slice.extents, typesize)?;
             if data.len() < required_len {
-                return Err("B2ND slice buffer size does not match slice shape and typesize");
+                return Err(Error::Invalid(
+                    "B2ND slice buffer size does not match slice shape and typesize",
+                ));
             }
 
             array.preflight_chunk_count()?;
@@ -3767,11 +3701,7 @@ impl B2ndArray {
 
     /// Store the items of `fill` from its chunk `next` on, in parts if there are many. If
     /// that is not the first chunk, a part is there already.
-    fn write_slice(
-        &mut self,
-        fill: &B2ndFill<'_>,
-        mut next: Option<usize>,
-    ) -> Result<(), &'static str> {
+    fn write_slice(&mut self, fill: &B2ndFill<'_>, mut next: Option<usize>) -> Result<(), Error> {
         while let Some(from) = next {
             let mut write = || {
                 let updates;
@@ -3784,14 +3714,14 @@ impl B2ndArray {
                 }
                 self.schunk.replace_chunks(updates)
             };
-            write().map_err(|err| if from == 0 { err } else { PARTLY_WRITTEN })?;
+            write().map_err(|err| if from == 0 { err } else { Error::PartlyWritten })?;
         }
         Ok(())
     }
 
     /// Read single items, one after another in the order of `coords`. These are positions
     /// in the row-major array; they can be unsorted, and repeated.
-    pub fn select_sparse(&self, coords: &[i64]) -> Result<Vec<u8>, &'static str> {
+    pub fn select_sparse(&self, coords: &[i64]) -> Result<Vec<u8>, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.select_sparse(coords);
@@ -3799,7 +3729,7 @@ impl B2ndArray {
         let nbytes = coords
             .len()
             .checked_mul(b2nd_cparams_typesize(&self.schunk.cparams)?)
-            .ok_or("B2ND selection too large")?;
+            .ok_or(Error::Invalid("B2ND selection too large"))?;
         let mut out = Vec::new();
         let buffer = &mut out;
         self.select_sparse_into(coords, move || {
@@ -3814,15 +3744,15 @@ impl B2ndArray {
     fn select_sparse_into<'a>(
         &self,
         coords: &[i64],
-        out: impl FnOnce() -> Result<&'a mut [u8], &'static str>,
-    ) -> Result<(), &'static str> {
+        out: impl FnOnce() -> Result<&'a mut [u8], Error>,
+    ) -> Result<(), Error> {
         if coords.is_empty() {
             return Ok(());
         }
         let nitems = self.meta.nitems()?;
         let is_valid = |&coord: &i64| usize::try_from(coord).is_ok_and(|coord| coord < nitems);
         if !coords.iter().all(is_valid) {
-            return Err("B2ND item coordinate out of bounds");
+            return Err(Error::OutOfRange("B2ND item coordinate out of bounds"));
         }
         self.preflight_chunk_count()?;
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
@@ -3849,7 +3779,7 @@ impl B2ndArray {
             chunk_stride = chunk_stride
                 .checked_mul(chunk_grid[dim])
                 .filter(|&stride| i64::try_from(stride).is_ok())
-                .ok_or("B2ND chunk index overflow")?;
+                .ok_or(Error::Invalid("B2ND chunk index overflow"))?;
         }
         let stored: Vec<i64> = coords
             .iter()
@@ -3872,7 +3802,7 @@ impl B2ndArray {
     }
 
     /// Return a dense row-major buffer for an orthogonal selection.
-    pub fn select_orthogonal(&self, selection: &[Vec<i64>]) -> Result<Vec<u8>, &'static str> {
+    pub fn select_orthogonal(&self, selection: &[Vec<i64>]) -> Result<Vec<u8>, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.select_orthogonal(selection);
@@ -3888,7 +3818,7 @@ impl B2ndArray {
         &self,
         selection: &[Vec<i64>],
         buffershape: &[i64],
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> Result<Vec<u8>, Error> {
         let present = self.present()?;
         if let Some(array) = &present.other {
             return array.orthogonal_selection_to_dense_buffer(selection, buffershape);
@@ -3902,12 +3832,12 @@ impl B2ndArray {
         coords: &[Vec<usize>],
         extents: &[usize],
         buffershape: &[i64],
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> Result<Vec<u8>, Error> {
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         validate_orthogonal_buffershape(buffershape, extents)?;
         let out_len = product_i64(buffershape)?
             .checked_mul(typesize)
-            .ok_or("B2ND selection too large")?;
+            .ok_or(Error::Invalid("B2ND selection too large"))?;
         self.preflight_chunk_count()?;
         let mut out = zeroed_buffer(out_len)?;
         if extents.iter().any(|&extent| extent == 0) {
@@ -3927,7 +3857,7 @@ impl B2ndArray {
         out: &mut [u8],
         typesize: usize,
         is_zeroed: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         self.preflight_chunk_count()?;
         let chunk_grid = chunk_grid(&self.meta)?;
         let ndim = self.meta.ndim();
@@ -3955,7 +3885,7 @@ impl B2ndArray {
             /// Origin of that intersection in the output buffer, in items.
             dst_start: Vec<usize>,
         }
-        let part_of = |touched: usize| -> Result<Part, &'static str> {
+        let part_of = |touched: usize| -> Result<Part, Error> {
             let mut chunk_index = unravel_index(touched, &chunk_counts);
             let mut local_start = vec![0usize; ndim];
             let mut extents = vec![0usize; ndim];
@@ -4044,7 +3974,7 @@ impl B2ndArray {
         buffershape: &[i64],
         out: &mut [u8],
         typesize: usize,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         let chunk_grid = chunk_grid(&self.meta)?;
         if self.preflight_chunk_count()? == 0 {
             // The sizes inside a chunk are not limited then.
@@ -4085,7 +4015,7 @@ impl B2ndArray {
         &mut self,
         selection: &[Vec<i64>],
         data: &[u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         self.atomic_mutation(|array| {
             let (coords, extents, out_shape) =
                 validate_orthogonal_selection(&array.meta, selection)?;
@@ -4102,7 +4032,7 @@ impl B2ndArray {
         selection: &[Vec<i64>],
         buffershape: &[i64],
         data: &[u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         self.atomic_mutation(|array| {
             let (coords, extents, _) = validate_orthogonal_selection(&array.meta, selection)?;
             array.set_orthogonal_selection_cbuffer_with_validated(
@@ -4120,7 +4050,7 @@ impl B2ndArray {
         extents: &[usize],
         buffershape: &[i64],
         data: &[u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         validate_orthogonal_buffershape(buffershape, extents)?;
         let is_empty = extents.contains(&0);
@@ -4131,9 +4061,11 @@ impl B2ndArray {
         };
         let full_len = product_i64(buffershape)?
             .checked_mul(typesize)
-            .ok_or("B2ND selection too large")?;
+            .ok_or(Error::Invalid("B2ND selection too large"))?;
         if data.len() < required_len || data.len() > full_len {
-            return Err("B2ND selection buffer size does not match selection shape and typesize");
+            return Err(Error::Invalid(
+                "B2ND selection buffer size does not match selection shape and typesize",
+            ));
         }
         if is_empty {
             return Ok(());
@@ -4149,7 +4081,7 @@ impl B2ndArray {
         buffershape: &[i64],
         data: &[u8],
         buffersize: usize,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         self.atomic_mutation(|array| {
             let (coords, extents, _) = validate_orthogonal_selection(&array.meta, selection)?;
             validate_orthogonal_buffershape(buffershape, &extents)?;
@@ -4161,7 +4093,7 @@ impl B2ndArray {
             let data = data
                 .get(..buffersize)
                 .and_then(|data| data.get(..required_len))
-                .ok_or("B2ND selection buffer too small")?;
+                .ok_or(Error::TooSmall("B2ND selection buffer too small"))?;
             array.atomic_mutation(|array| {
                 array.update_orthogonal_chunks_from_dense(&coords, buffershape, data, typesize)
             })
@@ -4170,7 +4102,7 @@ impl B2ndArray {
 
     /// Resize the array, preserving the overlapping prefix region and zero-filling
     /// new cells.
-    pub fn resize(&mut self, new_shape: Vec<i64>) -> Result<(), &'static str> {
+    pub fn resize(&mut self, new_shape: Vec<i64>) -> Result<(), Error> {
         self.resize_with_start(new_shape, None)
     }
 
@@ -4183,7 +4115,7 @@ impl B2ndArray {
         &mut self,
         new_shape: Vec<i64>,
         start: Option<&[i64]>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         let known_shape = self.meta.shape.clone();
         self.atomic_mutation(|array| {
             // Else items could be removed that somebody else has just added.
@@ -4200,7 +4132,7 @@ impl B2ndArray {
         new_shape: Vec<i64>,
         start: Option<&[i64]>,
         fill: B2ndNewCells<'_>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         self.atomic_mutation(|array| {
             let mut new_meta = array.meta.clone();
             new_meta.shape = new_shape;
@@ -4210,7 +4142,9 @@ impl B2ndArray {
                 if new_meta.shape == array.meta.shape {
                     return array.schunk.check_not_outdated();
                 }
-                return Err("Cannot resize a view of a file-backed array");
+                return Err(Error::NotAllowed(
+                    "Cannot resize a view of a file-backed array",
+                ));
             }
             // Fail before any chunk is compressed.
             let encoded = array.encoded_meta(&new_meta)?;
@@ -4232,7 +4166,7 @@ impl B2ndArray {
         new_meta: B2ndMeta,
         resize: &B2ndResize,
         fill: B2ndNewCells<'_>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         let old_grid = chunk_grid(&self.meta)?;
         let new_grid = chunk_grid(&new_meta)?;
         let shrunk_shape: Vec<i64> = self
@@ -4252,7 +4186,7 @@ impl B2ndArray {
         } else {
             let old_count = product_usize(&old_grid)?;
             if self.schunk.nchunks() as usize != old_count {
-                return Err("B2ND chunk count does not match shape");
+                return Err(Error::Invalid("B2ND chunk count does not match shape"));
             }
             let new_count = checked_new_chunk_count(&new_grid)?;
             if new_meta.shape[1..] == self.meta.shape[1..]
@@ -4288,7 +4222,9 @@ impl B2ndArray {
                 kept = Some(stay);
             }
             if old_count - deleted.len() + fresh.len() != new_count {
-                return Err("B2ND resized chunk count does not match shape");
+                return Err(Error::Invalid(
+                    "B2ND resized chunk count does not match shape",
+                ));
             }
         }
 
@@ -4342,11 +4278,13 @@ impl B2ndArray {
 
     /// `meta` as it goes into the present b2nd metalayer. That cannot change its
     /// size, so the rest of it is zeros after a shorter dtype.
-    fn encoded_meta(&self, meta: &B2ndMeta) -> Result<Vec<u8>, &'static str> {
+    fn encoded_meta(&self, meta: &B2ndMeta) -> Result<Vec<u8>, Error> {
         let mut encoded = meta.serialize()?;
         if let Some(stored) = self.schunk.metalayer(B2ND_METALAYER_NAME) {
             if encoded.len() > stored.len() {
-                return Err("B2ND dtype is longer than the stored one, copy the array instead");
+                return Err(Error::Invalid(
+                    "B2ND dtype is longer than the stored one, copy the array instead",
+                ));
             }
             encoded.resize(stored.len(), 0);
         }
@@ -4362,7 +4300,7 @@ impl B2ndArray {
         chunk_nbytes: usize,
         replaced: Vec<(usize, ChunkBytes)>,
         meta: B2ndMeta,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         let encoded = self.encoded_meta(&meta)?;
         self.schunk
             .rearrange_chunks(deleted, appended, fresh, chunk_nbytes, replaced, &encoded)?;
@@ -4380,7 +4318,7 @@ impl B2ndArray {
         new_meta: &B2ndMeta,
         resize: &B2ndResize,
         old_chunk: &impl Fn(usize) -> Option<usize>,
-    ) -> Result<Vec<(usize, ChunkBytes)>, &'static str> {
+    ) -> Result<Vec<(usize, ChunkBytes)>, Error> {
         let mut from = 0;
         loop {
             let (chunks, next) =
@@ -4398,7 +4336,7 @@ impl B2ndArray {
         &mut self,
         chunks: Vec<(usize, ChunkBytes)>,
         old_chunk: &impl Fn(usize) -> Option<usize>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         let chunks = chunks.into_iter();
         let chunks: Vec<_> = chunks
             .filter_map(|(idx, chunk)| Some((old_chunk(idx)?, chunk)))
@@ -4423,7 +4361,7 @@ impl B2ndArray {
         resize: &B2ndResize,
         old_chunk: &impl Fn(usize) -> Option<usize>,
         from: usize,
-    ) -> Result<ChunksOfPart, &'static str> {
+    ) -> Result<ChunksOfPart, Error> {
         let ndim = new_meta.ndim();
         let mut replaced = Vec::new();
         let mut growth = vec![None; ndim];
@@ -4433,7 +4371,7 @@ impl B2ndArray {
                 let start = resize.starts[axis];
                 let stop = start
                     .checked_add((new - old) as usize)
-                    .ok_or("Invalid B2ND resize shape")?;
+                    .ok_or(Error::Invalid("Invalid B2ND resize shape"))?;
                 growth[axis] = Some(start..stop);
             }
         }
@@ -4530,9 +4468,9 @@ impl B2ndArray {
     ///
     /// The array first goes on with the present version of its frame, so the arguments have
     /// to be checked in here.
-    fn atomic_mutation<T, F>(&mut self, mutation: F) -> Result<T, &'static str>
+    fn atomic_mutation<T, F>(&mut self, mutation: F) -> Result<T, Error>
     where
-        F: FnOnce(&mut Self) -> Result<T, &'static str>,
+        F: FnOnce(&mut Self) -> Result<T, Error>,
     {
         if self.schunk.is_changing() {
             return mutation(self);
@@ -4556,7 +4494,7 @@ impl B2ndArray {
     ///
     /// Reading items does this for the time of reading if locking is on, see
     /// [`Schunk::open_with`]. This is needed to see another shape.
-    pub fn refresh(&mut self) -> Result<bool, &'static str> {
+    pub fn refresh(&mut self) -> Result<bool, Error> {
         let seen = self.schunk.refreshes();
         let refreshed = self.schunk.refresh();
         self.follow_schunk(seen)?;
@@ -4565,7 +4503,7 @@ impl B2ndArray {
 
     /// Collect many small changes, such as [`Self::set_slice`] and [`Self::resize`], and
     /// write them together, see [`Schunk::begin_updates`].
-    pub fn begin_updates(&mut self) -> Result<(), &'static str> {
+    pub fn begin_updates(&mut self) -> Result<(), Error> {
         let seen = self.schunk.refreshes();
         let result = self.schunk.begin_updates();
         self.follow_schunk(seen)?;
@@ -4573,7 +4511,7 @@ impl B2ndArray {
     }
 
     /// Write the changes since [`Self::begin_updates`]. If this fails, they are undone.
-    pub fn end_updates(&mut self) -> Result<(), &'static str> {
+    pub fn end_updates(&mut self) -> Result<(), Error> {
         let seen = self.schunk.refreshes();
         let result = self.schunk.end_updates();
         self.follow_schunk(seen)?;
@@ -4581,7 +4519,7 @@ impl B2ndArray {
     }
 
     /// Give free space in the file back to the system, see [`Schunk::compact`].
-    pub fn compact(&mut self, max_bytes: u64) -> Result<Compacted, &'static str> {
+    pub fn compact(&mut self, max_bytes: u64) -> Result<Compacted, Error> {
         let seen = self.schunk.refreshes();
         let result = self.schunk.compact(max_bytes);
         self.follow_schunk(seen)?;
@@ -4590,7 +4528,7 @@ impl B2ndArray {
 
     /// Take over the shape after somebody else changed the frame. `seen` tells how often
     /// that had happened before.
-    fn follow_schunk(&mut self, seen: u64) -> Result<(), &'static str> {
+    fn follow_schunk(&mut self, seen: u64) -> Result<(), Error> {
         // Views only follow if the shape is still the same.
         if self.schunk.refreshes() == seen || self.schunk.is_view_of_attached_frame() {
             return Ok(());
@@ -4605,14 +4543,14 @@ impl B2ndArray {
 
     /// The array as its frame is now, for reading. If file locking is on, nobody changes it
     /// before this is dropped. Otherwise it is this array.
-    fn present(&self) -> Result<PresentArray<'_>, &'static str> {
+    fn present(&self) -> Result<PresentArray<'_>, Error> {
         let mut present = self.schunk.present()?;
         let other = present.schunk.take().map(|schunk| {
             let meta = match self.schunk.is_view_of_attached_frame() {
                 true => self.meta.clone(),
                 false => meta_of_schunk(&schunk)?,
             };
-            Ok::<_, &'static str>(Self::from_parts(meta, schunk))
+            Ok::<_, Error>(Self::from_parts(meta, schunk))
         });
         Ok(PresentArray {
             array: self,
@@ -4622,7 +4560,7 @@ impl B2ndArray {
     }
 
     /// See [`Schunk::without_frame`].
-    fn without_frame(&self) -> Result<Self, &'static str> {
+    fn without_frame(&self) -> Result<Self, Error> {
         let present = self.present()?;
         let now = present.get();
         Ok(Self::from_parts(
@@ -4631,22 +4569,24 @@ impl B2ndArray {
         ))
     }
 
-    fn ensure_viewable_metalayers(&self) -> Result<(), &'static str> {
+    fn ensure_viewable_metalayers(&self) -> Result<(), Error> {
         if self
             .schunk
             .metalayers
             .iter()
             .any(|layer| layer.name != B2ND_METALAYER_NAME)
         {
-            return Err("Cannot create a B2ND view with non-b2nd metalayers");
+            return Err(Error::NotAllowed(
+                "Cannot create a B2ND view with non-b2nd metalayers",
+            ));
         }
         if self.schunk.metalayer(B2ND_METALAYER_NAME).is_none() {
-            return Err("Schunk does not contain a B2ND metalayer");
+            return Err(Error::NotB2nd("Schunk does not contain a B2ND metalayer"));
         }
         Ok(())
     }
 
-    fn view_with_meta(&self, meta: B2ndMeta) -> Result<Self, &'static str> {
+    fn view_with_meta(&self, meta: B2ndMeta) -> Result<Self, Error> {
         meta.validate()?;
         let new_chunk_count = product_usize(&chunk_grid(&meta)?)?;
         let old_chunk_count = product_usize(&chunk_grid(&self.meta)?)?;
@@ -4654,7 +4594,7 @@ impl B2ndArray {
         let old_extchunk_nitems = extchunk_nitems(&self.meta)?;
         // A view shares the compressed chunks, so the padded chunk must not change.
         if new_chunk_count != old_chunk_count || new_extchunk_nitems != old_extchunk_nitems {
-            return Err("B2ND view metadata is not chunk-compatible");
+            return Err(Error::Invalid("B2ND view metadata is not chunk-compatible"));
         }
         let encoded = meta.serialize()?;
         let mut view = Self::from_parts(meta, self.schunk.clone_with_shared_chunks()?);
@@ -4671,25 +4611,27 @@ impl B2ndArray {
         start: i64,
         buffershape: &[i64],
         data: &[u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         self.atomic_mutation(|array| {
             let ndim = array.meta.ndim();
             if axis >= ndim || buffershape.len() != ndim {
-                return Err("B2ND insert rank does not match array rank");
+                return Err(Error::Invalid("B2ND insert rank does not match array rank"));
             }
             if start < 0 || start > array.meta.shape[axis] || buffershape[axis] < 0 {
-                return Err("Invalid B2ND insert bounds");
+                return Err(Error::Invalid("Invalid B2ND insert bounds"));
             }
             for (dim, &buffer_dim) in buffershape.iter().enumerate() {
                 if dim != axis && buffer_dim != array.meta.shape[dim] {
-                    return Err("B2ND insert buffer shape does not match array shape");
+                    return Err(Error::Invalid(
+                        "B2ND insert buffer shape does not match array shape",
+                    ));
                 }
             }
 
             let mut new_shape = array.meta.shape.clone();
             new_shape[axis] = new_shape[axis]
                 .checked_add(buffershape[axis])
-                .ok_or("B2ND shape too large")?;
+                .ok_or(Error::Invalid("B2ND shape too large"))?;
             validate_insert_buffer_size(
                 b2nd_cparams_typesize(&array.schunk.cparams)?,
                 buffershape,
@@ -4718,7 +4660,7 @@ impl B2ndArray {
         axis: usize,
         start: i64,
         data: &[u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         self.atomic_mutation(|array| {
             let buffershape = array.axis_buffer_shape(axis, data.len())?;
             array.insert(axis, start, &buffershape, data)
@@ -4726,15 +4668,10 @@ impl B2ndArray {
     }
 
     /// Append a dense row-major buffer to the end of one axis.
-    pub fn append(
-        &mut self,
-        axis: usize,
-        buffershape: &[i64],
-        data: &[u8],
-    ) -> Result<(), &'static str> {
+    pub fn append(&mut self, axis: usize, buffershape: &[i64], data: &[u8]) -> Result<(), Error> {
         self.atomic_mutation(|array| {
             if axis >= array.meta.ndim() {
-                return Err("B2ND append axis out of range");
+                return Err(Error::OutOfRange("B2ND append axis out of range"));
             }
             if array.try_append_full_chunk(axis, Some(buffershape), data)? {
                 return Ok(());
@@ -4745,7 +4682,7 @@ impl B2ndArray {
 
     /// Append a dense row-major buffer to the end of one axis, deriving the
     /// appended extent from `data.len()` like C-Blosc2 `b2nd_append`.
-    pub fn append_dense_buffer(&mut self, axis: usize, data: &[u8]) -> Result<(), &'static str> {
+    pub fn append_dense_buffer(&mut self, axis: usize, data: &[u8]) -> Result<(), Error> {
         self.atomic_mutation(|array| {
             let buffershape = array.axis_buffer_shape(axis, data.len())?;
             array.append(axis, &buffershape, data)
@@ -4757,7 +4694,7 @@ impl B2ndArray {
         axis: usize,
         buffershape: Option<&[i64]>,
         data: &[u8],
-    ) -> Result<bool, &'static str> {
+    ) -> Result<bool, Error> {
         self.atomic_mutation(|array| {
             if axis != 0 || array.meta.ndim() == 0 || axis >= array.meta.ndim() {
                 return Ok(false);
@@ -4791,7 +4728,7 @@ impl B2ndArray {
             let typesize = b2nd_cparams_typesize(&array.schunk.cparams)?;
             let chunk_nbytes = extchunk_nitems(&array.meta)?
                 .checked_mul(typesize)
-                .ok_or("B2ND chunk too large")?;
+                .ok_or(Error::TooLarge("B2ND chunk too large"))?;
             if chunk_nbytes == 0 || data.len() != chunk_nbytes {
                 return Ok(false);
             }
@@ -4802,7 +4739,7 @@ impl B2ndArray {
             let mut new_meta = array.meta.clone();
             new_meta.shape[0] = new_meta.shape[0]
                 .checked_add(axis_growth)
-                .ok_or("B2ND shape too large")?;
+                .ok_or(Error::Invalid("B2ND shape too large"))?;
             new_meta.validate()?;
             array.atomic_mutation(|array| {
                 let nchunks = array.schunk.nchunks() as usize;
@@ -4810,7 +4747,7 @@ impl B2ndArray {
                 // Raw chunks appended like in C may have left more chunks than the
                 // shape has. Dense rows would end up behind them.
                 if nchunks < old_count || (buffershape.is_some() && nchunks != old_count) {
-                    return Err("B2ND chunk count does not match shape");
+                    return Err(Error::Invalid("B2ND chunk count does not match shape"));
                 }
                 let new_grid = chunk_grid(&new_meta)?;
                 let new_count = checked_new_chunk_count(&new_grid)?;
@@ -4835,17 +4772,19 @@ impl B2ndArray {
     }
 
     /// Delete `len` items along one axis starting at `start`.
-    pub fn delete(&mut self, axis: usize, start: i64, len: i64) -> Result<(), &'static str> {
+    pub fn delete(&mut self, axis: usize, start: i64, len: i64) -> Result<(), Error> {
         self.atomic_mutation(|array| {
             let ndim = array.meta.ndim();
-            let end = start.checked_add(len).ok_or("Invalid B2ND delete bounds")?;
+            let end = start
+                .checked_add(len)
+                .ok_or(Error::Invalid("Invalid B2ND delete bounds"))?;
             if axis >= ndim || start < 0 || len < 0 || end > array.meta.shape[axis] {
-                return Err("Invalid B2ND delete bounds");
+                return Err(Error::Invalid("Invalid B2ND delete bounds"));
             }
             let mut new_shape = array.meta.shape.clone();
             new_shape[axis] = new_shape[axis]
                 .checked_sub(len)
-                .ok_or("Invalid B2ND delete bounds")?;
+                .ok_or(Error::Invalid("Invalid B2ND delete bounds"))?;
             if end == array.meta.shape[axis] {
                 array.resize_with_start(new_shape, None)
             } else {
@@ -4856,14 +4795,16 @@ impl B2ndArray {
         })
     }
 
-    fn axis_buffer_shape(&self, axis: usize, data_len: usize) -> Result<Vec<i64>, &'static str> {
+    fn axis_buffer_shape(&self, axis: usize, data_len: usize) -> Result<Vec<i64>, Error> {
         let ndim = self.meta.ndim();
         if axis >= ndim {
-            return Err("B2ND axis out of range");
+            return Err(Error::OutOfRange("B2ND axis out of range"));
         }
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         if typesize == 0 || !data_len.is_multiple_of(typesize) {
-            return Err("B2ND buffer size does not match array shape and typesize");
+            return Err(Error::Invalid(
+                "B2ND buffer size does not match array shape and typesize",
+            ));
         }
         let mut axis_items = typesize;
         let mut buffershape = self.meta.shape.clone();
@@ -4871,11 +4812,13 @@ impl B2ndArray {
             if dim != axis {
                 axis_items = axis_items
                     .checked_mul(self.meta.shape[dim] as usize)
-                    .ok_or("B2ND buffer too large")?;
+                    .ok_or(Error::Invalid("B2ND buffer too large"))?;
             }
         }
         if axis_items == 0 || !data_len.is_multiple_of(axis_items) {
-            return Err("B2ND buffer size does not match array shape and typesize");
+            return Err(Error::Invalid(
+                "B2ND buffer size does not match array shape and typesize",
+            ));
         }
         buffershape[axis] = (data_len / axis_items) as i64;
         Ok(buffershape)
@@ -4889,8 +4832,8 @@ impl B2ndArray {
         meta: &B2ndMeta,
         fill: &B2ndFill<'_>,
         from: usize,
-        mut read_chunk: impl FnMut(usize) -> Result<Vec<u8>, &'static str>,
-    ) -> Result<ChunksOfPart, &'static str> {
+        mut read_chunk: impl FnMut(usize) -> Result<Vec<u8>, Error>,
+    ) -> Result<ChunksOfPart, Error> {
         let &B2ndFill { slice, items } = fill;
         // Every chunk is touched once, so all can be stored together.
         let mut updates = Vec::new();
@@ -5015,7 +4958,7 @@ impl B2ndArray {
         buffershape: &[i64],
         data: &[u8],
         typesize: usize,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         let chunk_grid = chunk_grid(&self.meta)?;
         let chunk_count = product_usize(&chunk_grid)?;
         if (self.schunk.nchunks() as usize) < chunk_count {
@@ -5063,7 +5006,7 @@ impl B2ndArray {
                 self.schunk.replace_chunks(std::mem::take(&mut updates))?;
                 Ok(count)
             };
-            done += write().map_err(|err| if done == 0 { err } else { PARTLY_WRITTEN })?;
+            done += write().map_err(|err| if done == 0 { err } else { Error::PartlyWritten })?;
             if done == touched {
                 return Ok(());
             }
@@ -5072,22 +5015,19 @@ impl B2ndArray {
 }
 
 /// Items in all chunks, with their padding.
-fn stored_nitems(meta: &B2ndMeta) -> Result<usize, &'static str> {
+fn stored_nitems(meta: &B2ndMeta) -> Result<usize, Error> {
     product_usize(&chunk_grid(meta)?)?
         .checked_mul(extchunk_nitems(meta)?)
-        .ok_or("B2ND buffer too large")
+        .ok_or(Error::Invalid("B2ND buffer too large"))
 }
 
-fn add_fixed_metalayers(
-    schunk: &mut Schunk,
-    metalayers: &[(&str, &[u8])],
-) -> Result<(), &'static str> {
+fn add_fixed_metalayers(schunk: &mut Schunk, metalayers: &[(&str, &[u8])]) -> Result<(), Error> {
     for &(name, content) in metalayers {
         if name == B2ND_METALAYER_NAME {
-            return Err("B2ND metalayer is managed by the array");
+            return Err(Error::NotAllowed("B2ND metalayer is managed by the array"));
         }
         if schunk.metalayers.len() >= BLOSC2_MAX_METALAYERS {
-            return Err("Too many metalayers");
+            return Err(Error::Invalid("Too many metalayers"));
         }
         schunk.add_metalayer(name, content)?;
     }
@@ -5103,7 +5043,7 @@ fn user_fixed_metalayers(schunk: &Schunk) -> Vec<(&str, &[u8])> {
         .collect()
 }
 
-fn copy_vlmetalayers(src: &Schunk, dst: &mut Schunk) -> Result<(), &'static str> {
+fn copy_vlmetalayers(src: &Schunk, dst: &mut Schunk) -> Result<(), Error> {
     src.copy_vlmetalayers_to(dst)
 }
 
@@ -5138,20 +5078,25 @@ fn validate_insert_buffer_size(
     typesize: usize,
     buffershape: &[i64],
     data: &[u8],
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     let mut extents = Vec::with_capacity(buffershape.len());
     for &dim in buffershape {
-        extents.push(usize::try_from(dim).map_err(|_| "Invalid B2ND insert bounds")?);
+        extents
+            .push(usize::try_from(dim).map_err(|_| Error::Invalid("Invalid B2ND insert bounds"))?);
     }
     if extents.iter().any(|&extent| extent == 0) {
         if !data.is_empty() {
-            return Err("B2ND insert buffer size does not match buffer shape and typesize");
+            return Err(Error::Invalid(
+                "B2ND insert buffer size does not match buffer shape and typesize",
+            ));
         }
         return Ok(());
     }
     let required_len = dense_region_required_len(buffershape, &extents, typesize)?;
     if data.len() < required_len {
-        return Err("B2ND insert buffer size does not match buffer shape and typesize");
+        return Err(Error::Invalid(
+            "B2ND insert buffer size does not match buffer shape and typesize",
+        ));
     }
     Ok(())
 }
@@ -5198,10 +5143,10 @@ fn validate_resize_at(
     meta: &B2ndMeta,
     new_shape: &[i64],
     start: Option<&[i64]>,
-) -> Result<B2ndResize, &'static str> {
+) -> Result<B2ndResize, Error> {
     let ndim = meta.ndim();
     if new_shape.len() != ndim {
-        return Err("B2ND resize rank does not match array rank");
+        return Err(Error::Invalid("B2ND resize rank does not match array rank"));
     }
 
     let mut starts = Vec::with_capacity(ndim);
@@ -5211,10 +5156,12 @@ fn validate_resize_at(
         let start_dim = match start {
             Some(start) => {
                 if start.len() != ndim {
-                    return Err("B2ND resize start rank does not match array rank");
+                    return Err(Error::Invalid(
+                        "B2ND resize start rank does not match array rank",
+                    ));
                 }
                 if start[dim] < 0 || start[dim] > old_dim {
-                    return Err("Invalid B2ND resize start");
+                    return Err(Error::Invalid("Invalid B2ND resize start"));
                 }
                 start[dim]
             }
@@ -5229,12 +5176,12 @@ fn validate_resize_at(
 
         if start.is_some() {
             if new_dim < old_dim && start_dim > new_dim {
-                return Err("Invalid B2ND resize start");
+                return Err(Error::Invalid("Invalid B2ND resize start"));
             }
             let delta = new_dim
                 .checked_sub(old_dim)
                 .or_else(|| old_dim.checked_sub(new_dim).and_then(i64::checked_neg))
-                .ok_or("Invalid B2ND resize shape")?;
+                .ok_or(Error::Invalid("Invalid B2ND resize shape"))?;
             let touches_end = if delta > 0 {
                 start_dim == old_dim
             } else if delta < 0 {
@@ -5245,7 +5192,9 @@ fn validate_resize_at(
             if !touches_end {
                 let chunk = meta.chunkshape[dim] as i64;
                 if start_dim % chunk != 0 || delta % chunk != 0 {
-                    return Err("B2ND resize start and delta must be chunk aligned");
+                    return Err(Error::Invalid(
+                        "B2ND resize start and delta must be chunk aligned",
+                    ));
                 }
             }
         }
@@ -5264,7 +5213,7 @@ fn chunks_in_resize_region(
     resize: &B2ndResize,
     shape: &[i64],
     shrunk_shape: &[i64],
-) -> Result<Vec<usize>, &'static str> {
+) -> Result<Vec<usize>, Error> {
     let mut inside = Vec::new();
     let count = product_usize(chunk_grid)?;
     if count == 0 {
@@ -5277,7 +5226,7 @@ fn chunks_in_resize_region(
         let stop = shape[dim]
             .checked_sub(shrunk_shape[dim])
             .and_then(|delta| start.checked_add(usize::try_from(delta).ok()?))
-            .ok_or("Invalid B2ND resize shape")?;
+            .ok_or(Error::Invalid("Invalid B2ND resize shape"))?;
         let chunk = chunk as usize;
         ranges.push(start.div_ceil(chunk)..stop.div_ceil(chunk));
     }
@@ -5307,7 +5256,7 @@ fn growth_cells_in_chunk(
     meta: &B2ndMeta,
     chunk_index: &[usize],
     growth: &[Option<std::ops::Range<usize>>],
-) -> Result<Vec<(Vec<usize>, Vec<usize>)>, &'static str> {
+) -> Result<Vec<(Vec<usize>, Vec<usize>)>, Error> {
     let (origin, extents) = chunk_logical_region(meta, chunk_index)?;
     let mut boxes = Vec::new();
     for (axis, cells) in growth.iter().enumerate() {
@@ -5334,7 +5283,7 @@ fn for_each_growth_run(
     layout: &B2ndLayout,
     cells: &[(Vec<usize>, Vec<usize>)],
     mut visit: impl FnMut(usize, usize),
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     // There is no dense buffer, so its offsets do not matter.
     let unused = vec![0; meta.ndim()];
     for (start, extents) in cells {
@@ -5356,14 +5305,10 @@ fn for_each_growth_run(
 
 /// Validate that `start..stop` is an in-bounds slice and return it
 /// in the convenience forms used by the dense copy helpers.
-fn validate_slice_bounds(
-    meta: &B2ndMeta,
-    start: &[i64],
-    stop: &[i64],
-) -> Result<B2ndSlice, &'static str> {
+fn validate_slice_bounds(meta: &B2ndMeta, start: &[i64], stop: &[i64]) -> Result<B2ndSlice, Error> {
     let ndim = meta.ndim();
     if start.len() != ndim || stop.len() != ndim {
-        return Err("B2ND slice rank does not match array rank");
+        return Err(Error::Invalid("B2ND slice rank does not match array rank"));
     }
 
     let mut starts = Vec::with_capacity(ndim);
@@ -5371,11 +5316,11 @@ fn validate_slice_bounds(
     let mut extents_as_i64 = Vec::with_capacity(ndim);
     for dim in 0..ndim {
         if start[dim] < 0 || stop[dim] > meta.shape[dim] || start[dim] > stop[dim] {
-            return Err("Invalid B2ND slice bounds");
+            return Err(Error::Invalid("Invalid B2ND slice bounds"));
         }
         let extent = stop[dim]
             .checked_sub(start[dim])
-            .ok_or("Invalid B2ND slice bounds")?;
+            .ok_or(Error::Invalid("Invalid B2ND slice bounds"))?;
         starts.push(start[dim] as usize);
         extents.push(extent as usize);
         extents_as_i64.push(extent);
@@ -5392,18 +5337,18 @@ fn slice_extents_without_source_bounds(
     meta: &B2ndMeta,
     start: &[i64],
     stop: &[i64],
-) -> Result<Vec<i64>, &'static str> {
+) -> Result<Vec<i64>, Error> {
     let ndim = meta.ndim();
     if start.len() != ndim || stop.len() != ndim {
-        return Err("B2ND slice rank does not match array rank");
+        return Err(Error::Invalid("B2ND slice rank does not match array rank"));
     }
     let mut extents = Vec::with_capacity(ndim);
     for dim in 0..ndim {
         let extent = stop[dim]
             .checked_sub(start[dim])
-            .ok_or("Invalid B2ND slice bounds")?;
+            .ok_or(Error::Invalid("Invalid B2ND slice bounds"))?;
         if extent < 0 {
-            return Err("Invalid B2ND slice bounds");
+            return Err(Error::Invalid("Invalid B2ND slice bounds"));
         }
         extents.push(extent);
     }
@@ -5411,16 +5356,15 @@ fn slice_extents_without_source_bounds(
     Ok(extents)
 }
 
-fn validate_slice_buffershape(
-    extents_as_i64: &[i64],
-    buffershape: &[i64],
-) -> Result<(), &'static str> {
+fn validate_slice_buffershape(extents_as_i64: &[i64], buffershape: &[i64]) -> Result<(), Error> {
     if buffershape.len() != extents_as_i64.len() {
-        return Err("B2ND buffer rank does not match array rank");
+        return Err(Error::Invalid("B2ND buffer rank does not match array rank"));
     }
     for (extent, &buffer_dim) in extents_as_i64.iter().zip(buffershape) {
         if buffer_dim < *extent {
-            return Err("B2ND buffer shape is smaller than slice shape");
+            return Err(Error::Invalid(
+                "B2ND buffer shape is smaller than slice shape",
+            ));
         }
     }
     Ok(())
@@ -5430,10 +5374,12 @@ fn validate_slice_buffershape(
 fn validate_orthogonal_selection(
     meta: &B2ndMeta,
     selection: &[Vec<i64>],
-) -> Result<(Vec<Vec<usize>>, Vec<usize>, Vec<i64>), &'static str> {
+) -> Result<(Vec<Vec<usize>>, Vec<usize>, Vec<i64>), Error> {
     let ndim = meta.ndim();
     if selection.len() != ndim {
-        return Err("B2ND selection rank does not match array rank");
+        return Err(Error::Invalid(
+            "B2ND selection rank does not match array rank",
+        ));
     }
     let mut coords = Vec::with_capacity(ndim);
     let mut extents = Vec::with_capacity(ndim);
@@ -5442,7 +5388,7 @@ fn validate_orthogonal_selection(
         let mut dim_coords = Vec::with_capacity(dim_selection.len());
         for &coord in dim_selection {
             if coord < 0 || coord >= meta.shape[dim] {
-                return Err("Invalid B2ND selection coordinate");
+                return Err(Error::OutOfRange("Invalid B2ND selection coordinate"));
             }
             dim_coords.push(coord as usize);
         }
@@ -5455,16 +5401,17 @@ fn validate_orthogonal_selection(
 }
 
 /// Check that the leading region of a buffer can hold the selection.
-fn validate_orthogonal_buffershape(
-    buffershape: &[i64],
-    extents: &[usize],
-) -> Result<(), &'static str> {
+fn validate_orthogonal_buffershape(buffershape: &[i64], extents: &[usize]) -> Result<(), Error> {
     if buffershape.len() != extents.len() {
-        return Err("B2ND buffer rank does not match selection rank");
+        return Err(Error::Invalid(
+            "B2ND buffer rank does not match selection rank",
+        ));
     }
     for (&buffer_dim, &extent) in buffershape.iter().zip(extents) {
         if buffer_dim < 0 || buffer_dim < extent as i64 {
-            return Err("B2ND buffer shape is smaller than selection shape");
+            return Err(Error::Invalid(
+                "B2ND buffer shape is smaller than selection shape",
+            ));
         }
     }
     product_i64(buffershape)?;
@@ -5501,7 +5448,7 @@ impl OrthogonalPlan {
         layout: &B2ndLayout,
         coords: &[Vec<usize>],
         dense_strides: &[usize],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Error> {
         let ndim = meta.ndim();
         // Sizes inside a chunk were checked before, so these do not overflow.
         let mut block_stride = 1usize;
@@ -5524,7 +5471,7 @@ impl OrthogonalPlan {
                 let chunk_offset = nblock * block_nbytes + local % block * item_stride;
                 let dense_offset = pos
                     .checked_mul(dense_strides[axis])
-                    .ok_or("B2ND dense offset overflow")?;
+                    .ok_or(Error::Invalid("B2ND dense offset overflow"))?;
                 let runs = chunks.entry(coord / chunk).or_default();
                 match runs.last_mut() {
                     Some(run)
@@ -5566,8 +5513,8 @@ impl OrthogonalPlan {
     fn for_each_chunk(
         &self,
         chunk_grid: &[usize],
-        mut visit: impl FnMut(usize, &[&[OrthogonalRun]]) -> Result<(), &'static str>,
-    ) -> Result<(), &'static str> {
+        mut visit: impl FnMut(usize, &[&[OrthogonalRun]]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         for touched in 0..self.nchunks()? {
             let (linear_chunk, runs) = self.chunk(chunk_grid, touched)?;
             visit(linear_chunk, &runs)?;
@@ -5576,7 +5523,7 @@ impl OrthogonalPlan {
     }
 
     /// Number of touched chunks.
-    fn nchunks(&self) -> Result<usize, &'static str> {
+    fn nchunks(&self) -> Result<usize, Error> {
         let counts: Vec<usize> = self.axes.iter().map(Vec::len).collect();
         product_usize(&counts)
     }
@@ -5586,7 +5533,7 @@ impl OrthogonalPlan {
         &self,
         chunk_grid: &[usize],
         touched: usize,
-    ) -> Result<(usize, Vec<&[OrthogonalRun]>), &'static str> {
+    ) -> Result<(usize, Vec<&[OrthogonalRun]>), Error> {
         let counts: Vec<usize> = self.axes.iter().map(Vec::len).collect();
         let axes = self.axes.iter().zip(unravel_index(touched, &counts));
         let (chunk_index, runs): (Vec<usize>, Vec<&[OrthogonalRun]>) = axes
@@ -5600,8 +5547,8 @@ impl OrthogonalPlan {
     fn for_each_run(
         &self,
         runs: &[&[OrthogonalRun]],
-        mut visit: impl FnMut(usize, usize, usize) -> Result<(), &'static str>,
-    ) -> Result<(), &'static str> {
+        mut visit: impl FnMut(usize, usize, usize) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let Some(pieces) = runs.get(self.run_axis) else {
             return visit(0, 0, self.typesize);
         };
@@ -5638,7 +5585,7 @@ impl OrthogonalPlan {
     }
 
     /// Mask of the blocks of a chunk that `runs` do not touch.
-    fn maskout(runs: &[&[OrthogonalRun]], nblocks: usize) -> Result<Vec<bool>, &'static str> {
+    fn maskout(runs: &[&[OrthogonalRun]], nblocks: usize) -> Result<Vec<bool>, Error> {
         let mut touched = vec![0usize];
         for axis_runs in runs {
             let mut nblocks: Vec<usize> = axis_runs.iter().map(|run| run.nblock).collect();
@@ -5653,30 +5600,31 @@ impl OrthogonalPlan {
         for nblock in touched {
             *maskout
                 .get_mut(nblock)
-                .ok_or("B2ND chunk index out of range")? = false;
+                .ok_or(Error::OutOfRange("B2ND chunk index out of range"))? = false;
         }
         Ok(maskout)
     }
 }
 
 /// Consume one byte from `data` at `pos`, whatever it is.
-fn skip_byte(data: &[u8], pos: &mut usize) -> Result<(), &'static str> {
-    data.get(*pos).ok_or("Truncated B2ND metadata")?;
+fn skip_byte(data: &[u8], pos: &mut usize) -> Result<(), Error> {
+    data.get(*pos)
+        .ok_or(Error::Frame("truncated B2ND metadata"))?;
     *pos += 1;
     Ok(())
 }
 
 /// Consume one byte from `data` at `pos` and check it matches `expected`.
-fn expect_byte(data: &[u8], pos: &mut usize, expected: u8) -> Result<(), &'static str> {
+fn expect_byte(data: &[u8], pos: &mut usize, expected: u8) -> Result<(), Error> {
     if data.get(*pos).copied() != Some(expected) {
-        return Err("Invalid B2ND metadata");
+        return Err(Error::Frame("B2ND metadata"));
     }
     *pos += 1;
     Ok(())
 }
 
 /// Write a msgpack array header for ranks used by b2nd metadata.
-fn write_array_header(out: &mut Vec<u8>, len: usize) -> Result<(), &'static str> {
+fn write_array_header(out: &mut Vec<u8>, len: usize) -> Result<(), Error> {
     if len <= 15 {
         out.push(0x90 + len as u8);
     } else if len == 16 {
@@ -5686,74 +5634,80 @@ fn write_array_header(out: &mut Vec<u8>, len: usize) -> Result<(), &'static str>
         out.push(0xdc);
         out.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
-        return Err("B2ND array too large");
+        return Err(Error::Invalid("B2ND array too large"));
     }
     Ok(())
 }
 
 /// Consume a msgpack array header and check it has the expected length.
-fn expect_array_header(
-    data: &[u8],
-    pos: &mut usize,
-    expected_len: usize,
-) -> Result<(), &'static str> {
+fn expect_array_header(data: &[u8], pos: &mut usize, expected_len: usize) -> Result<(), Error> {
     let len = read_array_header(data, pos)?;
     if len != expected_len {
-        return Err("Invalid B2ND metadata");
+        return Err(Error::Frame("B2ND metadata"));
     }
     Ok(())
 }
 
 /// Consume a msgpack array header and return its length.
-fn read_array_header(data: &[u8], pos: &mut usize) -> Result<usize, &'static str> {
-    let byte = *data.get(*pos).ok_or("Truncated B2ND metadata")?;
+fn read_array_header(data: &[u8], pos: &mut usize) -> Result<usize, Error> {
+    let byte = *data
+        .get(*pos)
+        .ok_or(Error::Frame("truncated B2ND metadata"))?;
     *pos += 1;
     let len = if (0x90..=0x9f).contains(&byte) {
         (byte - 0x90) as usize
     } else if byte == 0xa0 {
         16
     } else if byte == 0xdc {
-        let end = pos.checked_add(2).ok_or("Invalid B2ND metadata")?;
-        let bytes = data.get(*pos..end).ok_or("Truncated B2ND metadata")?;
+        let end = pos.checked_add(2).ok_or(Error::Frame("B2ND metadata"))?;
+        let bytes = data
+            .get(*pos..end)
+            .ok_or(Error::Frame("truncated B2ND metadata"))?;
         *pos = end;
         u16::from_be_bytes(bytes.try_into().unwrap()) as usize
     } else {
-        return Err("Invalid B2ND metadata");
+        return Err(Error::Frame("B2ND metadata"));
     };
     Ok(len)
 }
 
 /// Read a msgpack positive fixint (0x00-0x7f).
-fn read_fixint(data: &[u8], pos: &mut usize) -> Result<u8, &'static str> {
-    let byte = *data.get(*pos).ok_or("Truncated B2ND metadata")?;
+fn read_fixint(data: &[u8], pos: &mut usize) -> Result<u8, Error> {
+    let byte = *data
+        .get(*pos)
+        .ok_or(Error::Frame("truncated B2ND metadata"))?;
     if byte > 0x7f {
-        return Err("Invalid B2ND fixint");
+        return Err(Error::Invalid("Invalid B2ND fixint"));
     }
     *pos += 1;
     Ok(byte)
 }
 
 /// Read a big-endian `i64` and advance `pos` past it.
-fn read_i64(data: &[u8], pos: &mut usize) -> Result<i64, &'static str> {
-    let end = pos.checked_add(8).ok_or("Invalid B2ND metadata")?;
-    let bytes = data.get(*pos..end).ok_or("Truncated B2ND metadata")?;
+fn read_i64(data: &[u8], pos: &mut usize) -> Result<i64, Error> {
+    let end = pos.checked_add(8).ok_or(Error::Frame("B2ND metadata"))?;
+    let bytes = data
+        .get(*pos..end)
+        .ok_or(Error::Frame("truncated B2ND metadata"))?;
     *pos = end;
     Ok(i64::from_be_bytes(bytes.try_into().unwrap()))
 }
 
 /// Read a big-endian `i32` and advance `pos` past it.
-fn read_i32(data: &[u8], pos: &mut usize) -> Result<i32, &'static str> {
-    let end = pos.checked_add(4).ok_or("Invalid B2ND metadata")?;
-    let bytes = data.get(*pos..end).ok_or("Truncated B2ND metadata")?;
+fn read_i32(data: &[u8], pos: &mut usize) -> Result<i32, Error> {
+    let end = pos.checked_add(4).ok_or(Error::Frame("B2ND metadata"))?;
+    let bytes = data
+        .get(*pos..end)
+        .ok_or(Error::Frame("truncated B2ND metadata"))?;
     *pos = end;
     Ok(i32::from_be_bytes(bytes.try_into().unwrap()))
 }
 
 /// Product of non-negative `i64` values, or an error on overflow or negative
 /// entries. A zero entry makes the product zero however large the others are.
-fn product_i64(values: &[i64]) -> Result<usize, &'static str> {
+fn product_i64(values: &[i64]) -> Result<usize, Error> {
     if values.iter().any(|&value| value < 0) {
-        return Err("Invalid B2ND shape");
+        return Err(Error::Invalid("Invalid B2ND shape"));
     }
     if values.contains(&0) {
         return Ok(0);
@@ -5762,14 +5716,15 @@ fn product_i64(values: &[i64]) -> Result<usize, &'static str> {
         usize::try_from(value)
             .ok()
             .and_then(|value| acc.checked_mul(value))
-            .ok_or("B2ND shape too large")
+            .ok_or(Error::Invalid("B2ND shape too large"))
     })
 }
 
 /// Zeroed output buffer. A small damaged frame can claim an enormous shape, so
 /// running out of memory must be an error instead of an abort.
-fn zeroed_buffer(len: usize) -> Result<Vec<u8>, &'static str> {
-    let layout = std::alloc::Layout::array::<u8>(len).map_err(|_| "B2ND buffer too large")?;
+fn zeroed_buffer(len: usize) -> Result<Vec<u8>, Error> {
+    let layout = std::alloc::Layout::array::<u8>(len)
+        .map_err(|_| Error::Invalid("B2ND buffer too large"))?;
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -5778,7 +5733,7 @@ fn zeroed_buffer(len: usize) -> Result<Vec<u8>, &'static str> {
     unsafe {
         let data = std::alloc::alloc_zeroed(layout);
         if data.is_null() {
-            return Err("Not enough memory for the B2ND buffer");
+            return Err(Error::OutOfMemory("Not enough memory for the B2ND buffer"));
         }
         Ok(Vec::from_raw_parts(data, len, len))
     }
@@ -5786,35 +5741,36 @@ fn zeroed_buffer(len: usize) -> Result<Vec<u8>, &'static str> {
 
 /// Product of non-negative `i32` values, or an error on overflow or negative
 /// entries.
-fn product_i32(values: &[i32]) -> Result<usize, &'static str> {
+fn product_i32(values: &[i32]) -> Result<usize, Error> {
     values.iter().try_fold(1usize, |acc, &value| {
         if value < 0 {
-            return Err("Invalid B2ND shape");
+            return Err(Error::Invalid("Invalid B2ND shape"));
         }
         acc.checked_mul(value as usize)
-            .ok_or("B2ND shape too large")
+            .ok_or(Error::Invalid("B2ND shape too large"))
     })
 }
 
 /// Product of `usize` values guarded against overflow.
-fn product_usize(values: &[usize]) -> Result<usize, &'static str> {
+fn product_usize(values: &[usize]) -> Result<usize, Error> {
     if values.contains(&0) {
         return Ok(0);
     }
     values.iter().try_fold(1usize, |acc, &value| {
-        acc.checked_mul(value).ok_or("B2ND shape too large")
+        acc.checked_mul(value)
+            .ok_or(Error::Invalid("B2ND shape too large"))
     })
 }
 
 /// Number of chunks needed to tile the shape along each dimension
 /// (`ceil(shape[d] / chunkshape[d])`).
-fn chunk_grid(meta: &B2ndMeta) -> Result<Vec<usize>, &'static str> {
+fn chunk_grid(meta: &B2ndMeta) -> Result<Vec<usize>, Error> {
     meta.shape
         .iter()
         .zip(&meta.chunkshape)
         .map(|(&shape, &chunk)| {
             if shape < 0 || chunk < 0 || (shape > 0 && chunk == 0) {
-                return Err("Invalid B2ND shape");
+                return Err(Error::Invalid("Invalid B2ND shape"));
             }
             Ok(if shape == 0 {
                 0
@@ -5827,17 +5783,17 @@ fn chunk_grid(meta: &B2ndMeta) -> Result<Vec<usize>, &'static str> {
 
 /// Number of chunks of a grid that an array is to get, limited like in
 /// [`Schunk::fill_special`] before anything is listed or allocated for them.
-fn checked_new_chunk_count(chunk_grid: &[usize]) -> Result<usize, &'static str> {
+fn checked_new_chunk_count(chunk_grid: &[usize]) -> Result<usize, Error> {
     let count = product_usize(chunk_grid)?;
     if count > i32::MAX as usize {
-        return Err("Too many chunks");
+        return Err(Error::TooLarge("Too many chunks"));
     }
     Ok(count)
 }
 
 /// Padded chunk shape: each chunk dimension rounded up to a multiple of the
 /// matching block dimension so that a chunk holds a whole number of blocks.
-fn extchunkshape(meta: &B2ndMeta) -> Result<Vec<i32>, &'static str> {
+fn extchunkshape(meta: &B2ndMeta) -> Result<Vec<i32>, Error> {
     meta.chunkshape
         .iter()
         .zip(&meta.blockshape)
@@ -5846,7 +5802,7 @@ fn extchunkshape(meta: &B2ndMeta) -> Result<Vec<i32>, &'static str> {
                 return Ok(0);
             }
             if chunk <= 0 || block <= 0 {
-                return Err("Invalid B2ND chunk or block shape");
+                return Err(Error::Invalid("Invalid B2ND chunk or block shape"));
             }
             let padded = if chunk % block == 0 {
                 chunk as i64
@@ -5854,20 +5810,20 @@ fn extchunkshape(meta: &B2ndMeta) -> Result<Vec<i32>, &'static str> {
                 (chunk as i64)
                     .checked_add(block as i64)
                     .and_then(|value| value.checked_sub((chunk % block) as i64))
-                    .ok_or("B2ND chunk too large")?
+                    .ok_or(Error::TooLarge("B2ND chunk too large"))?
             };
-            i32::try_from(padded).map_err(|_| "B2ND chunk too large")
+            i32::try_from(padded).map_err(|_| Error::TooLarge("B2ND chunk too large"))
         })
         .collect()
 }
 
 /// Number of items in a padded chunk.
-fn extchunk_nitems(meta: &B2ndMeta) -> Result<usize, &'static str> {
+fn extchunk_nitems(meta: &B2ndMeta) -> Result<usize, Error> {
     product_i32(&extchunkshape(meta)?)
 }
 
 /// Number of blocks per dimension inside one padded chunk.
-fn blocks_in_chunk(extchunkshape: &[i32], blockshape: &[i32]) -> Result<Vec<usize>, &'static str> {
+fn blocks_in_chunk(extchunkshape: &[i32], blockshape: &[i32]) -> Result<Vec<usize>, Error> {
     extchunkshape
         .iter()
         .zip(blockshape)
@@ -5876,7 +5832,7 @@ fn blocks_in_chunk(extchunkshape: &[i32], blockshape: &[i32]) -> Result<Vec<usiz
                 return Ok(0);
             }
             if extchunk <= 0 || block <= 0 || extchunk % block != 0 {
-                return Err("Invalid B2ND block grid");
+                return Err(Error::Invalid("Invalid B2ND block grid"));
             }
             Ok((extchunk / block) as usize)
         })
@@ -5884,38 +5840,37 @@ fn blocks_in_chunk(extchunkshape: &[i32], blockshape: &[i32]) -> Result<Vec<usiz
 }
 
 /// Row-major byte strides for the given shape and item size.
-fn byte_strides_i64(shape: &[i64], typesize: usize) -> Result<Vec<usize>, &'static str> {
+fn byte_strides_i64(shape: &[i64], typesize: usize) -> Result<Vec<usize>, Error> {
     let mut strides = vec![0; shape.len()];
     let mut stride = typesize;
     for idx in (0..shape.len()).rev() {
         strides[idx] = stride;
         stride = stride
             .checked_mul(shape[idx] as usize)
-            .ok_or("B2ND shape too large")?;
+            .ok_or(Error::Invalid("B2ND shape too large"))?;
     }
     Ok(strides)
 }
 
 /// [`byte_strides_i64`] of at most `B2ND_MAX_DIM` dimensions, without an allocation.
-fn byte_strides_array(
-    shape: &[i64],
-    typesize: usize,
-) -> Result<[usize; B2ND_MAX_DIM], &'static str> {
+fn byte_strides_array(shape: &[i64], typesize: usize) -> Result<[usize; B2ND_MAX_DIM], Error> {
     let mut strides = [0; B2ND_MAX_DIM];
     let mut stride = typesize;
-    let dims = strides.get_mut(..shape.len()).ok_or("Invalid B2ND ndim")?;
+    let dims = strides
+        .get_mut(..shape.len())
+        .ok_or(Error::Invalid("Invalid B2ND ndim"))?;
     for (out, &dim) in dims.iter_mut().zip(shape).rev() {
         *out = stride;
         stride = stride
             .checked_mul(dim as usize)
-            .ok_or("B2ND shape too large")?;
+            .ok_or(Error::Invalid("B2ND shape too large"))?;
     }
     Ok(strides)
 }
 
 /// Byte offset of an item at multi-index `starts + idx` in a row-major buffer
 /// with the given byte strides.
-fn dense_offset(starts: &[usize], idx: &[usize], strides: &[usize]) -> Result<usize, &'static str> {
+fn dense_offset(starts: &[usize], idx: &[usize], strides: &[usize]) -> Result<usize, Error> {
     starts
         .iter()
         .zip(idx)
@@ -5925,7 +5880,7 @@ fn dense_offset(starts: &[usize], idx: &[usize], strides: &[usize]) -> Result<us
                 .checked_add(idx)
                 .and_then(|coord| coord.checked_mul(stride))
                 .and_then(|offset| acc.checked_add(offset))
-                .ok_or("B2ND dense offset overflow")
+                .ok_or(Error::Invalid("B2ND dense offset overflow"))
         })
 }
 
@@ -5933,9 +5888,9 @@ fn dense_region_required_len(
     shape: &[i64],
     extents: &[usize],
     typesize: usize,
-) -> Result<usize, &'static str> {
+) -> Result<usize, Error> {
     if shape.len() != extents.len() {
-        return Err("B2ND dense copy rank mismatch");
+        return Err(Error::Invalid("B2ND dense copy rank mismatch"));
     }
     if extents.is_empty() {
         return Ok(typesize);
@@ -5943,11 +5898,13 @@ fn dense_region_required_len(
     let strides = byte_strides_array(shape, typesize)?;
     let mut last_idx = [0; B2ND_MAX_DIM];
     for (last, &extent) in last_idx.iter_mut().zip(extents) {
-        *last = extent.checked_sub(1).ok_or("Invalid B2ND slice bounds")?;
+        *last = extent
+            .checked_sub(1)
+            .ok_or(Error::Invalid("Invalid B2ND slice bounds"))?;
     }
     dense_offset(&[0; B2ND_MAX_DIM], &last_idx, &strides)?
         .checked_add(typesize)
-        .ok_or("B2ND dense offset overflow")
+        .ok_or(Error::Invalid("B2ND dense offset overflow"))
 }
 
 /// Copy a rectangular item region between dense row-major buffers.
@@ -5966,23 +5923,23 @@ pub fn copy_buffer2(
     dst_pad_shape: &[i64],
     dst_start: &[i64],
     itemsize: usize,
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     if itemsize == 0 {
-        return Err("Invalid B2ND itemsize");
+        return Err(Error::Invalid("Invalid B2ND itemsize"));
     }
     let ndim = src_pad_shape.len();
     if ndim == 0 || ndim > B2ND_MAX_DIM {
-        return Err("Invalid B2ND ndim");
+        return Err(Error::Invalid("Invalid B2ND ndim"));
     }
     if src_start.len() != ndim
         || src_stop.len() != ndim
         || dst_pad_shape.len() != ndim
         || dst_start.len() != ndim
     {
-        return Err("B2ND dense copy rank mismatch");
+        return Err(Error::Invalid("B2ND dense copy rank mismatch"));
     }
     if src_pad_shape.iter().any(|&dim| dim < 0) || dst_pad_shape.iter().any(|&dim| dim < 0) {
-        return Err("Invalid B2ND shape");
+        return Err(Error::Invalid("Invalid B2ND shape"));
     }
 
     let mut extents = [0usize; B2ND_MAX_DIM];
@@ -5993,9 +5950,10 @@ pub fn copy_buffer2(
         let stop = src_stop[dim];
         let dst_start_dim = dst_start[dim];
         if start < 0 || stop < start || dst_start_dim < 0 {
-            return Err("Invalid B2ND slice bounds");
+            return Err(Error::Invalid("Invalid B2ND slice bounds"));
         }
-        let extent = usize::try_from(stop - start).map_err(|_| "B2ND dense copy too large")?;
+        let extent = usize::try_from(stop - start)
+            .map_err(|_| Error::Invalid("B2ND dense copy too large"))?;
         if extent == 0 {
             return Ok(());
         }
@@ -6006,12 +5964,13 @@ pub fn copy_buffer2(
                 .checked_add(stop - start)
                 .is_none_or(|end| end > dst_pad)
         {
-            return Err("Invalid B2ND slice bounds");
+            return Err(Error::Invalid("Invalid B2ND slice bounds"));
         }
         extents[dim] = extent;
-        src_start_usize[dim] = usize::try_from(start).map_err(|_| "Invalid B2ND slice bounds")?;
-        dst_start_usize[dim] =
-            usize::try_from(dst_start_dim).map_err(|_| "Invalid B2ND slice bounds")?;
+        src_start_usize[dim] =
+            usize::try_from(start).map_err(|_| Error::Invalid("Invalid B2ND slice bounds"))?;
+        dst_start_usize[dim] = usize::try_from(dst_start_dim)
+            .map_err(|_| Error::Invalid("Invalid B2ND slice bounds"))?;
     }
     let extents = &extents[..ndim];
 
@@ -6034,7 +5993,7 @@ pub fn copy_buffer2(
             .checked_add(dst_required)
             .is_none_or(|len| len > dst.len())
     {
-        return Err("B2ND buffer too small");
+        return Err(Error::TooSmall("B2ND buffer too small"));
     }
 
     copy_dense_region(
@@ -6053,9 +6012,9 @@ pub fn copy_buffer2(
     )
 }
 
-fn b2nd_copy_buffer_error_code(err: &str) -> i32 {
+fn b2nd_copy_buffer_error_code(err: Error) -> i32 {
     match err {
-        "B2ND buffer too small" => BLOSC2_ERROR_WRITE_BUFFER,
+        Error::TooSmall(_) => BLOSC2_ERROR_WRITE_BUFFER,
         _ => BLOSC2_ERROR_INVALID_PARAM,
     }
 }
@@ -6071,11 +6030,12 @@ pub fn b2nd_copy_buffer2_result(
     dst: &mut [u8],
     dst_pad_shape: &[i64],
     dst_start: &[i64],
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     if ndim < 0 || src_pad_shape.len() != ndim as usize {
-        return Err("Invalid B2ND ndim");
+        return Err(Error::Invalid("Invalid B2ND ndim"));
     }
-    let itemsize = usize::try_from(itemsize).map_err(|_| "Invalid B2ND itemsize")?;
+    let itemsize =
+        usize::try_from(itemsize).map_err(|_| Error::Invalid("Invalid B2ND itemsize"))?;
     copy_buffer2(
         src,
         src_pad_shape,
@@ -6127,9 +6087,9 @@ pub fn b2nd_copy_buffer_result(
     dst: &mut [u8],
     dst_pad_shape: &[i64],
     dst_start: &[i64],
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     if ndim < 0 || src_pad_shape.len() != ndim as usize {
-        return Err("Invalid B2ND ndim");
+        return Err(Error::Invalid("Invalid B2ND ndim"));
     }
     copy_buffer2(
         src,
@@ -6186,13 +6146,13 @@ fn copy_dense_region(
     dst_region: DenseRegion<'_>,
     extents: &[usize],
     typesize: usize,
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     if src_region.shape.len() != extents.len()
         || dst_region.shape.len() != extents.len()
         || src_region.start.len() != extents.len()
         || dst_region.start.len() != extents.len()
     {
-        return Err("B2ND dense copy rank mismatch");
+        return Err(Error::Invalid("B2ND dense copy rank mismatch"));
     }
     let ndim = extents.len();
     let src_strides = &byte_strides_array(src_region.shape, typesize)?[..ndim];
@@ -6274,7 +6234,7 @@ fn copy_box(
     dst: Strided<'_, &mut [u8]>,
     extents: &[usize],
     typesize: usize,
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     if extents.contains(&0) {
         return Ok(());
     }
@@ -6282,11 +6242,14 @@ fn copy_box(
         let end = start.checked_add(box_span(extents, strides, typesize)?)?;
         Some(start..end)
     };
-    let src_part = part(src.start, src.strides).ok_or("B2ND copy overflow")?;
-    let dst_part = part(dst.start, dst.strides).ok_or("B2ND copy overflow")?;
+    let src_part = part(src.start, src.strides).ok_or(Error::Invalid("B2ND copy overflow"))?;
+    let dst_part = part(dst.start, dst.strides).ok_or(Error::Invalid("B2ND copy overflow"))?;
     let strides = [src.strides, dst.strides];
-    let src = src.data.get(src_part).ok_or("B2ND source too small")?;
-    let dst = (dst.data.get_mut(dst_part)).ok_or("B2ND destination too small")?;
+    let src = src
+        .data
+        .get(src_part)
+        .ok_or(Error::Invalid("B2ND source too small"))?;
+    let dst = (dst.data.get_mut(dst_part)).ok_or(Error::TooSmall("B2ND destination too small"))?;
 
     let mut row = typesize;
     let mut outer = extents;
@@ -6335,18 +6298,14 @@ fn copy_box(
 }
 
 /// Fill a box of items with zeros.
-fn zero_box(
-    dst: Strided<'_, &mut [u8]>,
-    extents: &[usize],
-    typesize: usize,
-) -> Result<(), &'static str> {
+fn zero_box(dst: Strided<'_, &mut [u8]>, extents: &[usize], typesize: usize) -> Result<(), Error> {
     if extents.contains(&0) {
         return Ok(());
     }
     let span = box_span(extents, dst.strides, typesize);
     let end = span.and_then(|span| dst.start.checked_add(span));
     let data = end.and_then(|end| dst.data.get_mut(dst.start..end));
-    let data = data.ok_or("B2ND destination too small")?;
+    let data = data.ok_or(Error::TooSmall("B2ND destination too small"))?;
     let mut row = typesize;
     let mut outer = extents;
     while let Some((&extent, rest)) = outer.split_last() {
@@ -6372,7 +6331,7 @@ struct B2ndLayout {
 
 impl B2ndLayout {
     /// Build the layout cache for a given metadata and typesize.
-    fn new(meta: &B2ndMeta, typesize: usize) -> Result<Self, &'static str> {
+    fn new(meta: &B2ndMeta, typesize: usize) -> Result<Self, Error> {
         let extchunkshape = extchunkshape(meta)?;
         let blocks_in_chunk = blocks_in_chunk(&extchunkshape, &meta.blockshape)?;
         Ok(Self {
@@ -6396,20 +6355,20 @@ fn unravel_index(mut index: usize, shape: &[usize]) -> Vec<usize> {
 }
 
 /// Convert a multi-dimensional index into a row-major linear index.
-fn ravel_index(index: &[usize], shape: &[usize]) -> Result<usize, &'static str> {
+fn ravel_index(index: &[usize], shape: &[usize]) -> Result<usize, Error> {
     if index.len() != shape.len() {
-        return Err("B2ND index rank mismatch");
+        return Err(Error::Invalid("B2ND index rank mismatch"));
     }
     index
         .iter()
         .zip(shape)
         .try_fold(0usize, |acc, (&coord, &extent)| {
             if coord >= extent {
-                return Err("B2ND chunk index out of range");
+                return Err(Error::OutOfRange("B2ND chunk index out of range"));
             }
             acc.checked_mul(extent)
                 .and_then(|value| value.checked_add(coord))
-                .ok_or("B2ND chunk index overflow")
+                .ok_or(Error::Invalid("B2ND chunk index overflow"))
         })
 }
 
@@ -6421,7 +6380,7 @@ fn copy_dense_to_chunk(
     layout: &B2ndLayout,
     chunk_index: &[usize],
     chunk: &mut [u8],
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     let (starts, extents) = chunk_logical_region(meta, chunk_index)?;
     copy_dense_region_to_chunk(
         meta,
@@ -6439,14 +6398,14 @@ fn copy_dense_to_chunk(
 fn chunk_logical_region(
     meta: &B2ndMeta,
     chunk_index: &[usize],
-) -> Result<(Vec<usize>, Vec<usize>), &'static str> {
+) -> Result<(Vec<usize>, Vec<usize>), Error> {
     let ndim = meta.ndim();
     let mut starts = vec![0usize; ndim];
     let mut extents = vec![0usize; ndim];
     for dim in 0..ndim {
         starts[dim] = chunk_index[dim]
             .checked_mul(meta.chunkshape[dim] as usize)
-            .ok_or("B2ND chunk index overflow")?;
+            .ok_or(Error::Invalid("B2ND chunk index overflow"))?;
         let stop = (starts[dim] + meta.chunkshape[dim] as usize).min(meta.shape[dim] as usize);
         extents[dim] = stop - starts[dim];
     }
@@ -6465,7 +6424,7 @@ fn copy_chunk_region_to_dense(
     out: &mut [u8],
     dst_start: &[usize],
     dst_strides: &[usize],
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     for_each_block_box(
         meta,
         layout,
@@ -6476,7 +6435,7 @@ fn copy_chunk_region_to_dense(
         |src, block_strides, dst, extents| {
             let span = box_span(extents, block_strides, layout.typesize);
             let src = Strided {
-                data: chunk.get(src..src + span.ok_or("B2ND copy overflow")?)?,
+                data: chunk.get(src..src + span.ok_or(Error::Invalid("B2ND copy overflow"))?)?,
                 start: 0,
                 strides: block_strides,
             };
@@ -6502,7 +6461,7 @@ fn copy_dense_region_to_chunk(
     chunk: &mut [u8],
     local_start: &[usize],
     extents: &[usize],
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     for_each_block_box(
         meta,
         layout,
@@ -6537,11 +6496,11 @@ fn for_each_block_box(
     extents: &[usize],
     dense_start: &[usize],
     dense_strides: &[usize],
-    mut visit: impl FnMut(usize, &[usize], usize, &[usize]) -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
+    mut visit: impl FnMut(usize, &[usize], usize, &[usize]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let ndim = extents.len();
     if ndim > B2ND_MAX_DIM {
-        return Err("Invalid B2ND ndim");
+        return Err(Error::Invalid("Invalid B2ND ndim"));
     }
     if extents.contains(&0) {
         return Ok(());
@@ -6558,7 +6517,7 @@ fn for_each_block_box(
     for dim in 0..ndim {
         let stop = local_start[dim].checked_add(extents[dim]);
         let stop = stop.filter(|&stop| stop <= layout.extchunkshape[dim] as usize);
-        let stop = stop.ok_or("B2ND chunk index out of range")?;
+        let stop = stop.ok_or(Error::OutOfRange("B2ND chunk index out of range"))?;
         let block = meta.blockshape[dim] as usize;
         first_block[dim] = local_start[dim] / block;
         block_counts[dim] = (stop - 1) / block + 1 - first_block[dim];
@@ -6605,15 +6564,15 @@ fn copy_run(
     dst: &mut [u8],
     dst_pos: usize,
     len: usize,
-) -> Result<(), &'static str> {
+) -> Result<(), Error> {
     let src_run = src_pos
         .checked_add(len)
         .and_then(|end| src.get(src_pos..end))
-        .ok_or("B2ND source too small")?;
+        .ok_or(Error::Invalid("B2ND source too small"))?;
     let dst_run = dst_pos
         .checked_add(len)
         .and_then(|end| dst.get_mut(dst_pos..end))
-        .ok_or("B2ND destination too small")?;
+        .ok_or(Error::TooSmall("B2ND destination too small"))?;
     dst_run.copy_from_slice(src_run);
     Ok(())
 }
@@ -6630,8 +6589,8 @@ fn for_each_chunk_run(
     extents: &[usize],
     dense_start: &[usize],
     dense_strides: &[usize],
-    mut visit: impl FnMut(usize, usize, usize) -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
+    mut visit: impl FnMut(usize, usize, usize) -> Result<(), Error>,
+) -> Result<(), Error> {
     let typesize = layout.typesize;
     let Some(last) = extents.len().checked_sub(1) else {
         return visit(0, 0, typesize);
@@ -6639,7 +6598,7 @@ fn for_each_chunk_run(
     for dim in 0..=last {
         let stop = local_start[dim].checked_add(extents[dim]);
         if stop.is_none_or(|stop| stop > layout.extchunkshape[dim] as usize) {
-            return Err("B2ND chunk index out of range");
+            return Err(Error::OutOfRange("B2ND chunk index out of range"));
         }
     }
     if extents.contains(&0) {
@@ -6664,7 +6623,7 @@ fn for_each_chunk_run(
         inblock_row *= row_block;
         let mut dense = dense_offset(&dense_start[..last], &idx, &dense_strides[..last])?
             .checked_add(dense_start[last] * typesize)
-            .ok_or("B2ND dense offset overflow")?;
+            .ok_or(Error::Invalid("B2ND dense offset overflow"))?;
 
         let mut local = local_start[last];
         while local < row_stop {
@@ -6691,8 +6650,9 @@ mod tests {
     use super::*;
     use crate::compress::{PostfilterParams, PrefilterParams};
     use crate::constants::{
-        BLOSC2_MAX_FILTERS, BLOSC2_SPECIAL_NAN, BLOSC2_SPECIAL_UNINIT, BLOSC2_SPECIAL_VALUE,
-        BLOSC2_SPECIAL_ZERO, BLOSC2_USER_DEFINED_CODECS_START, BLOSC2_USER_DEFINED_FILTERS_START,
+        BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED, BLOSC2_MAX_FILTERS, BLOSC2_SPECIAL_NAN,
+        BLOSC2_SPECIAL_UNINIT, BLOSC2_SPECIAL_VALUE, BLOSC2_SPECIAL_ZERO,
+        BLOSC2_USER_DEFINED_CODECS_START, BLOSC2_USER_DEFINED_FILTERS_START,
         BLOSC2_VERSION_FORMAT_STABLE, BLOSC_BLOSCLZ, BLOSC_BLOSCLZ_VERSION_FORMAT, BLOSC_DELTA,
         BLOSC_DOBITSHUFFLE, BLOSC_DOSHUFFLE, BLOSC_EXTENDED_HEADER_LENGTH, BLOSC_LZ4,
         BLOSC_NEVER_SPLIT, BLOSC_NOFILTER, BLOSC_SHUFFLE, BLOSC_ZSTD,
@@ -7189,7 +7149,7 @@ mod tests {
         c_lenient_encoded[1] = 127;
         assert_eq!(
             B2ndMeta::deserialize(&c_lenient_encoded).err(),
-            Some("Invalid B2ND metadata")
+            Some(Error::Frame("B2ND metadata"))
         );
         assert_eq!(
             b2nd_deserialize_meta_c(&c_lenient_encoded),
@@ -7205,7 +7165,7 @@ mod tests {
         let legacy_without_dtype = encoded[..dtype_start].to_vec();
         assert_eq!(
             B2ndMeta::deserialize(&legacy_without_dtype).err(),
-            Some("Truncated B2ND metadata")
+            Some(Error::Frame("truncated B2ND metadata"))
         );
         let c_legacy_meta = B2ndMeta {
             shape: vec![10, 20],
@@ -7329,7 +7289,7 @@ mod tests {
         encoded.truncate(encoded.len() - 2);
         assert_eq!(
             B2ndMeta::deserialize(&encoded).err(),
-            Some("Invalid B2ND metadata length")
+            Some(Error::Frame("B2ND metadata length"))
         );
     }
 
@@ -7695,10 +7655,7 @@ mod tests {
         let contiguous_path = dir.path().join("array.b2frame");
         array.save(&contiguous_path).unwrap();
         assert!(contiguous_path.is_dir());
-        assert_eq!(
-            array.save(&contiguous_path).unwrap_err().kind(),
-            std::io::ErrorKind::AlreadyExists
-        );
+        assert_eq!(array.save(&contiguous_path), Err(DESTINATION_EXISTS));
         assert_eq!(
             B2ndArray::open(&contiguous_path)
                 .unwrap()
@@ -7802,13 +7759,13 @@ mod tests {
         let reopened = array_of_any_schunk(array.schunk);
         assert_eq!(
             reopened.to_dense_buffer().unwrap_err(),
-            "B2ND chunk size does not match metadata"
+            Error::Frame("B2ND chunk size does not match metadata")
         );
         assert_eq!(
             reopened
                 .orthogonal_selection_to_dense_buffer(&[vec![0, 1]], &[2])
                 .unwrap_err(),
-            "B2ND chunk size does not match metadata"
+            Error::Frame("B2ND chunk size does not match metadata")
         );
     }
 
@@ -8403,14 +8360,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             first.concatenate(&mismatched_shape, 1).err(),
-            Some("B2ND concatenate shape mismatch")
+            Some(Error::Invalid("B2ND concatenate shape mismatch"))
         );
         let mut failed_in_place = first.clone();
         assert_eq!(
             failed_in_place
                 .concatenate_in_place(&mismatched_shape, 1)
                 .err(),
-            Some("B2ND concatenate shape mismatch")
+            Some(Error::Invalid("B2ND concatenate shape mismatch"))
         );
         assert_eq!(failed_in_place.shape(), first.shape());
         assert_eq!(
@@ -8419,7 +8376,7 @@ mod tests {
         );
         assert_eq!(
             first.concatenate(&mismatched_shape, 2).err(),
-            Some("B2ND concatenate rank mismatch")
+            Some(Error::Invalid("B2ND concatenate rank mismatch"))
         );
 
         let mismatched_rank = B2ndArray::from_dense_buffer(
@@ -8431,7 +8388,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             first.concatenate(&mismatched_rank, 0).err(),
-            Some("B2ND concatenate rank mismatch")
+            Some(Error::Invalid("B2ND concatenate rank mismatch"))
         );
 
         let mismatched_type = B2ndArray::from_dense_buffer(
@@ -8446,7 +8403,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             first.concatenate(&mismatched_type, 0).err(),
-            Some("B2ND concatenate typesize mismatch")
+            Some(Error::Invalid("B2ND concatenate typesize mismatch"))
         );
 
         let scalar = B2ndArray::from_dense_buffer(
@@ -8458,7 +8415,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             scalar.concatenate(&scalar, 0).err(),
-            Some("B2ND concatenation does not support scalar arrays")
+            Some(Error::Invalid(
+                "B2ND concatenation does not support scalar arrays"
+            ))
         );
     }
 
@@ -8563,9 +8522,9 @@ mod tests {
             ..Default::default()
         };
         let result = B2ndArray::zeros(meta.clone(), cparams.clone(), DParams::default());
-        assert_eq!(result.err(), Some("B2ND block too large"));
+        assert_eq!(result.err(), Some(Error::Invalid("B2ND block too large")));
         let result = b2nd_create_ctx(meta, cparams, DParams::default(), Vec::new());
-        assert_eq!(result.err(), Some("B2ND block too large"));
+        assert_eq!(result.err(), Some(Error::Invalid("B2ND block too large")));
     }
 
     #[test]
@@ -8600,7 +8559,7 @@ mod tests {
                 DParams::default(),
             )
             .err(),
-            Some("NaN special only valid for 4 or 8 byte types")
+            Some(Error::Chunk("NaN special only valid for 4 or 8 byte types"))
         );
 
         let bad = B2ndMeta::new(vec![3], vec![2], vec![1], "|u2", 0).unwrap();
@@ -8614,7 +8573,7 @@ mod tests {
                 DParams::default(),
             )
             .err(),
-            Some("NaN special only valid for 4 or 8 byte types")
+            Some(Error::Chunk("NaN special only valid for 4 or 8 byte types"))
         );
 
         let nans64 = B2ndArray::nans(
@@ -8705,7 +8664,7 @@ mod tests {
         let axes17 = vec![true; B2ND_MAX_DIM + 1];
         assert_eq!(
             scalar.expand_dims_view(&axes17).err(),
-            Some("Invalid B2ND ndim")
+            Some(Error::Invalid("Invalid B2ND ndim"))
         );
     }
 
@@ -8863,7 +8822,9 @@ mod tests {
         array.schunk.add_metalayer("keep", b"fixed").unwrap();
         assert_eq!(
             array.squeeze_view().err(),
-            Some("Cannot create a B2ND view with non-b2nd metalayers")
+            Some(Error::NotAllowed(
+                "Cannot create a B2ND view with non-b2nd metalayers"
+            ))
         );
 
         let padded_meta = B2ndMeta::new(vec![1, 2], vec![2, 2], vec![1, 1], "|u1", 0).unwrap();
@@ -8873,7 +8834,7 @@ mod tests {
         // Dropping a padded dimension changes the item layout of the shared chunks.
         assert_eq!(
             padded.squeeze_index_view(&[true, false]).err(),
-            Some("B2ND view metadata is not chunk-compatible")
+            Some(Error::Invalid("B2ND view metadata is not chunk-compatible"))
         );
 
         let non_leading_padded =
@@ -9198,7 +9159,9 @@ mod tests {
             let layer_len = layer.len();
 
             array.meta.dtype = format!("{old_dtype} ");
-            let expected = Err("B2ND dtype is longer than the stored one, copy the array instead");
+            let expected = Err(Error::Invalid(
+                "B2ND dtype is longer than the stored one, copy the array instead",
+            ));
             assert_eq!(array.resize(vec![9]), expected);
             assert_eq!(array.append(0, &[4], &[1; 16]), expected);
             assert_eq!(array.shape(), [8]);
@@ -9740,7 +9703,10 @@ mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(extchunk_nitems(&oversized), Err("B2ND chunk too large"));
+        assert_eq!(
+            extchunk_nitems(&oversized),
+            Err(Error::TooLarge("B2ND chunk too large"))
+        );
 
         let oversized_payload = B2ndMeta::new(
             vec![i64::from(BLOSC2_MAX_BUFFERSIZE) + 1],
@@ -9760,7 +9726,7 @@ mod tests {
                 DParams::default()
             )
             .err(),
-            Some("B2ND chunk too large")
+            Some(Error::TooLarge("B2ND chunk too large"))
         );
 
         assert!(B2ndMeta::new(vec![20, 1], vec![7, 0], vec![3, 0], "<u2", 0).is_err());
@@ -9840,15 +9806,15 @@ mod tests {
                     DParams::default()
                 )
                 .err(),
-                Some("Invalid typesize")
+                Some(Error::Invalid("Invalid typesize"))
             );
             assert_eq!(
                 B2ndArray::zeros(empty_meta.clone(), cparams.clone(), DParams::default()).err(),
-                Some("Invalid typesize")
+                Some(Error::Invalid("Invalid typesize"))
             );
             assert_eq!(
                 B2ndArray::empty(empty_meta.clone(), cparams.clone(), DParams::default()).err(),
-                Some("Invalid typesize")
+                Some(Error::Invalid("Invalid typesize"))
             );
             assert_eq!(
                 b2nd_create_ctx_parts_c(
@@ -10540,7 +10506,10 @@ mod tests {
         assert_eq!(b2nd_to_cbuffer_vec(&from_contiguous_frame).unwrap(), data);
         match b2nd_from_cframe(&frame, false) {
             Ok(_) => panic!("borrowed copy=false frame should be rejected"),
-            Err(err) => assert_eq!(err, "copy=false requires owned frame buffer"),
+            Err(err) => assert_eq!(
+                err,
+                Error::Invalid("copy=false requires owned frame buffer")
+            ),
         }
         let (from_frame_rc, from_frame_c) =
             b2nd_from_cframe_c(&[frame.as_slice(), &[0]].concat(), frame.len() as i64, true);
@@ -10565,7 +10534,10 @@ mod tests {
         assert_eq!(b2nd_to_cbuffer_vec(&copied).unwrap(), alias_data);
         match b2nd_from_cframe(&alias_frame, false) {
             Ok(_) => panic!("borrowed copy=false frame should be rejected"),
-            Err(err) => assert_eq!(err, "copy=false requires owned frame buffer"),
+            Err(err) => assert_eq!(
+                err,
+                Error::Invalid("copy=false requires owned frame buffer")
+            ),
         }
 
         let (from_frame_view_rc, from_frame_view_c) =
@@ -10597,14 +10569,14 @@ mod tests {
         assert_eq!(b2nd_open_c(&path).0, BLOSC2_ERROR_SUCCESS);
         assert_eq!(
             b2nd_open_c(dir.path().join("missing.b2frame")).0,
-            BLOSC2_ERROR_NULL_POINTER
+            BLOSC2_ERROR_FAILURE
         );
         let opened_negative_offset = b2nd_open_offset_c(&append_path, -1);
-        assert_eq!(opened_negative_offset.0, BLOSC2_ERROR_NULL_POINTER);
+        assert_eq!(opened_negative_offset.0, BLOSC2_ERROR_FAILURE);
         assert!(opened_negative_offset.1.is_none());
         assert_eq!(
             b2nd_open_offset_c(dir.path().join("missing.b2frame"), 0).0,
-            BLOSC2_ERROR_NULL_POINTER
+            BLOSC2_ERROR_FAILURE
         );
         assert_eq!(
             b2nd_open_offset_c(&append_path, offset).0,
@@ -12202,7 +12174,9 @@ mod tests {
 
         assert_eq!(
             array.insert(0, 2, &[2], &[7]).err(),
-            Some("B2ND insert buffer size does not match buffer shape and typesize")
+            Some(Error::Invalid(
+                "B2ND insert buffer size does not match buffer shape and typesize"
+            ))
         );
 
         assert_eq!(array.shape(), before_shape.as_slice());
@@ -12231,7 +12205,7 @@ mod tests {
 
         assert_eq!(
             array.set_slice(&[0], &[4], &[9, 9, 8, 8]).err(),
-            Some("Execution of prefilter function failed")
+            Some(Error::Chunk("Execution of prefilter function failed"))
         );
 
         FAIL_PREFILTER_NCHUNK.store(-1, Ordering::SeqCst);
@@ -12263,7 +12237,7 @@ mod tests {
             array
                 .set_orthogonal_selection(&[vec![0, 1, 2, 3]], &[9, 9, 8, 8])
                 .err(),
-            Some("Execution of prefilter function failed")
+            Some(Error::Chunk("Execution of prefilter function failed"))
         );
 
         FAIL_PREFILTER_NCHUNK.store(-1, Ordering::SeqCst);
@@ -12293,7 +12267,7 @@ mod tests {
 
         assert_eq!(
             array.insert(0, 2, &[2], &[7, 8]).err(),
-            Some("Execution of prefilter function failed")
+            Some(Error::Chunk("Execution of prefilter function failed"))
         );
 
         array.schunk.cparams.prefilter = None;
@@ -12520,7 +12494,9 @@ mod tests {
 
         assert_eq!(
             array.append(0, &[2], &[9]).err(),
-            Some("B2ND insert buffer size does not match buffer shape and typesize")
+            Some(Error::Invalid(
+                "B2ND insert buffer size does not match buffer shape and typesize"
+            ))
         );
 
         assert_eq!(array.shape(), before_shape.as_slice());
@@ -12585,10 +12561,13 @@ mod tests {
         std::fs::rename(&path, &moved).unwrap();
         std::fs::create_dir(&path).unwrap();
 
-        assert_eq!(
-            opened.append(0, &[2], &[3, 4]).err(),
-            Some("Failed to open the attached frame")
-        );
+        assert!(matches!(
+            opened.append(0, &[2], &[3, 4]),
+            Err(Error::Io {
+                what: "Failed to open the attached frame",
+                ..
+            })
+        ));
         assert_eq!(opened.shape(), before_shape.as_slice());
         assert_eq!(opened.to_dense_buffer().unwrap(), before_data);
         assert_eq!(opened.schunk.nchunks(), before_nchunks);
@@ -13059,7 +13038,7 @@ mod tests {
             let before = array.to_contiguous_frame().unwrap();
             assert_eq!(
                 array.append(0, &[4], &[99; 4]),
-                Err("B2ND chunk count does not match shape")
+                Err(Error::Invalid("B2ND chunk count does not match shape"))
             );
             assert!(array.append_dense_buffer(0, &[99; 4]).is_err());
             // Like in C, raw chunks may follow surplus ones, but nothing is missing.
@@ -13076,14 +13055,23 @@ mod tests {
     #[test]
     fn test_b2nd_resize_rejects_too_many_chunks() {
         let mut array = array_with_wrong_shape(12);
-        assert_eq!(array.resize(vec![1 << 62]), Err("Too many chunks"));
+        assert_eq!(
+            array.resize(vec![1 << 62]),
+            Err(Error::TooLarge("Too many chunks"))
+        );
         assert_eq!(array.shape(), &[12]);
 
         let meta = B2ndMeta::with_default_dtype(vec![0, 1 << 60], vec![4, 4], vec![2, 4], 1);
         let mut array =
             B2ndArray::zeros(meta.unwrap(), array.schunk.cparams, DParams::default()).unwrap();
-        assert_eq!(array.resize(vec![1, 1 << 60]), Err("Too many chunks"));
-        assert_eq!(b2nd_append(&mut array, &[1; 16], 0), Err("Too many chunks"));
+        assert_eq!(
+            array.resize(vec![1, 1 << 60]),
+            Err(Error::TooLarge("Too many chunks"))
+        );
+        assert_eq!(
+            b2nd_append(&mut array, &[1; 16], 0),
+            Err(Error::TooLarge("Too many chunks"))
+        );
     }
 
     #[test]

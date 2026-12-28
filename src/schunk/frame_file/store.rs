@@ -4,6 +4,7 @@ use super::storage::Storage;
 use super::version::Presence;
 use super::{lock, Compacted, DiskFile, Edit, FileLock, FrameError, FrameFile, Snapshot};
 use crate::compress::{MaskOf, StoredChunk};
+use crate::error::Error;
 use crate::header::ChunkHeader;
 use crate::schunk::change::{Change, ChunkBytes, StoreError};
 use crate::schunk::contents::ChunkSource;
@@ -187,12 +188,12 @@ impl Snapshot<DiskFile> {
     }
 }
 
-fn read_error(err: FrameError) -> &'static str {
+fn read_error(err: FrameError) -> Error {
     match err {
-        FrameError::Io(_) => "Failed to read a chunk of the frame",
+        FrameError::Io(err) => Error::io("Failed to read a chunk of the frame")(err),
         FrameError::Changed => FRAME_CHANGED,
-        FrameError::Invalid(what) => what,
-        _ => "Invalid frame: damaged chunk",
+        FrameError::Invalid(what) => Error::Invalid(what),
+        _ => Error::Frame("damaged chunk"),
     }
 }
 
@@ -201,7 +202,7 @@ impl ChunkSource for Snapshot<DiskFile> {
         self.nchunks()
     }
 
-    fn read(&self, idx: usize) -> Result<ChunkBytes, &'static str> {
+    fn read(&self, idx: usize) -> Result<ChunkBytes, Error> {
         frame::checked_chunk(self.read_chunk(idx).map_err(read_error)?)
     }
 
@@ -210,7 +211,7 @@ impl ChunkSource for Snapshot<DiskFile> {
         idx: usize,
         mask_of: Option<&MaskOf<'_>>,
         reads: &dyn Reads,
-    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
+    ) -> Result<StoredChunk<ChunkBytes>, Error> {
         match self
             .read_chunk_blocks(idx, mask_of, reads)
             .map_err(read_error)?
@@ -225,11 +226,11 @@ impl ChunkSource for Snapshot<DiskFile> {
         place.copied().filter(|place| place >> 63 == 0)
     }
 
-    fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str> {
+    fn read_header(&self, idx: usize) -> Result<ChunkHeader, Error> {
         frame::usable_header(self.chunk_header(idx).map_err(read_error)?)
     }
 
-    fn read_headers(&self, chunks: Range<usize>) -> Result<Vec<ChunkHeader>, &'static str> {
+    fn read_headers(&self, chunks: Range<usize>) -> Result<Vec<ChunkHeader>, Error> {
         let headers = self.chunk_headers(chunks).map_err(read_error)?;
         headers.into_iter().map(frame::usable_header).collect()
     }

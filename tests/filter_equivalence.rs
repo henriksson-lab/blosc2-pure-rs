@@ -466,7 +466,7 @@ fn c_schunk_append_decompress_with_filter(
 fn rust_schunk_append_decompress_with_filter(
     data: &[u8],
     cparams: CParams,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, blosc2_pure_rs::Error> {
     let mut schunk = Schunk::new(cparams, DParams::default());
     schunk.append_buffer(data)?;
     schunk.decompress_chunk(0)

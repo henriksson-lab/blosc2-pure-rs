@@ -173,7 +173,7 @@ pub(super) fn frame_with_offsets(schunk: &Schunk, more_data: &[u8], offsets: &[u
     changed
 }
 
-pub(super) fn open_lazy_bytes(frame: &[u8]) -> Result<(tempfile::TempDir, LazySchunk), String> {
+pub(super) fn open_lazy_bytes(frame: &[u8]) -> Result<(tempfile::TempDir, LazySchunk), Error> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("frame.b2frame");
     std::fs::write(&path, frame).unwrap();
@@ -220,7 +220,7 @@ pub(super) enum HowToRead {
 
 /// What all chunks of a sparse frame are filled with.
 #[cfg(unix)]
-pub(super) fn sframe_filling(path: &Path, how: HowToRead) -> Result<(usize, Vec<u8>), String> {
+pub(super) fn sframe_filling(path: &Path, how: HowToRead) -> Result<(usize, Vec<u8>), Error> {
     let (nchunks, data) = match how {
         HowToRead::InMemory => {
             let schunk = frame::read_sframe_dir(path)?;

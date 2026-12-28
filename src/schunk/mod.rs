@@ -51,6 +51,7 @@ mod updates;
 use crate::codecs;
 use crate::compress::{self, CParams, ChunkBlocks, DParams, MaskOf, StoredChunk};
 use crate::constants::*;
+use crate::error::Error;
 use crate::header::ChunkHeader;
 use crate::utils::{normalize_urlpath, normalized_path};
 use rayon::prelude::*;
@@ -225,39 +226,39 @@ fn lock_recovering<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Take `cost` bytes out of the budget for expanded data while opening a frame.
-fn charge_open_expansion(left: &mut usize, cost: usize) -> Result<(), String> {
+fn charge_open_expansion(left: &mut usize, cost: usize) -> Result<(), Error> {
     *left = left
         .checked_sub(cost)
-        .ok_or_else(|| "Frame expands to too much memory".to_string())?;
+        .ok_or(Error::Frame("it expands to too much memory"))?;
     Ok(())
 }
 
 /// Take a further use of a chunk that is stored once out of the budget of a lazy
 /// reader. It is read from the file every time, which may cost much more than its
 /// uncompressed size suggests. Constant arrays share small chunks, and hardly count.
-fn charge_shared_lazy_chunk(left: &mut usize, chunk: &LazyChunkRef) -> Result<(), String> {
+fn charge_shared_lazy_chunk(left: &mut usize, chunk: &LazyChunkRef) -> Result<(), Error> {
     charge_open_expansion(left, chunk.cbytes.saturating_sub(chunk.nbytes))
 }
 
-fn copy_fallible(src: &[u8]) -> Result<Vec<u8>, String> {
+fn copy_fallible(src: &[u8]) -> Result<Vec<u8>, Error> {
     let mut copy = Vec::new();
     copy.try_reserve_exact(src.len())
-        .map_err(|_| "Failed to allocate frame chunk".to_string())?;
+        .map_err(|_| Error::OutOfMemory("Failed to allocate frame chunk"))?;
     copy.extend_from_slice(src);
     Ok(copy)
 }
 
-fn output_with_capacity(len: usize) -> Result<Vec<u8>, &'static str> {
+fn output_with_capacity(len: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     out.try_reserve_exact(len)
-        .map_err(|_| "Output allocation failed")?;
+        .map_err(|_| Error::OutOfMemory("Output allocation failed"))?;
     Ok(out)
 }
 
-fn resize_zeroed_fallible(buf: &mut Vec<u8>, len: usize, what: &str) -> Result<(), String> {
+fn resize_zeroed_fallible(buf: &mut Vec<u8>, len: usize) -> Result<(), Error> {
     if len > buf.len() {
         buf.try_reserve_exact(len - buf.len())
-            .map_err(|_| format!("Failed to allocate {what} buffer"))?;
+            .map_err(|_| Error::OutOfMemory("Failed to allocate a part of the frame"))?;
     }
     buf.resize(len, 0);
     Ok(())
@@ -331,7 +332,7 @@ impl Schunk {
     /// All compressed chunks of a file are read for this, so there must be enough memory for
     /// them. `cbytes` tells how much that is. Cloning a schunk leaves them in the file
     /// instead, and [`Self::save`] copies them to another one.
-    pub fn copy_schunk(&self) -> Result<Self, &'static str> {
+    pub fn copy_schunk(&self) -> Result<Self, Error> {
         let present = self.present()?;
         if let Some(now) = &present.schunk {
             return now.copy_schunk();
@@ -350,9 +351,8 @@ impl Schunk {
         &self,
         cparams: CParams,
         dparams: DParams,
-    ) -> Result<Self, &'static str> {
-        let copied = self.copy_with_b2nd_metadata(cparams, dparams, None, None);
-        copied.map_err(BuildError::in_memory)
+    ) -> Result<Self, Error> {
+        self.copy_with_b2nd_metadata(cparams, dparams, None, None)
     }
 
     pub(crate) fn copy_with_b2nd_metadata(
@@ -361,7 +361,7 @@ impl Schunk {
         dparams: DParams,
         b2nd: Option<Vec<u8>>,
         file: Option<NewFile<'_>>,
-    ) -> Result<Self, BuildError> {
+    ) -> Result<Self, Error> {
         let present = self.present()?;
         if let Some(now) = &present.schunk {
             return now.copy_with_b2nd_metadata(cparams, dparams, b2nd, file);

@@ -26,7 +26,7 @@ pub(super) fn materialized_nbytes(chunk: &[u8]) -> Option<usize> {
     (has_items && compress::validate_chunk(stored).is_ok()).then_some(nbytes)
 }
 
-pub(super) fn materialized_special_chunk_for_frame(chunk: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub(super) fn materialized_special_chunk_for_frame(chunk: &[u8]) -> Result<Vec<u8>, Error> {
     let header = ChunkHeader::read(chunk)?;
     let data = compress::decompress_chunk(chunk)?;
     let cparams = CParams {
@@ -101,9 +101,9 @@ pub(in crate::schunk) fn special_chunk_from_offset(
     chunksize: usize,
     blocksize: i32,
     spec: &FrameChunkSpec,
-) -> Result<Vec<u8>, String> {
-    let special_type = special_type_from_offset(offset)
-        .ok_or_else(|| "Invalid frame: invalid special chunk offset".to_string())?;
+) -> Result<Vec<u8>, Error> {
+    let special_type =
+        special_type_from_offset(offset).ok_or(Error::Frame("invalid special chunk offset"))?;
     let chunk_nbytes = special_chunk_nbytes(logical_idx, nchunks, nbytes, chunksize)?;
     synthetic_special_chunk_with_spec(special_type, chunk_nbytes, blocksize, spec)
 }
@@ -113,15 +113,15 @@ pub(super) fn special_chunk_nbytes(
     nchunks: usize,
     nbytes: i64,
     chunksize: usize,
-) -> Result<usize, String> {
+) -> Result<usize, Error> {
     if nbytes < 0 {
-        return Err("Invalid frame: negative nbytes".into());
+        return Err(Error::Frame("negative nbytes"));
     }
     if chunksize > 0 {
         if logical_idx + 1 == nchunks {
             (nbytes as usize)
                 .checked_sub(chunksize.saturating_mul(nchunks.saturating_sub(1)))
-                .ok_or_else(|| "Invalid frame: special chunk nbytes underflow".to_string())
+                .ok_or(Error::Frame("special chunk nbytes underflow"))
         } else {
             Ok(chunksize)
         }
@@ -141,9 +141,9 @@ pub(super) fn synthetic_special_chunk_with_spec(
     nbytes: usize,
     blocksize: i32,
     spec: &FrameChunkSpec,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Error> {
     if nbytes > i32::MAX as usize {
-        return Err("Invalid frame: special chunk is too large".to_string());
+        return Err(Error::Frame("special chunk is too large"));
     }
     let mut cparams = CParams {
         typesize: spec.typesize,
@@ -156,7 +156,9 @@ pub(super) fn synthetic_special_chunk_with_spec(
     // Zero and uninitialized chunks have no items to split, so frames written
     // with such a tail stay readable.
     if special_type == BLOSC2_SPECIAL_NAN && !nbytes.is_multiple_of(typesize) {
-        return Err("Invalid frame: special chunk size is not a multiple of typesize".into());
+        return Err(Error::Frame(
+            "special chunk size is not a multiple of typesize",
+        ));
     }
     let mut chunk = vec![0u8; BLOSC_EXTENDED_HEADER_LENGTH];
     let header = ChunkHeader {
@@ -172,19 +174,18 @@ pub(super) fn synthetic_special_chunk_with_spec(
     };
     header
         .try_write(&mut chunk)
-        .map_err(|_| "Invalid frame: cannot build special chunk".to_string())?;
+        .map_err(|_| Error::Frame("cannot build special chunk"))?;
     Ok(chunk)
 }
 
 pub(super) fn expected_nchunks_from_frame(
     nbytes: i64,
     chunksize: usize,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<usize>, Error> {
     if chunksize == 0 {
         return Ok(None);
     }
-    let nbytes = usize::try_from(nbytes)
-        .map_err(|_| "Invalid frame: invalid uncompressed size".to_string())?;
+    let nbytes = usize::try_from(nbytes).map_err(|_| Error::Frame("invalid uncompressed size"))?;
     Ok(Some(nbytes.div_ceil(chunksize)))
 }
 
@@ -195,7 +196,7 @@ pub(super) fn terminal_empty_offset_index(
     offsets_len: usize,
     nbytes: i64,
     chunksize: usize,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<usize>, Error> {
     if let Some(expected) = expected_nchunks_from_frame(nbytes, chunksize)? {
         if offsets_len != expected {
             let allows_terminal_empty_chunk = nbytes > 0
@@ -203,7 +204,7 @@ pub(super) fn terminal_empty_offset_index(
                 && (nbytes as usize).is_multiple_of(chunksize)
                 && offsets_len > expected;
             if !allows_terminal_empty_chunk {
-                return Err("Invalid frame: offsets count does not match fixed chunksize".into());
+                return Err(Error::Frame("offsets count does not match fixed chunksize"));
             }
             return Ok(Some(expected));
         }
@@ -220,11 +221,11 @@ pub(super) fn checked_frame_nbytes(
     declared: i64,
     total: i64,
     chunksize: usize,
-) -> Result<i64, String> {
+) -> Result<i64, Error> {
     if total == declared || (chunksize == 0 && total < declared) {
         Ok(total)
     } else {
-        Err("Invalid frame: chunk nbytes total does not match frame".into())
+        Err(Error::Frame("chunk nbytes total does not match frame"))
     }
 }
 
@@ -234,24 +235,24 @@ pub(in crate::schunk) fn offsets_chunk_len(
     data: &[u8],
     pos: usize,
     frame_size: usize,
-) -> Result<usize, String> {
+) -> Result<usize, Error> {
     if pos >= frame_size {
         return Ok(0);
     }
     if pos + BLOSC_MIN_HEADER_LENGTH > frame_size {
-        return Err("Invalid frame: truncated offsets chunk header".into());
+        return Err(Error::Frame("truncated offsets chunk header"));
     }
     let header = ChunkHeader::read(&data[pos..frame_size])
-        .map_err(|_| "Invalid frame: invalid offsets chunk header".to_string())?;
+        .map_err(|_| Error::Frame("invalid offsets chunk header"))?;
     if header.cbytes < header.header_len() as i32 {
-        return Err("Invalid frame: invalid offsets chunk size".into());
+        return Err(Error::Frame("invalid offsets chunk size"));
     }
     let cbytes = header.cbytes as usize;
     let end = pos
         .checked_add(cbytes)
-        .ok_or_else(|| "Invalid frame: offsets chunk size overflow".to_string())?;
+        .ok_or(Error::Frame("offsets chunk size overflow"))?;
     if end > frame_size {
-        return Err("Invalid frame: offsets chunk extends past frame".into());
+        return Err(Error::Frame("offsets chunk extends past frame"));
     }
     Ok(cbytes)
 }
@@ -263,26 +264,26 @@ pub(super) fn offsets_chunk_len_from_file(
     base_offset: u64,
     pos: usize,
     frame_size: usize,
-) -> Result<usize, String> {
+) -> Result<usize, Error> {
     if pos >= frame_size {
         return Ok(0);
     }
     let absolute_pos = base_offset
         .checked_add(pos as u64)
-        .ok_or_else(|| "Invalid frame: offsets chunk offset overflow".to_string())?;
+        .ok_or(Error::Frame("offsets chunk offset overflow"))?;
     let absolute_end = base_offset
         .checked_add(frame_size as u64)
-        .ok_or_else(|| "Invalid frame: frame size overflow".to_string())?;
+        .ok_or(Error::Frame("frame size overflow"))?;
     let header = read_chunk_header_at(file, absolute_pos, absolute_end)?;
     if header.cbytes < header.header_len() as i32 {
-        return Err("Invalid frame: invalid offsets chunk size".into());
+        return Err(Error::Frame("invalid offsets chunk size"));
     }
     let cbytes = header.cbytes as usize;
     let end = pos
         .checked_add(cbytes)
-        .ok_or_else(|| "Invalid frame: offsets chunk size overflow".to_string())?;
+        .ok_or(Error::Frame("offsets chunk size overflow"))?;
     if end > frame_size {
-        return Err("Invalid frame: offsets chunk extends past frame".into());
+        return Err(Error::Frame("offsets chunk extends past frame"));
     }
     Ok(cbytes)
 }
@@ -292,12 +293,11 @@ pub(super) fn offsets_chunk_len_from_file(
 pub(in crate::schunk) fn decompress_offsets(
     offsets_chunk: &[u8],
     max_stored: usize,
-) -> Result<Vec<u8>, String> {
-    let header = ChunkHeader::read(offsets_chunk)
-        .map_err(|_| "Invalid frame: invalid offsets chunk".to_string())?;
-    let nchunks = usize::try_from(header.nbytes)
-        .map_err(|_| "Invalid frame: invalid offsets chunk".to_string())?
-        / 8;
+) -> Result<Vec<u8>, Error> {
+    let header =
+        ChunkHeader::read(offsets_chunk).map_err(|_| Error::Frame("invalid offsets chunk"))?;
+    let nchunks =
+        usize::try_from(header.nbytes).map_err(|_| Error::Frame("invalid offsets chunk"))? / 8;
     charge_open_expansion(
         &mut { MAX_OPEN_EXPANSION },
         nchunks
@@ -306,10 +306,9 @@ pub(in crate::schunk) fn decompress_offsets(
     )?;
     // Frames without chunks have no offsets chunk at all.
     if nchunks == 0 {
-        return Err("Invalid frame: empty offsets chunk".into());
+        return Err(Error::Frame("empty offsets chunk"));
     }
-    compress::decompress_chunk(offsets_chunk)
-        .map_err(|_| "Invalid frame: invalid offsets chunk".to_string())
+    compress::decompress_chunk(offsets_chunk).map_err(|_| Error::Frame("invalid offsets chunk"))
 }
 
 pub(super) fn offsets_payload_from_file(
@@ -318,15 +317,15 @@ pub(super) fn offsets_payload_from_file(
     pos: usize,
     len: usize,
     max_stored: usize,
-) -> Result<Vec<u64>, String> {
+) -> Result<Vec<u64>, Error> {
     if len == 0 {
         return Ok(Vec::new());
     }
     let mut offsets_chunk = Vec::new();
-    resize_zeroed_fallible(&mut offsets_chunk, len, "offsets chunk")?;
+    resize_zeroed_fallible(&mut offsets_chunk, len)?;
     let absolute_pos = base_offset
         .checked_add(pos as u64)
-        .ok_or_else(|| "Invalid frame: offsets chunk offset overflow".to_string())?;
+        .ok_or(Error::Frame("offsets chunk offset overflow"))?;
     read_exact_at(
         file,
         absolute_pos,
@@ -335,7 +334,7 @@ pub(super) fn offsets_payload_from_file(
     )?;
     let offsets_payload = decompress_offsets(&offsets_chunk, max_stored)?;
     if offsets_payload.len() % 8 != 0 {
-        return Err("Invalid frame: offsets payload has invalid length".into());
+        return Err(Error::Frame("offsets payload has invalid length"));
     }
     Ok(offsets_payload
         .chunks_exact(8)
@@ -426,7 +425,9 @@ mod tests {
         frame[48..52].copy_from_slice(&3i32.to_be_bytes());
         assert_eq!(
             Schunk::from_contiguous_frame(&frame).err(),
-            Some("Invalid frame: special chunk size is not a multiple of typesize".to_string())
+            Some(Error::Frame(
+                "special chunk size is not a multiple of typesize"
+            ))
         );
 
         let dir = tempfile::tempdir().unwrap();
@@ -434,7 +435,9 @@ mod tests {
         std::fs::write(&frame_path, &frame).unwrap();
         assert_eq!(
             Schunk::open_lazy_frame(&frame_path).err(),
-            Some("Invalid frame: special chunk size is not a multiple of typesize".to_string())
+            Some(Error::Frame(
+                "special chunk size is not a multiple of typesize"
+            ))
         );
     }
 

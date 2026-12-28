@@ -200,12 +200,24 @@ fn changes_by_others_are_noticed() {
         assert!(lazy.decompress_all().unwrap() == chunks.concat());
 
         overwrite(&path, &schunk_of(&others).to_contiguous_frame().unwrap());
-        assert!(lazy.decompress_chunk(1).unwrap_err().contains("rewritten"));
-        assert!(lazy.lazy_chunk(1).unwrap_err().contains("rewritten"));
+        assert!(lazy
+            .decompress_chunk(1)
+            .unwrap_err()
+            .to_string()
+            .contains("rewritten"));
+        assert!(lazy
+            .lazy_chunk(1)
+            .unwrap_err()
+            .to_string()
+            .contains("rewritten"));
         // Also once this process knows the new content.
         let mut other = open(&path);
         other.update_chunk(0, &others[0]).unwrap();
-        assert!(lazy.decompress_chunk(1).unwrap_err().contains("rewritten"));
+        assert!(lazy
+            .decompress_chunk(1)
+            .unwrap_err()
+            .to_string()
+            .contains("rewritten"));
 
         // Changes are made to what the file has now, not to what this handle has read.
         chunks = others.clone();
@@ -323,7 +335,7 @@ fn no_room_before_other_data_is_an_error() {
     let mut schunk = open(&path);
     for _ in 0..2 {
         let err = schunk.update_chunk(1, &data(9, CHUNK)).unwrap_err();
-        assert!(err.contains("no room"), "{err}");
+        assert!(err.to_string().contains("no room"), "{err}");
         check(&schunk, &path, &chunks);
     }
     let mut found = vec![0; frame.len() + 14];

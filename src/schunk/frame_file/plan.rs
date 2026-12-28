@@ -2,7 +2,7 @@
 
 use super::storage::Storage;
 use super::version::*;
-use super::{FrameError, REWRITE_LIMIT};
+use super::{corrupt_part, FrameError, REWRITE_LIMIT};
 use crate::constants::*;
 use crate::header::ChunkHeader;
 use crate::schunk::frame::{self, build_trailer};
@@ -45,7 +45,7 @@ pub fn trailer_with(vlmetalayers: &[Metalayer]) -> Result<Vec<u8>, FrameError> {
     for layer in vlmetalayers {
         schunk
             .add_vlmetalayer(&layer.name, &layer.content)
-            .map_err(FrameError::Invalid)?;
+            .map_err(corrupt_part)?;
     }
     Ok(build_trailer(&schunk.frame_info()))
 }
@@ -467,7 +467,7 @@ impl<'a> Plan<'a> {
             return Ok(());
         }
         // This checks all positions that are used below.
-        let layers = frame::parse_metalayers(&self.header).map_err(FrameError::Corrupt)?;
+        let layers = frame::parse_metalayers(&self.header).map_err(corrupt_part)?;
         let mut pos = HEADER_MIN + 7;
         for layer in layers {
             pos += 1 + layer.name.len() + 1;
@@ -480,7 +480,7 @@ impl<'a> Plan<'a> {
                 self.header[content..content + new.content.len()].copy_from_slice(&new.content);
             }
         }
-        let after = frame::parse_metalayers(&self.header).map_err(FrameError::Corrupt)?;
+        let after = frame::parse_metalayers(&self.header).map_err(corrupt_part)?;
         match edit.metalayers.iter().all(|new| after.contains(new)) {
             true => Ok(()),
             false => Err(FrameError::Invalid("no such metalayer")),

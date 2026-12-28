@@ -9,6 +9,7 @@ use blosc2_pure_rs::constants::{
 };
 use blosc2_pure_rs::header::ChunkHeader;
 use blosc2_pure_rs::schunk::*;
+use blosc2_pure_rs::Error;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -87,10 +88,7 @@ fn reads_with_a_damaged_typesize_do_not_allocate_their_output() {
     let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
     let all: Vec<i64> = (0..30).collect();
     let selection = [all.clone()];
-    type Read<'a> = (
-        &'a str,
-        &'a dyn Fn(&B2ndArray) -> Result<Vec<u8>, &'static str>,
-    );
+    type Read<'a> = (&'a str, &'a dyn Fn(&B2ndArray) -> Result<Vec<u8>, Error>);
     let reads: [Read<'_>; 8] = [
         ("select_sparse", &|array| array.select_sparse(&all)),
         ("select_orthogonal", &|array| {

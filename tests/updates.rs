@@ -254,7 +254,7 @@ fn changes_that_cannot_be_written_are_undone() {
         chunks[1] = rng.chunk();
         other.update_chunk(1, &chunks[1]).unwrap();
         let err = schunk.end_updates().unwrap_err();
-        assert!(err.contains("changed the frame"), "{err}");
+        assert!(err.to_string().contains("changed the frame"), "{err}");
         assert!(chunks_of(&schunk) == chunks);
         assert!(schunk.vlmetalayers.is_empty());
         chunks.push(rng.chunk());

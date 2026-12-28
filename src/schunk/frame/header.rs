@@ -297,11 +297,11 @@ pub(super) fn decode_frame_splitmode(other_flags: u8) -> i32 {
     }
 }
 
-pub(super) fn validate_frame_codec_format(frame_compcode: u8) -> Result<(), String> {
+pub(super) fn validate_frame_codec_format(frame_compcode: u8) -> Result<(), Error> {
     match frame_compcode {
         BLOSC_BLOSCLZ | BLOSC_LZ4 | BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD
         | BLOSC_UDCODEC_FORMAT | BLOSC_CODEC_NDLZ => Ok(()),
-        _ => Err("Invalid frame: unsupported codec".into()),
+        _ => Err(Error::Frame("unsupported codec")),
     }
 }
 
@@ -320,83 +320,83 @@ pub(super) fn read_frame_filters(
 
 /// Decode the metalayers section that may follow the 87-byte minimum
 /// frame header.
-pub(in crate::schunk) fn parse_metalayers(header: &[u8]) -> Result<Vec<Metalayer>, String> {
+pub(in crate::schunk) fn parse_metalayers(header: &[u8]) -> Result<Vec<Metalayer>, Error> {
     if header.len() == FRAME_HEADER_MIN_LEN {
         return Ok(Vec::new());
     }
 
     let mut pos = FRAME_HEADER_MIN_LEN;
     if header.get(pos) != Some(&0x93) {
-        return Err("Invalid frame: expected metalayers array".into());
+        return Err(Error::Frame("expected metalayers array"));
     }
     pos += 1;
 
     if header.get(pos) != Some(&MSGPACK_UINT16) {
-        return Err("Invalid frame: expected metalayers index size".into());
+        return Err(Error::Frame("expected metalayers index size"));
     }
     pos += 1;
     if pos + 2 > header.len() {
-        return Err("Invalid frame: truncated metalayers index size".into());
+        return Err(Error::Frame("truncated metalayers index size"));
     }
     let index_size = u16::from_be_bytes(header[pos..pos + 2].try_into().unwrap()) as usize;
     pos += 2;
     if index_size < 7 {
-        return Err("Invalid frame: invalid metalayers index size".into());
+        return Err(Error::Frame("invalid metalayers index size"));
     }
     let index_end = FRAME_HEADER_MIN_LEN
         .checked_add(index_size)
-        .ok_or_else(|| "Invalid frame: metalayers index size overflow".to_string())?;
+        .ok_or(Error::Frame("metalayers index size overflow"))?;
     if index_end > header.len() {
-        return Err("Invalid frame: truncated metalayers index".into());
+        return Err(Error::Frame("truncated metalayers index"));
     }
 
     if header.get(pos) != Some(&MSGPACK_MAP16) {
-        return Err("Invalid frame: expected metalayers index map".into());
+        return Err(Error::Frame("expected metalayers index map"));
     }
     pos += 1;
     if pos + 2 > index_end {
-        return Err("Invalid frame: truncated metalayers index map".into());
+        return Err(Error::Frame("truncated metalayers index map"));
     }
     let count = u16::from_be_bytes(header[pos..pos + 2].try_into().unwrap()) as usize;
     pos += 2;
     if count > BLOSC2_MAX_METALAYERS {
-        return Err("Invalid frame: too many metalayers".into());
+        return Err(Error::Frame("too many metalayers"));
     }
 
     let mut index = Vec::with_capacity(count);
     for _ in 0..count {
         let name = decode_msgpack_str(header, &mut pos, index_end)?;
-        validate_metalayer_name(&name).map_err(|err| format!("Invalid frame: {err}"))?;
+        validate_metalayer_name(&name).map_err(Error::in_frame)?;
         if header.get(pos) != Some(&MSGPACK_INT32) {
-            return Err("Invalid frame: expected metalayer content offset".into());
+            return Err(Error::Frame("expected metalayer content offset"));
         }
         pos += 1;
         if pos + 4 > index_end {
-            return Err("Invalid frame: truncated metalayer content offset".into());
+            return Err(Error::Frame("truncated metalayer content offset"));
         }
         let offset = i32::from_be_bytes(header[pos..pos + 4].try_into().unwrap());
         pos += 4;
         if offset < 0 {
-            return Err("Invalid frame: invalid metalayer content offset".into());
+            return Err(Error::Frame("invalid metalayer content offset"));
         }
         let offset = usize::try_from(offset)
-            .map_err(|_| "Invalid frame: invalid metalayer content offset".to_string())?;
+            .map_err(|_| Error::Frame("invalid metalayer content offset"))?;
         if offset >= header.len() {
-            return Err("Invalid frame: metalayer content offset out of range".into());
+            return Err(Error::Frame("metalayer content offset out of range"));
         }
         index.push((name, offset));
     }
 
     if pos != index_end {
-        return Err("Invalid frame: trailing bytes in metalayers index".into());
+        return Err(Error::Frame("trailing bytes in metalayers index"));
     }
 
     if header.get(pos) != Some(&MSGPACK_ARRAY16) {
-        return Err("Invalid frame: expected metalayers value array".into());
+        return Err(Error::Frame("expected metalayers value array"));
     }
     pos += 1;
     if pos + 2 > header.len() {
-        return Err("Invalid frame: truncated metalayers value array".into());
+        return Err(Error::Frame("truncated metalayers value array"));
     }
     let _value_count = u16::from_be_bytes(header[pos..pos + 2].try_into().unwrap()) as usize;
     pos += 2;
@@ -407,16 +407,16 @@ pub(in crate::schunk) fn parse_metalayers(header: &[u8]) -> Result<Vec<Metalayer
     let mut stored_left = values_end - values_start;
     for (name, offset) in index {
         if offset < values_start {
-            return Err("Invalid frame: metalayer content offset before values".into());
+            return Err(Error::Frame("metalayer content offset before values"));
         }
         if offset >= values_end {
-            return Err("Invalid frame: invalid metalayer content offset".into());
+            return Err(Error::Frame("invalid metalayer content offset"));
         }
         let mut value_pos = offset;
         let content = decode_msgpack_bin(header, &mut value_pos, values_end)?;
         stored_left = stored_left
             .checked_sub(value_pos - offset)
-            .ok_or_else(|| "Invalid frame: metalayers overlap".to_string())?;
+            .ok_or(Error::Frame("metalayers overlap"))?;
         metalayers.push(Metalayer { name, content });
     }
 
@@ -424,54 +424,54 @@ pub(in crate::schunk) fn parse_metalayers(header: &[u8]) -> Result<Vec<Metalayer
 }
 
 /// Decode the msgpack `fixstr` name form used by C frame metalayers.
-fn decode_msgpack_str(data: &[u8], pos: &mut usize, limit: usize) -> Result<String, String> {
+fn decode_msgpack_str(data: &[u8], pos: &mut usize, limit: usize) -> Result<String, Error> {
     let marker = *data
         .get(*pos)
-        .ok_or_else(|| "Invalid frame: truncated metalayer name".to_string())?;
+        .ok_or(Error::Frame("truncated metalayer name"))?;
     *pos += 1;
 
     if marker & 0xE0 != 0xA0 {
-        return Err("Invalid frame: expected metalayer name string".into());
+        return Err(Error::Frame("expected metalayer name string"));
     }
     let len = (marker & 0x1F) as usize;
 
     let end = (*pos)
         .checked_add(len)
-        .ok_or_else(|| "Invalid frame: metalayer name size overflow".to_string())?;
+        .ok_or(Error::Frame("metalayer name size overflow"))?;
     if end > limit {
-        return Err("Invalid frame: truncated metalayer name".into());
+        return Err(Error::Frame("truncated metalayer name"));
     }
     let name = std::str::from_utf8(&data[*pos..end])
-        .map_err(|_| "Invalid frame: metalayer name is not UTF-8".to_string())?
+        .map_err(|_| Error::Frame("metalayer name is not UTF-8"))?
         .to_string();
     *pos = end;
     Ok(name)
 }
 
 /// Decode the msgpack `bin32` payload form used by C frame metalayers.
-fn decode_msgpack_bin(data: &[u8], pos: &mut usize, limit: usize) -> Result<Vec<u8>, String> {
+fn decode_msgpack_bin(data: &[u8], pos: &mut usize, limit: usize) -> Result<Vec<u8>, Error> {
     let marker = *data
         .get(*pos)
-        .ok_or_else(|| "Invalid frame: truncated metalayer content".to_string())?;
+        .ok_or(Error::Frame("truncated metalayer content"))?;
     *pos += 1;
 
     if marker != MSGPACK_BIN32 {
-        return Err("Invalid frame: expected metalayer content bin".into());
+        return Err(Error::Frame("expected metalayer content bin"));
     }
     if *pos + 4 > limit {
-        return Err("Invalid frame: truncated metalayer content length".into());
+        return Err(Error::Frame("truncated metalayer content length"));
     }
     let len = u32::from_be_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
     if len > i32::MAX as usize {
-        return Err("Invalid frame: metalayer content length out of range".into());
+        return Err(Error::Frame("metalayer content length out of range"));
     }
     *pos += 4;
 
     let end = (*pos)
         .checked_add(len)
-        .ok_or_else(|| "Invalid frame: metalayer content size overflow".to_string())?;
+        .ok_or(Error::Frame("metalayer content size overflow"))?;
     if end > limit {
-        return Err("Invalid frame: truncated metalayer content".into());
+        return Err(Error::Frame("truncated metalayer content"));
     }
     let content = data[*pos..end].to_vec();
     *pos = end;
@@ -490,7 +490,7 @@ pub(super) fn is_chunkless_frame(nbytes: i64, after_header: Option<u8>) -> bool 
 pub(in crate::schunk) fn parse_vlmetalayers(
     trailer: &[u8],
     has_vlmetalayers: bool,
-) -> Result<ParsedVlMetalayers, String> {
+) -> Result<ParsedVlMetalayers, Error> {
     if trailer.is_empty() && !has_vlmetalayers {
         return Ok(ParsedVlMetalayers {
             layers: Vec::new(),
@@ -498,7 +498,7 @@ pub(in crate::schunk) fn parse_vlmetalayers(
         });
     }
     if trailer.len() < 35 {
-        return Err("Invalid frame: truncated trailer".into());
+        return Err(Error::Frame("truncated trailer"));
     }
     // Like C, find the trailer from its end. Other data may come before it, such as the list
     // of free space of [`crate::schunk::frame_file`].
@@ -510,89 +510,88 @@ pub(in crate::schunk) fn parse_vlmetalayers(
     };
     let mut pos = 0usize;
     if trailer.get(pos) != Some(&0x94) {
-        return Err("Invalid frame: expected trailer array".into());
+        return Err(Error::Frame("expected trailer array"));
     }
     pos += 1;
     if trailer.get(pos) != Some(&0x01) {
-        return Err("Invalid frame: unsupported trailer version".into());
+        return Err(Error::Frame("unsupported trailer version"));
     }
     pos += 1;
     if trailer.get(pos) != Some(&0x93) {
-        return Err("Invalid frame: expected VL-metalayers array".into());
+        return Err(Error::Frame("expected VL-metalayers array"));
     }
     pos += 1;
     if trailer.get(pos) != Some(&MSGPACK_UINT16) {
-        return Err("Invalid frame: expected VL-metalayer index size".into());
+        return Err(Error::Frame("expected VL-metalayer index size"));
     }
     pos += 1;
     if pos + 2 > trailer.len() {
-        return Err("Invalid frame: truncated VL-metalayer index size".into());
+        return Err(Error::Frame("truncated VL-metalayer index size"));
     }
     let index_size = u16::from_be_bytes(trailer[pos..pos + 2].try_into().unwrap()) as usize;
     pos += 2;
     let index_end = 3usize
         .checked_add(index_size)
-        .ok_or_else(|| "Invalid frame: VL-metalayer index size overflow".to_string())?;
+        .ok_or(Error::Frame("VL-metalayer index size overflow"))?;
     if index_end > trailer.len() {
-        return Err("Invalid frame: truncated VL-metalayer index".into());
+        return Err(Error::Frame("truncated VL-metalayer index"));
     }
 
     if trailer.get(pos) != Some(&MSGPACK_MAP16) {
-        return Err("Invalid frame: expected VL-metalayer index map".into());
+        return Err(Error::Frame("expected VL-metalayer index map"));
     }
     pos += 1;
     if pos + 2 > index_end {
-        return Err("Invalid frame: truncated VL-metalayer count".into());
+        return Err(Error::Frame("truncated VL-metalayer count"));
     }
     let count = u16::from_be_bytes(trailer[pos..pos + 2].try_into().unwrap()) as usize;
     pos += 2;
     if count > BLOSC2_MAX_VLMETALAYERS {
-        return Err("Invalid frame: too many VL-metalayers".into());
+        return Err(Error::Frame("too many VL-metalayers"));
     }
 
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let name = decode_msgpack_str(trailer, &mut pos, index_end)?;
-        validate_vlmetalayer_name(&name)
-            .map_err(|_| "Invalid frame: invalid VL-metalayer name".to_string())?;
+        validate_vlmetalayer_name(&name).map_err(|_| Error::Frame("invalid VL-metalayer name"))?;
         if trailer.get(pos) != Some(&MSGPACK_INT32) {
-            return Err("Invalid frame: expected VL-metalayer offset".into());
+            return Err(Error::Frame("expected VL-metalayer offset"));
         }
         pos += 1;
         if pos + 4 > index_end {
-            return Err("Invalid frame: truncated VL-metalayer offset".into());
+            return Err(Error::Frame("truncated VL-metalayer offset"));
         }
         let offset = i32::from_be_bytes(trailer[pos..pos + 4].try_into().unwrap());
         pos += 4;
         if offset < 0 || offset as usize >= trailer.len() {
-            return Err("Invalid frame: invalid VL-metalayer offset".into());
+            return Err(Error::Frame("invalid VL-metalayer offset"));
         }
         entries.push((name, offset as usize));
     }
     if pos != index_end {
-        return Err("Invalid frame: trailing bytes in VL-metalayer index".into());
+        return Err(Error::Frame("trailing bytes in VL-metalayer index"));
     }
 
     if trailer.get(pos) != Some(&MSGPACK_ARRAY16) {
-        return Err("Invalid frame: expected VL-metalayer value array".into());
+        return Err(Error::Frame("expected VL-metalayer value array"));
     }
     pos += 1;
     if pos + 2 > trailer.len() {
-        return Err("Invalid frame: truncated VL-metalayer value count".into());
+        return Err(Error::Frame("truncated VL-metalayer value count"));
     }
     let _value_count = u16::from_be_bytes(trailer[pos..pos + 2].try_into().unwrap()) as usize;
     pos += 2;
     let values_start = pos;
     if trailer.len() < 23 {
-        return Err("Invalid frame: invalid trailer footer length".into());
+        return Err(Error::Frame("invalid trailer footer length"));
     }
     let footer_start = trailer.len() - 23;
     if footer_start < values_start {
-        return Err("Invalid frame: invalid trailer footer length".into());
+        return Err(Error::Frame("invalid trailer footer length"));
     }
     let values_end = footer_start;
     if trailer.get(footer_start) != Some(&MSGPACK_UINT32) {
-        return Err("Invalid frame: expected trailer length".into());
+        return Err(Error::Frame("expected trailer length"));
     }
     let declared_len = u32::from_be_bytes(
         trailer[footer_start + 1..footer_start + 5]
@@ -600,10 +599,10 @@ pub(in crate::schunk) fn parse_vlmetalayers(
             .unwrap(),
     ) as usize;
     if declared_len != trailer.len() {
-        return Err("Invalid frame: trailer length mismatch".into());
+        return Err(Error::Frame("trailer length mismatch"));
     }
     if trailer.get(footer_start + 5) != Some(&MSGPACK_FIXEXT16) {
-        return Err("Invalid frame: expected trailer fingerprint".into());
+        return Err(Error::Frame("expected trailer fingerprint"));
     }
     let _fingerprint_type = trailer[footer_start + 6];
     let _fingerprint = &trailer[footer_start + 7..footer_start + 23];
@@ -615,24 +614,22 @@ pub(in crate::schunk) fn parse_vlmetalayers(
     let mut expansion_left = MAX_OPEN_EXPANSION;
     for (name, offset) in entries {
         if offset < values_start || offset >= values_end {
-            return Err("Invalid frame: invalid VL-metalayer offset".into());
+            return Err(Error::Frame("invalid VL-metalayer offset"));
         }
         let mut value_pos = offset;
         let stored_content = decode_msgpack_bin(trailer, &mut value_pos, values_end)?;
         stored_left = stored_left
             .checked_sub(value_pos - offset)
-            .ok_or_else(|| "Invalid frame: VL-metalayers overlap".to_string())?;
-        compress::validate_chunk(&stored_content)
-            .map_err(|err| format!("Invalid frame: invalid VL-metalayer cbuffer: {err}"))?;
-        let (content_len, _, _) = compress::chunk_sizes(&stored_content)
-            .map_err(|err| format!("Invalid frame: invalid VL-metalayer cbuffer: {err}"))?;
+            .ok_or(Error::Frame("VL-metalayers overlap"))?;
+        compress::validate_chunk(&stored_content).map_err(Error::in_frame)?;
+        let (content_len, _, _) =
+            compress::chunk_sizes(&stored_content).map_err(Error::in_frame)?;
         charge_open_expansion(&mut expansion_left, content_len)?;
         stored.push((name, stored_content));
     }
     // Nothing is expanded before the total size is known to be acceptable.
     for (name, stored_content) in stored {
-        let content = compress::decompress_chunk(&stored_content)
-            .map_err(|err| format!("Invalid frame: invalid VL-metalayer cbuffer: {err}"))?;
+        let content = compress::decompress_chunk(&stored_content).map_err(Error::in_frame)?;
         encoded.push(Some(EncodedVlMetalayer::new(&content, stored_content)));
         metalayers.push(Metalayer { name, content });
     }
@@ -874,7 +871,7 @@ mod tests {
         let trailer = frame::build_trailer(&schunk.frame_info());
         assert_eq!(
             frame::parse_vlmetalayers(&trailer, true).err(),
-            Some("Frame expands to too much memory".to_string())
+            Some(Error::Frame("it expands to too much memory"))
         );
 
         // Names sharing one payload would multiply it.
@@ -891,7 +888,7 @@ mod tests {
         trailer.copy_within(first..first + 4, second);
         assert_eq!(
             frame::parse_vlmetalayers(&trailer, true).err(),
-            Some("Invalid frame: VL-metalayers overlap".to_string())
+            Some(Error::Frame("VL-metalayers overlap"))
         );
     }
 
@@ -1083,7 +1080,7 @@ mod tests {
             .copy_from_slice(&((BLOSC2_MAX_METALAYERS as u16) + 1).to_be_bytes());
         assert_eq!(
             frame::parse_metalayers(&too_many),
-            Err("Invalid frame: too many metalayers".to_string())
+            Err(Error::Frame("too many metalayers"))
         );
 
         let frame = schunk.to_contiguous_frame().unwrap();
@@ -1161,7 +1158,7 @@ mod tests {
         too_many[7..9].copy_from_slice(&((BLOSC2_MAX_VLMETALAYERS as u16) + 1).to_be_bytes());
         assert_eq!(
             frame::parse_vlmetalayers(&too_many, true).unwrap_err(),
-            "Invalid frame: too many VL-metalayers"
+            Error::Frame("too many VL-metalayers")
         );
 
         let frame = schunk.to_contiguous_frame().unwrap();
@@ -1439,7 +1436,7 @@ mod tests {
         let offset: [u8; 4] = frame[first + 3..first + 7].try_into().unwrap();
         frame[first + 10..first + 14].copy_from_slice(&offset);
         let err = Schunk::from_contiguous_frame(&frame).err().unwrap();
-        assert_eq!(err, "Invalid frame: metalayers overlap");
+        assert_eq!(err, Error::Frame("metalayers overlap"));
         assert_eq!(open_lazy_bytes(&frame).err().unwrap(), err);
     }
 }
