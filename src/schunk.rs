@@ -3992,6 +3992,7 @@ impl Schunk {
             Err("Failed to write attached frame" | SFRAME_LOCKED) => {
                 i64::from(BLOSC2_ERROR_CHUNK_UPDATE)
             }
+            Err("Chunk index out of range") => i64::from(BLOSC2_ERROR_INVALID_PARAM),
             Err(_) => -1,
         }
     }
@@ -4471,9 +4472,6 @@ impl Schunk {
         let _ = copy;
         self.replace_compressed_chunk(nchunk, chunk)
             .unwrap_or_else(|err| {
-                if err == "Chunk index out of range" {
-                    return i64::from(BLOSC2_ERROR_FAILURE);
-                }
                 i64::from(schunk_chunk_mutation_error_code(
                     err,
                     BLOSC2_ERROR_CHUNK_UPDATE,
@@ -7309,9 +7307,6 @@ pub fn blosc2_schunk_update_chunk_owned(schunk: &mut Schunk, nchunk: i64, chunk:
     schunk
         .replace_compressed_chunk_owned(nchunk, chunk)
         .unwrap_or_else(|err| {
-            if err == "Chunk index out of range" {
-                return i64::from(BLOSC2_ERROR_FAILURE);
-            }
             i64::from(schunk_chunk_mutation_error_code(
                 err,
                 BLOSC2_ERROR_CHUNK_UPDATE,
@@ -8248,10 +8243,9 @@ fn metalayer_error_code(err: &str) -> i32 {
 fn schunk_error_code(err: &str) -> i32 {
     match err {
         "Invalid chunk permutation" => BLOSC2_ERROR_DATA,
-        "Chunk index out of range" => BLOSC2_ERROR_INVALID_INDEX,
-        "Chunk does not use VL-blocks" | "VL-block index out of range" => {
-            BLOSC2_ERROR_INVALID_PARAM
-        }
+        "Chunk index out of range"
+        | "Chunk does not use VL-blocks"
+        | "VL-block index out of range" => BLOSC2_ERROR_INVALID_PARAM,
         "Chunk too small"
         | "Chunk too small for header"
         | "Chunk too small for block table"
@@ -8269,8 +8263,7 @@ fn schunk_error_code(err: &str) -> i32 {
 
 fn schunk_chunk_mutation_error_code(err: &str, operation_error: i32) -> i32 {
     match err {
-        "Chunk index out of range"
-        | "Cannot mix regular and VL-block chunks"
+        "Cannot mix regular and VL-block chunks"
         | "Chunk is larger than frame chunksize"
         | "Cannot append after a short frame tail chunk"
         | "Cannot append two short chunks to frame"
@@ -13808,7 +13801,10 @@ mod tests {
             i64::from(BLOSC2_ERROR_INVALID_PARAM)
         );
         assert_eq!(blosc2_schunk_delete_chunk(&mut wrapped, 3), 3);
-        assert_eq!(blosc2_schunk_delete_chunk(&mut wrapped, 99), -1);
+        assert_eq!(
+            blosc2_schunk_delete_chunk(&mut wrapped, 99),
+            i64::from(BLOSC2_ERROR_INVALID_PARAM)
+        );
         assert_eq!(wrapped.decompress_all().unwrap(), b"aaaabbbbcccc");
         let (chunk_rc, chunk, needs_free) = blosc2_schunk_get_chunk(&wrapped, 1);
         assert_eq!(
@@ -16654,7 +16650,7 @@ mod tests {
                 source.compressed_chunk_bytes(0).unwrap(),
                 true
             ),
-            i64::from(BLOSC2_ERROR_CHUNK_INSERT)
+            i64::from(BLOSC2_ERROR_INVALID_PARAM)
         );
         assert_eq!(
             blosc2_schunk_insert_chunk(&mut inserted, 99, &bad, true),
@@ -16680,7 +16676,7 @@ mod tests {
                 source.compressed_chunk_bytes(0).unwrap(),
                 true
             ),
-            i64::from(BLOSC2_ERROR_FAILURE)
+            i64::from(BLOSC2_ERROR_INVALID_PARAM)
         );
     }
 
@@ -18511,7 +18507,7 @@ mod tests {
         assert_eq!(schunk.decompress_vlblock(1, 0).unwrap(), b"updated");
         assert_eq!(
             blosc2_schunk_insert_vlblocks_c(&mut schunk, 3, &updated, &[7], 1),
-            i64::from(BLOSC2_ERROR_INVALID_INDEX)
+            i64::from(BLOSC2_ERROR_INVALID_PARAM)
         );
         assert_eq!(
             blosc2_schunk_update_vlblocks_c(&mut schunk, 0, &updated, &[99], 1),
