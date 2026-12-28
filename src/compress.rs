@@ -927,6 +927,10 @@ pub struct CParams {
     /// A callback, like a registered filter, has to write its whole output. Bytes that it
     /// leaves out have no particular value, and can depend on the number of threads.
     pub prefilter_output_is_disposable: bool,
+    /// Whether `prefilter` writes all of its output, whenever it succeeds.
+    ///
+    /// Its output is then not filled with zeros first, and holds data of earlier blocks.
+    pub prefilter_full_write: bool,
 }
 
 impl Default for CParams {
@@ -951,6 +955,7 @@ impl Default for CParams {
             prefilter_user_data: 0,
             prefilter_output_typesize: 0,
             prefilter_output_is_disposable: false,
+            prefilter_full_write: false,
         }
     }
 }
@@ -1297,6 +1302,15 @@ pub fn blosc2_create_cctx(cparams: CParams) -> Result<CContext, &'static str> {
     Ok(ctx)
 }
 
+/// C-style setter for [`CParams::prefilter_full_write`]. Enabling it needs a prefilter.
+pub fn blosc2_set_prefilter_full_write(ctx: &mut CContext, enabled: bool) -> i32 {
+    if enabled && ctx.cparams.prefilter.is_none() {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    ctx.cparams.prefilter_full_write = enabled;
+    BLOSC2_ERROR_SUCCESS
+}
+
 /// C-style setter for [`CContext::set_blosc1_format`].
 pub fn blosc2_ctx_set_blosc1_format(ctx: &mut CContext, enable: bool) -> i32 {
     ctx.set_blosc1_format(enable);
@@ -1534,6 +1548,17 @@ impl DContext {
         decompress_vl_block_with_dparams(chunk, nblock, &dparams)
     }
 
+    /// Decompress one block from a variable-length-block chunk into `dest`; see
+    /// [`decompress_vl_block_into`].
+    pub fn decompress_vl_block_into(
+        &self,
+        chunk: &[u8],
+        nblock: usize,
+        dest: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        decompress_vl_block_into_with_dparams(chunk, nblock, dest, &self.dparams())
+    }
+
     /// Backwards-compatible alias for [`DContext::decompress_vl_block`].
     pub fn vldecompress_block(&self, chunk: &[u8], nblock: usize) -> Result<Vec<u8>, &'static str> {
         self.decompress_vl_block(chunk, nblock)
@@ -1574,6 +1599,28 @@ impl DContext {
         let items = self.get_items(chunk, start, nitems)?;
         dest[..items.len()].copy_from_slice(&items);
         Ok(items.len())
+    }
+
+    /// Extract bytes of whole items from a chunk; see [`get_item_bytes`].
+    pub fn get_item_bytes(
+        &self,
+        chunk: &[u8],
+        start: usize,
+        nbytes: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        get_item_bytes_with_dparams(chunk, start, nbytes, &self.dparams)
+    }
+
+    /// [`DContext::get_item_bytes`] into `dest`. Returns `nbytes`.
+    pub fn get_item_bytes_into(
+        &self,
+        chunk: &[u8],
+        start: usize,
+        nbytes: usize,
+        dest: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        let (start, nitems) = byte_range_to_items(chunk, start, nbytes)?;
+        self.get_items_into(chunk, start, nitems, dest)
     }
 
     /// Backwards-compatible alias for [`DContext::get_items_into`].
@@ -1849,9 +1896,63 @@ pub fn blosc2_vldecompress_block_ctx_c(
     blosc2_vldecompress_block_ctx_into(ctx, src, srcsize, nblock as usize, &mut dest[..destsize])
 }
 
+/// C-style adapter for [`vl_block_size`]: a status, and the size on success.
+pub fn blosc2_vlblock_get_nbytes_ctx(
+    _ctx: &DContext,
+    src: &[u8],
+    srcsize: i32,
+    nblock: i32,
+) -> (i32, i32) {
+    let Ok(srcsize) = checked_c_buffer_len(srcsize, src.len()) else {
+        return (BLOSC2_ERROR_INVALID_PARAM, 0);
+    };
+    let src = &src[..srcsize];
+    // Damaged headers have the same codes as elsewhere.
+    if let Err(err) = ChunkHeader::read(src) {
+        return (cbuffer_header_error_code(err), 0);
+    }
+    let Ok(nblock) = usize::try_from(nblock) else {
+        return (BLOSC2_ERROR_INVALID_PARAM, 0);
+    };
+    match vl_block_size(src, nblock) {
+        Ok(size) => (BLOSC2_ERROR_SUCCESS, usize_to_c_return(size)),
+        Err(err) => (blosc2_error_code(err), 0),
+    }
+}
+
+/// C-style adapter for [`DContext::decompress_vl_block_into`]: the size of the block, or a
+/// negative `BLOSC2_ERROR_*` code.
+pub fn blosc2_vldecompress_block_into_ctx(
+    ctx: &DContext,
+    src: &[u8],
+    srcsize: i32,
+    nblock: i32,
+    dest: &mut [u8],
+    destsize: i32,
+) -> i32 {
+    let destsize = match checked_c_buffer_len(destsize, dest.len()) {
+        Ok(size) => size,
+        Err(code) => return code,
+    };
+    let (code, _) = blosc2_vlblock_get_nbytes_ctx(ctx, src, srcsize, nblock);
+    if code < 0 {
+        return code;
+    }
+    result_len_to_c(ctx.decompress_vl_block_into(
+        &src[..srcsize as usize],
+        nblock as usize,
+        &mut dest[..destsize],
+    ))
+}
+
 /// C-style compression-context parameter getter.
 pub fn blosc2_ctx_get_cparams(ctx: &CContext) -> (i32, CParams) {
-    (BLOSC2_ERROR_SUCCESS, ctx.cparams())
+    // Like in C, a context made from these does not inherit the promise about the prefilter.
+    let cparams = CParams {
+        prefilter_full_write: false,
+        ..ctx.cparams()
+    };
+    (BLOSC2_ERROR_SUCCESS, cparams)
 }
 
 /// C-style decompression-context parameter getter.
@@ -2598,6 +2699,19 @@ fn stream_count(dont_split: bool, is_leftover: bool, typesize: usize, bsize: usi
     } else {
         1
     }
+}
+
+/// [`stream_count`] of a block that was read. Streams that do not cover the block are an error.
+fn decoded_stream_count(
+    dont_split: bool,
+    is_leftover: bool,
+    typesize: usize,
+    bsize: usize,
+) -> Result<usize, &'static str> {
+    if !dont_split && !is_leftover && !bsize.is_multiple_of(typesize.max(1)) {
+        return Err("Split streams do not cover the block");
+    }
+    Ok(stream_count(dont_split, is_leftover, typesize, bsize))
 }
 
 /// Grow `buf` to at least `len` bytes, zero-filling new positions.
@@ -3854,7 +3968,7 @@ fn apply_prefilter<'a>(
         return Err("Prefilter output size overflow");
     }
     scratch.resize(output_size, 0);
-    if !cparams.prefilter_output_is_disposable {
+    if !cparams.prefilter_output_is_disposable && !cparams.prefilter_full_write {
         scratch[..output_size].fill(0);
     }
 
@@ -5529,7 +5643,7 @@ fn decompress_block_data(
         None => compressed_block_limit(chunk, header, src_pos, nblocks)?,
     };
 
-    let nstreams = stream_count(dont_split, is_leftover, typesize, bsize);
+    let nstreams = decoded_stream_count(dont_split, is_leftover, typesize, bsize)?;
     let neblock = bsize / nstreams;
 
     let mut buf1 = vec![0u8; bsize];
@@ -5725,7 +5839,7 @@ fn decompress_block_into(
         }
     }
 
-    let nstreams = stream_count(dont_split, is_leftover, typesize, bsize);
+    let nstreams = decoded_stream_count(dont_split, is_leftover, typesize, bsize)?;
     let neblock = bsize / nstreams;
     let filters_are_noop =
         filters_effectively_noop(&header.filters, &header.filters_meta, typesize);
@@ -5910,12 +6024,18 @@ fn decompress_block_into(
     Ok(())
 }
 
+/// Stored data has no dictionary, but older versions of C-Blosc2 left the flag on when data
+/// with a dictionary did not compress.
+fn has_embedded_dictionary(header: &ChunkHeader) -> bool {
+    header.use_dict() && !header.memcpyed()
+}
+
 /// Extract the embedded codec dictionary slice, or `Ok(None)` if the chunk does not carry one.
 fn embedded_codec_dictionary<'a>(
     chunk: &'a [u8],
     header: &ChunkHeader,
 ) -> Result<Option<&'a [u8]>, &'static str> {
-    if !header.use_dict() {
+    if !has_embedded_dictionary(header) {
         return Ok(None);
     }
     let (dict_size_end, dict_end) = embedded_dictionary_span(chunk, header)?;
@@ -5923,7 +6043,7 @@ fn embedded_codec_dictionary<'a>(
 }
 
 fn embedded_payload_start(chunk: &[u8], header: &ChunkHeader) -> Result<usize, &'static str> {
-    if !header.use_dict() {
+    if !has_embedded_dictionary(header) {
         return Ok(header.header_len());
     }
     let (_, dict_end) = embedded_dictionary_span(chunk, header)?;
@@ -5937,7 +6057,7 @@ fn embedded_dictionary_span(
     chunk: &[u8],
     header: &ChunkHeader,
 ) -> Result<(usize, usize), &'static str> {
-    let nblocks = if header.special_type() != BLOSC2_NO_SPECIAL || header.memcpyed() {
+    let nblocks = if header.special_type() != BLOSC2_NO_SPECIAL {
         0
     } else if header.vl_blocks() {
         header.blocksize as usize
@@ -6165,7 +6285,7 @@ pub fn validate_chunk(chunk: &[u8]) -> Result<(), &'static str> {
     if header.cbytes as usize != chunk.len() {
         return Err("Chunk size does not match header");
     }
-    if header.use_dict() {
+    if has_embedded_dictionary(&header) {
         let payload_start = embedded_payload_start(chunk, &header)?;
         match header.special_type() {
             BLOSC2_SPECIAL_VALUE => {
@@ -6338,6 +6458,39 @@ fn vl_block_nbytes(
     Ok(bsize_i32 as usize)
 }
 
+/// Uncompressed size of one block of a VL-block chunk.
+///
+/// Reads only the header, two block offsets and the size of the block, so it is quick for
+/// chunks of many blocks, but does not notice if other blocks are damaged.
+pub fn vl_block_size(chunk: &[u8], nblock: usize) -> Result<usize, &'static str> {
+    let header = ChunkHeader::read(chunk)?;
+    if !header.vl_blocks() || header.memcpyed() || header.special_type() != BLOSC2_NO_SPECIAL {
+        return Err("Chunk does not use VL-blocks");
+    }
+    let nblocks = usize::try_from(header.blocksize).map_err(|_| "Invalid VL-block count")?;
+    if nblock >= nblocks {
+        return Err("VL-block index out of range");
+    }
+    if header.blosc2_flags & BLOSC2_LAZY_CHUNK != 0 {
+        return Err("Unsupported chunk flags");
+    }
+    let table_end = nblocks
+        .checked_mul(4)
+        .and_then(|len| len.checked_add(BLOSC_EXTENDED_HEADER_LENGTH))
+        .ok_or("Invalid VL-block table size")?;
+    if table_end > chunk.len() || header.nbytes <= 0 {
+        return Err("Chunk too small for VL-block table");
+    }
+    if header.cbytes as usize > chunk.len() {
+        return Err("VL-block span too small");
+    }
+    let size = vl_block_nbytes(chunk, &header, nblock)?;
+    if size > header.nbytes as usize || size > BLOSC2_MAXBLOCKSIZE {
+        return Err("Invalid VL-block uncompressed size");
+    }
+    Ok(size)
+}
+
 fn vl_block_uncompressed_size(chunk: &[u8], nblock: usize) -> Result<usize, &'static str> {
     let header = normalize_regular_header_blocksize(ChunkHeader::read(chunk)?);
     validate_header(&header, chunk.len())?;
@@ -6412,6 +6565,36 @@ pub(crate) fn decompress_vl_block_with_dparams(
     decompress_validated_vl_block(chunk, &header, max_bsize, nblock, dict, dparams)
 }
 
+/// Decompress one block of a VL-block chunk into `dest`, which can be larger than the block.
+///
+/// Returns the size of the block, which [`vl_block_size`] tells beforehand. If `dest` is
+/// smaller, this fails before anything is allocated for the block.
+pub fn decompress_vl_block_into(
+    chunk: &[u8],
+    nblock: usize,
+    dest: &mut [u8],
+) -> Result<usize, &'static str> {
+    decompress_vl_block_into_with_dparams(chunk, nblock, dest, &DParams::default())
+}
+
+fn decompress_vl_block_into_with_dparams(
+    chunk: &[u8],
+    nblock: usize,
+    dest: &mut [u8],
+    dparams: &DParams,
+) -> Result<usize, &'static str> {
+    if vl_block_size(chunk, nblock)? > dest.len() {
+        return Err("Destination too small");
+    }
+    let header = normalize_regular_header_blocksize(ChunkHeader::read(chunk)?);
+    validate_header(&header, chunk.len())?;
+    let max_bsize = validate_vl_layout(chunk, &header)?;
+    let dict = embedded_codec_dictionary(chunk, &header)?.map(codecs::CodecDict::new);
+    let mut dparams = dparams.clone();
+    set_chunk_dparams_typesize(&mut dparams, &header);
+    decompress_validated_vl_block_into(chunk, &header, max_bsize, nblock, dict, &dparams, dest)
+}
+
 /// Decompress one block of a VL-block chunk whose layout has been validated.
 ///
 /// `max_bsize` is the largest uncompressed block size and `dparams.typesize` must
@@ -6424,6 +6607,29 @@ fn decompress_validated_vl_block(
     dict: Option<codecs::CodecDict<'_>>,
     dparams: &DParams,
 ) -> Result<Vec<u8>, &'static str> {
+    if nblock >= header.blocksize as usize {
+        return Err("VL-block index out of range");
+    }
+    // A masked block stays zero. C leaves its contents undefined.
+    let mut block = vec![0; vl_block_nbytes(chunk, header, nblock)?];
+    decompress_validated_vl_block_into(
+        chunk, header, max_bsize, nblock, dict, dparams, &mut block,
+    )?;
+    Ok(block)
+}
+
+/// [`decompress_validated_vl_block`] into `dest`, which can be larger than the block.
+/// Returns the size of the block. A masked block leaves `dest` as it is.
+#[allow(clippy::too_many_arguments)]
+fn decompress_validated_vl_block_into(
+    chunk: &[u8],
+    header: &ChunkHeader,
+    max_bsize: usize,
+    nblock: usize,
+    dict: Option<codecs::CodecDict<'_>>,
+    dparams: &DParams,
+    dest: &mut [u8],
+) -> Result<usize, &'static str> {
     let nblocks = header.blocksize as usize;
     let maskout = validated_block_maskout(dparams, nblocks)?;
     if nblock >= nblocks {
@@ -6431,11 +6637,9 @@ fn decompress_validated_vl_block(
     }
     let span = vl_block_span(chunk, header, nblock)?;
     let bsize = vl_block_nbytes(chunk, header, nblock)?;
+    let dest = dest.get_mut(..bsize).ok_or("Destination too small")?;
     if block_is_masked(maskout, nblock) {
-        // C allocates the full VL block and leaves masked contents
-        // indeterminate. Safe Rust returns deterministic zero bytes, while
-        // preserving the C-visible block size.
-        return Ok(vec![0; bsize]);
+        return Ok(bsize);
     }
 
     let payload = &span[4..];
@@ -6520,12 +6724,11 @@ fn decompress_validated_vl_block(
     } else {
         return Err("Filter pipeline failed");
     };
-    let mut output = vec![0u8; bsize];
     let postfilter_offset = nblock
         .checked_mul(max_bsize)
         .ok_or("VL-block postfilter offset overflow")?;
-    apply_postfilter(dparams, input, &mut output, postfilter_offset, nblock, 0)?;
-    Ok(output)
+    apply_postfilter(dparams, input, dest, postfilter_offset, nblock, 0)?;
+    Ok(bsize)
 }
 
 /// Decompress a VL-block chunk into individual block buffers.
@@ -6715,6 +6918,41 @@ pub fn get_items_with_dparams(
     }
 
     Ok(out)
+}
+
+/// Extract `nbytes` bytes from byte `start` on, without decompressing the whole chunk.
+///
+/// Both must be multiples of the typesize in the chunk header. That is 1 if the items have
+/// more than 255 bytes, for which [`get_items`] therefore counts bytes: use this function to
+/// not depend on that.
+pub fn get_item_bytes(chunk: &[u8], start: usize, nbytes: usize) -> Result<Vec<u8>, &'static str> {
+    get_item_bytes_with_dparams(chunk, start, nbytes, &DParams::default())
+}
+
+/// [`get_item_bytes`] with decompression parameters.
+pub fn get_item_bytes_with_dparams(
+    chunk: &[u8],
+    start: usize,
+    nbytes: usize,
+    dparams: &DParams,
+) -> Result<Vec<u8>, &'static str> {
+    let (start, nitems) = byte_range_to_items(chunk, start, nbytes)?;
+    get_items_with_dparams(chunk, start, nitems, dparams)
+}
+
+fn byte_range_to_items(
+    chunk: &[u8],
+    start: usize,
+    nbytes: usize,
+) -> Result<(usize, usize), &'static str> {
+    let typesize = usize::from(ChunkHeader::read(chunk)?.typesize);
+    if typesize == 0 {
+        return Err("Invalid typesize");
+    }
+    if !start.is_multiple_of(typesize) || !nbytes.is_multiple_of(typesize) {
+        return Err("Byte range does not consist of whole items");
+    }
+    Ok((start / typesize, nbytes / typesize))
 }
 
 fn item_range_byte_len(chunk: &[u8], start: usize, nitems: usize) -> Result<usize, &'static str> {
@@ -7379,6 +7617,7 @@ pub fn blosc2_error_code(err: &str) -> i32 {
         | "Invalid trunc_prec filter metadata" => BLOSC2_ERROR_FILTER_PIPELINE,
         "Execution of postfilter function failed" => BLOSC2_ERROR_POSTFILTER,
         "NaN special only valid for 4 or 8 byte types"
+        | "Split streams do not cover the block"
         | "Maskout length must match the number of blocks"
         | "Maskout is not supported for VL-block chunks" => BLOSC2_ERROR_DATA,
         "Input too large" | "VL-block input too large" | "Too many VL-blocks" => {
@@ -7393,6 +7632,7 @@ pub fn blosc2_error_code(err: &str) -> i32 {
         | "Invalid thread count"
         | "Invalid typesize"
         | "Item range out of bounds"
+        | "Byte range does not consist of whole items"
         | "Item range overflow"
         | "Chunk does not use VL-blocks"
         | "Dictionaries cannot be used in Blosc1 chunks"
@@ -7793,6 +8033,41 @@ pub fn blosc2_getitem_ctx_c(
         nitems as usize,
         &mut dest[..destsize],
     ))
+}
+
+/// C-style adapter for [`DContext::get_item_bytes_into`]: `nbytes`, or a negative
+/// `BLOSC2_ERROR_*` code.
+pub fn blosc2_getitem_bytes_ctx(
+    dctx: &DContext,
+    chunk: &[u8],
+    srcsize: i32,
+    start: i32,
+    nbytes: i32,
+    dest: &mut [u8],
+    destsize: i32,
+) -> i32 {
+    let chunk = match checked_c_declared_chunk(chunk, srcsize) {
+        Ok(chunk) => chunk,
+        Err(code) => return code,
+    };
+    if let Err(code) = checked_getitem_c_header(chunk) {
+        return code;
+    }
+    let (Ok(start), Ok(nbytes)) = (usize::try_from(start), usize::try_from(nbytes)) else {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    };
+    match byte_range_to_items(chunk, start, nbytes) {
+        Ok((start, nitems)) => blosc2_getitem_ctx_c(
+            dctx,
+            chunk,
+            srcsize,
+            start as i32,
+            nitems as i32,
+            dest,
+            destsize,
+        ),
+        Err(err) => blosc2_error_code(err),
+    }
 }
 
 /// Decompress a Blosc2 chunk using the specified number of threads.
@@ -16029,8 +16304,8 @@ pub(crate) mod tests {
 
         let mut memcpy_with_dict_flag = memcpy_chunk;
         memcpy_with_dict_flag[BLOSC2_CHUNK_BLOSC2_FLAGS] |= BLOSC2_USEDICT;
-        assert!(validate_chunk(&memcpy_with_dict_flag).is_err());
-        assert!(decompress(&memcpy_with_dict_flag).is_err());
+        assert!(validate_chunk(&memcpy_with_dict_flag).is_ok());
+        assert_eq!(decompress(&memcpy_with_dict_flag).unwrap(), data);
     }
 
     fn sequence_codec_compress(_clevel: u8, meta: u8, src: &[u8], dest: &mut [u8]) -> i32 {
