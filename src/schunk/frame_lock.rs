@@ -31,6 +31,13 @@
 //! frame file or index file, which protects writers of this crate from each other even if
 //! locking is off.
 //!
+//! Two threads or processes that lock two frames in opposite order wait for each other forever,
+//! as in C. Take the locks of several frames always in the same order, for example of their
+//! paths.
+//!
+//! A forked process has none of the locks of its parent. Guards that it inherits do nothing
+//! there. (In C, a child that unlocks frees the lock of the parent.)
+//!
 //! WebAssembly has no file locks, so locking is always off there.
 
 use super::locks::wait_for_sframe_dir;
@@ -106,6 +113,30 @@ struct State {
     holders: Vec<ThreadId>,
     before: u64,
     seq: u64,
+    /// Whose state this is, see [`State::after_fork`].
+    process: u32,
+}
+
+impl State {
+    /// A forked process shares the open lock file with its parent, and so the lock: using the
+    /// file there would change or free what the parent has. Closing it does not.
+    fn after_fork(&mut self) {
+        let process = process_id();
+        if self.process != process {
+            *self = Self {
+                process,
+                ..Self::default()
+            };
+        }
+    }
+}
+
+/// 0 where there are no processes.
+fn process_id() -> u32 {
+    #[cfg(any(unix, windows))]
+    return std::process::id();
+    #[cfg(not(any(unix, windows)))]
+    0
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -128,6 +159,7 @@ struct Held {
     is_exclusive: bool,
     /// Address of the [`FrameLock`].
     lock: usize,
+    process: u32,
 }
 
 static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
@@ -153,7 +185,8 @@ impl FrameLock {
 
     /// Whether some thread has this lock right now.
     pub(super) fn is_held(&self) -> bool {
-        !lock(&self.state).holders.is_empty()
+        let state = lock(&self.state);
+        state.process == process_id() && !state.holders.is_empty()
     }
 
     /// Keep others from changing the frame. Waits until nobody does.
@@ -171,6 +204,7 @@ impl FrameLock {
         let (before, seq) = self.acquire(exclusive)?;
         Ok(FrameLockGuard {
             lock: self.clone(),
+            process: process_id(),
             thread: std::thread::current().id(),
             before,
             seq,
@@ -182,6 +216,7 @@ impl FrameLock {
     pub(super) fn acquire(&self, exclusive: bool) -> io::Result<(u64, u64)> {
         let thread = std::thread::current().id();
         let mut state = lock(&self.state);
+        state.after_fork();
         while state.is_waiting || !state.holders.is_empty() {
             if !state.is_waiting {
                 if state.is_exclusive || !exclusive {
@@ -220,6 +255,7 @@ impl FrameLock {
     /// Undo one [`Self::acquire`] of `thread`.
     fn release_for(&self, thread: ThreadId) {
         let mut state = lock(&self.state);
+        state.after_fork();
         let last = state.holders.iter().rposition(|&holder| holder == thread);
         // C lets any thread do this.
         let last = last.or(state.holders.len().checked_sub(1));
@@ -304,7 +340,9 @@ impl FrameLock {
         }
         let file = super::locks::inode_of(&file.metadata()?);
         let thread = std::thread::current().id();
+        let process = process_id();
         let mut held = lock(&HELD);
+        held.retain(|held| held.process == process);
         let is_in_the_way = |held: &Held| {
             held.file == file && held.thread == thread && (held.is_exclusive || is_exclusive)
         };
@@ -317,6 +355,7 @@ impl FrameLock {
             thread,
             is_exclusive,
             lock: self as *const Self as usize,
+            process,
         });
         Ok(())
     }
@@ -326,6 +365,7 @@ impl FrameLock {
 #[derive(Debug)]
 pub struct FrameLockGuard {
     lock: Arc<FrameLock>,
+    process: u32,
     thread: ThreadId,
     before: u64,
     seq: u64,
@@ -345,7 +385,10 @@ impl FrameLockGuard {
 
 impl Drop for FrameLockGuard {
     fn drop(&mut self) {
-        self.lock.release_for(self.thread);
+        // Not the lock that a forked process may have taken since then.
+        if self.process == process_id() {
+            self.lock.release_for(self.thread);
+        }
     }
 }
 
