@@ -78,8 +78,12 @@ pub const BLOSC2_MAXTYPESIZE: usize = BLOSC2_MAXBLOCKSIZE;
 pub const BLOSC2_MAXDICTSIZE: usize = 32 * 1024;
 /// Minimum dictionary size considered useful; below this, dictionary compression is bypassed.
 pub const BLOSC2_MINUSEFULDICT: usize = 256;
-/// First codec code outside the Blosc1 built-in compressor set.
-pub const BLOSC_LAST_CODEC: u8 = 6;
+/// Compressor code for Blizz, which filters each block itself.
+///
+/// It takes no filters, no prefilter, no codec metadata and no split blocks.
+pub const BLOSC_BLIZZ: u8 = 6;
+/// First codec code after the built-in compressors.
+pub const BLOSC_LAST_CODEC: u8 = 7;
 
 /// First tuner ID reserved for Blosc-defined tuners.
 pub const BLOSC2_DEFINED_TUNER_START: u8 = 0;
@@ -265,6 +269,8 @@ pub const BLOSC_LZ4HC_COMPNAME: &str = "lz4hc";
 pub const BLOSC_ZLIB_COMPNAME: &str = "zlib";
 /// C public compressor name for Zstd.
 pub const BLOSC_ZSTD_COMPNAME: &str = "zstd";
+/// C public name for the Blizz compressor.
+pub const BLOSC_BLIZZ_COMPNAME: &str = "blizz";
 /// First codec ID reserved for Blosc-defined codecs.
 pub const BLOSC2_DEFINED_CODECS_START: u8 = 0;
 /// Last codec ID reserved for Blosc-defined codecs.
@@ -315,6 +321,8 @@ pub const BLOSC_LZ4_LIB: u8 = 1;
 pub const BLOSC_ZLIB_LIB: u8 = 3;
 /// Compression library format code for Zstd.
 pub const BLOSC_ZSTD_LIB: u8 = 4;
+/// Compression library format code for Blizz.
+pub const BLOSC_BLIZZ_LIB: u8 = 5;
 /// Compression library format code for user-defined codecs.
 pub const BLOSC_UDCODEC_LIB: u8 = 6;
 /// Compression library format code for codecs defined by the enclosing super-chunk.
@@ -327,6 +335,10 @@ pub const BLOSC_LZ4_LIBNAME: &str = "LZ4";
 pub const BLOSC_ZLIB_LIBNAME: &str = "Zlib";
 /// C public library name for Zstd.
 pub const BLOSC_ZSTD_LIBNAME: &str = "Zstd";
+/// C public library name for Blizz.
+pub const BLOSC_BLIZZ_LIBNAME: &str = "Blizz";
+/// Version of the Blizz codec, as C-Blosc2 reports it.
+pub const BLIZZ_VERSION_STRING: &str = "1.0.0beta1";
 
 /// Codec format code (bits 5-7 of the header flags byte) for BloscLZ.
 pub const BLOSC_BLOSCLZ_FORMAT: u8 = 0;
@@ -338,6 +350,8 @@ pub const BLOSC_LZ4HC_FORMAT: u8 = 1;
 pub const BLOSC_ZLIB_FORMAT: u8 = 3;
 /// Codec format code for Zstd.
 pub const BLOSC_ZSTD_FORMAT: u8 = 4;
+/// Codec format code for Blizz.
+pub const BLOSC_BLIZZ_FORMAT: u8 = 5;
 /// Codec format code signalling that the actual codec is stored in the user-defined codec slot.
 pub const BLOSC_UDCODEC_FORMAT: u8 = 6;
 /// Deprecated compatibility alias for super-chunk-defined codec chunks.
@@ -362,6 +376,8 @@ pub const BLOSC_LZ4HC_VERSION_FORMAT: u8 = BLOSC_LZ4_VERSION_FORMAT;
 pub const BLOSC_ZLIB_VERSION_FORMAT: u8 = 1;
 /// On-disk format version for Zstd-compressed streams.
 pub const BLOSC_ZSTD_VERSION_FORMAT: u8 = 1;
+/// On-disk format version for Blizz-compressed streams.
+pub const BLOSC_BLIZZ_VERSION_FORMAT: u8 = 1;
 /// On-disk format version for user-defined codec streams.
 pub const BLOSC_UDCODEC_VERSION_FORMAT: u8 = 1;
 
@@ -469,6 +485,7 @@ pub fn compcode_to_compformat(compcode: u8) -> u8 {
         BLOSC_LZ4HC => BLOSC_LZ4HC_FORMAT,
         BLOSC_ZLIB => BLOSC_ZLIB_FORMAT,
         BLOSC_ZSTD => BLOSC_ZSTD_FORMAT,
+        BLOSC_BLIZZ => BLOSC_BLIZZ_FORMAT,
         _ => BLOSC_UDCODEC_FORMAT,
     }
 }
@@ -483,6 +500,7 @@ pub fn compformat_to_compcode(compformat: u8) -> u8 {
         BLOSC_LZ4_FORMAT => BLOSC_LZ4, // Could also be LZ4HC; need context
         BLOSC_ZLIB_FORMAT => BLOSC_ZLIB,
         BLOSC_ZSTD_FORMAT => BLOSC_ZSTD,
+        BLOSC_BLIZZ_FORMAT => BLOSC_BLIZZ,
         _ => compformat,
     }
 }
@@ -494,6 +512,7 @@ pub fn compcode_to_version(compcode: u8) -> u8 {
         BLOSC_LZ4 | BLOSC_LZ4HC => BLOSC_LZ4_VERSION_FORMAT,
         BLOSC_ZLIB => BLOSC_ZLIB_VERSION_FORMAT,
         BLOSC_ZSTD => BLOSC_ZSTD_VERSION_FORMAT,
+        BLOSC_BLIZZ => BLOSC_BLIZZ_VERSION_FORMAT,
         _ => 1,
     }
 }

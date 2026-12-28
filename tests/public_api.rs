@@ -644,9 +644,14 @@ fn public_constants_match_vendored_c_header_values() {
         "stable public C constants missing from public Rust constant matrix: {missing_rust_constants:?}"
     );
 
+    // Constants that older versions of C do not have, or have with another value.
+    let has_blizz = c_constants.contains_key("BLOSC_BLIZZ");
+    let is_too_new =
+        |name: &str| !has_blizz && (name.contains("BLIZZ") || name == "BLOSC_LAST_CODEC");
+
     let missing = public_constant_matrix()
         .iter()
-        .filter(|(name, _)| !c_constants.contains_key(*name))
+        .filter(|(name, _)| !c_constants.contains_key(*name) && !is_too_new(name))
         .map(|(name, _)| *name)
         .collect::<Vec<_>>();
     assert!(
@@ -661,7 +666,7 @@ fn public_constants_match_vendored_c_header_values() {
     };
     let mismatches = public_constant_matrix()
         .iter()
-        .filter(|(name, _)| !(is_newer && changes_with_version(name)))
+        .filter(|(name, _)| !(is_newer && changes_with_version(name)) && !is_too_new(name))
         .filter_map(|(name, rust_value)| {
             let c_value = c_constants.get(*name)?;
             (c_value != rust_value).then_some((*name, *rust_value, *c_value))
@@ -1258,6 +1263,13 @@ fn public_constant_matrix() -> &'static [(&'static str, i64)] {
         ("BLOSC_CODEC_J2K", BLOSC_CODEC_J2K as i64),
         ("BLOSC_CODEC_HTJ2K", BLOSC_CODEC_HTJ2K as i64),
         ("BLOSC_LAST_CODEC", BLOSC_LAST_CODEC as i64),
+        ("BLOSC_BLIZZ", BLOSC_BLIZZ as i64),
+        ("BLOSC_BLIZZ_LIB", BLOSC_BLIZZ_LIB as i64),
+        ("BLOSC_BLIZZ_FORMAT", BLOSC_BLIZZ_FORMAT as i64),
+        (
+            "BLOSC_BLIZZ_VERSION_FORMAT",
+            BLOSC_BLIZZ_VERSION_FORMAT as i64,
+        ),
         (
             "BLOSC_LAST_REGISTERED_CODEC",
             BLOSC_LAST_REGISTERED_CODEC as i64,
