@@ -4311,7 +4311,18 @@ mod tests {
         assert_eq!(describe(&[8, 8], 2, 128), Err(Unsupported));
         assert_eq!(describe(&[8, 3], 4, 96), Err(Unsupported));
         assert_eq!(describe(&[4; 5], 4, 4096), Err(Unsupported));
-        assert_eq!(describe(&[46_340; 4], 8, 256), Err(Unsupported));
+        // The number of items does not fit in 32 bits.
+        let mut meta = B2ndMeta::new(vec![4; 4], vec![4; 4], vec![4; 4], "<f8", 0)
+            .unwrap()
+            .serialize()
+            .unwrap();
+        while let Some(at) = meta.windows(5).position(|part| part == [0xd2, 0, 0, 0, 4]) {
+            meta[at + 1..at + 5].copy_from_slice(&46_340i32.to_be_bytes());
+        }
+        assert_eq!(
+            describe_zfp_block(Some(&meta), 8, 256).err(),
+            Some(Unsupported)
+        );
         assert_eq!(describe_zfp_block(None, 4, 256).err(), Some(Unsupported));
     }
 

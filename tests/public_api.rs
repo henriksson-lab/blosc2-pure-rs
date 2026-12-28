@@ -194,6 +194,7 @@ const API_MATRIX: &[ApiRow] = &[
     covered!("b2nd_to_cbuffer"),
     covered!("b2nd_get_slice"),
     covered!("b2nd_get_slice_cbuffer"),
+    covered!("b2nd_get_slice_cbuffer_into"),
     covered!("b2nd_get_sparse_cbuffer"),
     covered!("b2nd_set_slice_cbuffer"),
     covered!("b2nd_copy"),

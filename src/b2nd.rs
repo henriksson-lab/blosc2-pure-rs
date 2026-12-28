@@ -1370,7 +1370,7 @@ pub fn b2nd_get_slice_cbuffer(
         if slice.extents_as_i64 != buffershape {
             dest.fill(0);
         }
-        array.read_slice_chunks(&slice, buffershape, dest, typesize)
+        array.read_slice_chunks(&slice, buffershape, dest, typesize, false)
     })();
     match result {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
@@ -1403,9 +1403,9 @@ pub fn b2nd_get_slice_cbuffer_c(
         if buffersize < required_len {
             return Err("Invalid B2ND destination buffer size");
         }
-        Ok(Some((slice, typesize)))
+        Ok(Some((slice, typesize, required_len)))
     })();
-    let (slice, typesize) = match result {
+    let (slice, typesize, slice_len) = match result {
         Ok(Some(validated)) => validated,
         Ok(None) => {
             dest[..buffersize].fill(0);
@@ -1413,8 +1413,32 @@ pub fn b2nd_get_slice_cbuffer_c(
         }
         Err(err) => return b2nd_selection_error_code(err),
     };
-    dest[..buffersize].fill(0);
-    match array.read_slice_chunks(&slice, buffershape, &mut dest[..buffersize], typesize) {
+    // Every byte is written below if the buffer has just the size of the slice.
+    let is_zeroed = slice.extents_as_i64 != buffershape || buffersize != slice_len;
+    if is_zeroed {
+        dest[..buffersize].fill(0);
+    }
+    let out = &mut dest[..buffersize];
+    match array.read_slice_chunks(&slice, buffershape, out, typesize, is_zeroed) {
+        Ok(()) => BLOSC2_ERROR_SUCCESS,
+        Err(err) => b2nd_selection_error_code(err),
+    }
+}
+
+/// C-style adapter for [`B2ndArray::read_slice_into`] with an explicit destination size.
+pub fn b2nd_get_slice_cbuffer_into(
+    array: &B2ndArray,
+    start: &[i64],
+    stop: &[i64],
+    dest: &mut [u8],
+    buffershape: &[i64],
+    buffersize: i64,
+) -> i32 {
+    let buffersize = match b2nd_checked_dest_len(dest.len(), buffersize) {
+        Ok(buffersize) => buffersize,
+        Err(code) => return code,
+    };
+    match array.read_slice_into(start, stop, buffershape, &mut dest[..buffersize]) {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
         Err(err) => b2nd_selection_error_code(err),
     }
@@ -3015,7 +3039,7 @@ impl B2ndArray {
         let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
         let start = vec![0; self.meta.ndim()];
         let slice = validate_slice_bounds(&self.meta, &start, &self.meta.shape)?;
-        self.read_slice_chunks(&slice, &self.meta.shape, out, typesize)
+        self.read_slice_chunks(&slice, &self.meta.shape, out, typesize, false)
     }
 
     /// Shape of the original data in items per dimension.
@@ -3607,8 +3631,33 @@ impl B2ndArray {
             return zeroed_buffer(out_len);
         }
         let mut out = zeroed_buffer(out_len)?;
-        self.read_slice_chunks(&slice, buffershape, &mut out, typesize)?;
+        self.read_slice_chunks(&slice, buffershape, &mut out, typesize, true)?;
         Ok(out)
+    }
+
+    /// Read the half-open item slice `start..stop` into its place in a larger row-major
+    /// buffer of shape `buffershape`, such as one item of a batch or the inside of a padded
+    /// array. `out` starts at the first item of the slice and has to reach at least to the
+    /// last one. Nothing else in it is written.
+    ///
+    /// If a chunk cannot be read, the slice may already be partly written.
+    pub fn read_slice_into(
+        &self,
+        start: &[i64],
+        stop: &[i64],
+        buffershape: &[i64],
+        out: &mut [u8],
+    ) -> Result<(), &'static str> {
+        let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
+        let slice = validate_slice_bounds(&self.meta, start, stop)?;
+        if slice.extents.contains(&0) {
+            return Ok(());
+        }
+        validate_slice_buffershape(&slice.extents_as_i64, buffershape)?;
+        if out.len() < dense_region_required_len(buffershape, &slice.extents, typesize)? {
+            return Err("Invalid B2ND destination buffer size");
+        }
+        self.read_slice_chunks(&slice, buffershape, out, typesize, false)
     }
 
     fn preflight_dense_cbuffer_len(&self) -> Result<usize, &'static str> {
@@ -3819,13 +3868,15 @@ impl B2ndArray {
     }
 
     /// Copy a rectangular slice into the leading region of `out`, one chunk at a
-    /// time, decompressing only the blocks that intersect the slice.
+    /// time, decompressing only the blocks that intersect the slice. Nothing else of
+    /// `out` is written. `is_zeroed` tells that the region has only zeros so far.
     fn read_slice_chunks(
         &self,
         slice: &B2ndSlice,
         buffershape: &[i64],
         out: &mut [u8],
         typesize: usize,
+        is_zeroed: bool,
     ) -> Result<(), &'static str> {
         self.preflight_chunk_count()?;
         let chunk_grid = chunk_grid(&self.meta)?;
@@ -3885,6 +3936,17 @@ impl B2ndArray {
             }
 
             let linear_chunk = ravel_index(&chunk_index, &chunk_grid)?;
+            if reader.is_zero(linear_chunk, chunk_nbytes)? {
+                if !is_zeroed {
+                    let dst = Strided {
+                        data: &mut *out,
+                        start: dense_offset(&dst_start, &vec![0; ndim], &dst_strides)?,
+                        strides: &dst_strides,
+                    };
+                    zero_box(dst, &extents, typesize)?;
+                }
+                continue;
+            }
             let chunk = reader.read_blocks(linear_chunk, maskout)?;
             if chunk.len() != chunk_nbytes {
                 return Err(CHUNK_SIZE_MISMATCH);
@@ -5340,11 +5402,19 @@ fn product_i64(values: &[i64]) -> Result<usize, &'static str> {
 /// Zeroed output buffer. A small damaged frame can claim an enormous shape, so
 /// running out of memory must be an error instead of an abort.
 fn zeroed_buffer(len: usize) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(len)
-        .map_err(|_| "Not enough memory for the B2ND buffer")?;
-    out.resize(len, 0);
-    Ok(out)
+    let layout = std::alloc::Layout::array::<u8>(len).map_err(|_| "B2ND buffer too large")?;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    // The system has zeroed pages, which cost nothing until they are used.
+    // SAFETY: the layout has a size, and is that of a vector of this capacity.
+    unsafe {
+        let data = std::alloc::alloc_zeroed(layout);
+        if data.is_null() {
+            return Err("Not enough memory for the B2ND buffer");
+        }
+        Ok(Vec::from_raw_parts(data, len, len))
+    }
 }
 
 /// Product of non-negative `i32` values, or an error on overflow or negative
@@ -5757,27 +5827,169 @@ fn copy_dense_region(
     {
         return Err("B2ND dense copy rank mismatch");
     }
-    let src_strides = byte_strides_array(src_region.shape, typesize)?;
-    let dst_strides = byte_strides_array(dst_region.shape, typesize)?;
-    // Items are contiguous along the last axis in both buffers.
-    let (row, outer) = match extents.split_last() {
-        Some((&items, outer)) => (items, outer),
-        None => (1, extents),
+    let ndim = extents.len();
+    let src_strides = &byte_strides_array(src_region.shape, typesize)?[..ndim];
+    let dst_strides = &byte_strides_array(dst_region.shape, typesize)?[..ndim];
+    let origin = &[0; B2ND_MAX_DIM][..ndim];
+    let src_pos = dense_offset(src_region.start, origin, src_strides)?;
+    let dst_pos = dense_offset(dst_region.start, origin, dst_strides)?;
+    let src = Strided {
+        data: src,
+        start: src_pos,
+        strides: src_strides,
     };
-    let row_nbytes = row.checked_mul(typesize).ok_or("B2ND copy overflow")?;
+    let dst = Strided {
+        data: dst,
+        start: dst_pos,
+        strides: dst_strides,
+    };
+    copy_box(src, dst, extents, typesize)
+}
+
+/// A box of items in a buffer: its first byte and the distance in bytes between
+/// neighbours of each dimension. Items of the last one follow each other.
+struct Strided<'a, T> {
+    data: T,
+    start: usize,
+    strides: &'a [usize],
+}
+
+/// Number of bytes from the first to the last byte of a box that is not empty.
+fn box_span(extents: &[usize], strides: &[usize], typesize: usize) -> Option<usize> {
+    let dims = extents.iter().zip(strides);
+    dims.into_iter()
+        .try_fold(typesize, |span, (&extent, &stride)| {
+            span.checked_add((extent - 1).checked_mul(stride)?)
+        })
+}
+
+/// Call `f` with the two positions of each row of a box. With one row in a step of the
+/// last dimension left in `extents`, this is every item of the dimensions in it.
+#[inline(always)]
+fn for_each_row(
+    extents: &[usize],
+    [strides_a, strides_b]: [&[usize]; 2],
+    mut f: impl FnMut(usize, usize),
+) {
+    let Some((&count, outer)) = extents.split_last() else {
+        return f(0, 0);
+    };
+    let (stride_a, stride_b) = (strides_a[outer.len()], strides_b[outer.len()]);
     let mut idx = [0usize; B2ND_MAX_DIM];
-    for _ in 0..product_usize(outer)? {
-        let src_pos = dense_offset(src_region.start, &idx, &src_strides)?;
-        let dst_pos = dense_offset(dst_region.start, &idx, &dst_strides)?;
-        copy_run(src, src_pos, dst, dst_pos, row_nbytes)?;
-        for dim in (0..outer.len()).rev() {
+    let (mut a, mut b) = (0, 0);
+    loop {
+        for row in 0..count {
+            f(a + row * stride_a, b + row * stride_b);
+        }
+        let mut dim = outer.len();
+        loop {
+            let Some(next) = dim.checked_sub(1) else {
+                return;
+            };
+            dim = next;
             idx[dim] += 1;
             if idx[dim] < outer[dim] {
+                a += strides_a[dim];
+                b += strides_b[dim];
                 break;
             }
             idx[dim] = 0;
+            a -= (outer[dim] - 1) * strides_a[dim];
+            b -= (outer[dim] - 1) * strides_b[dim];
         }
     }
+}
+
+/// Copy a box of items. Dimensions that are contiguous in both buffers become one row,
+/// and short rows are copied without a call for each of them, as in C.
+fn copy_box(
+    src: Strided<'_, &[u8]>,
+    dst: Strided<'_, &mut [u8]>,
+    extents: &[usize],
+    typesize: usize,
+) -> Result<(), &'static str> {
+    if extents.contains(&0) {
+        return Ok(());
+    }
+    let part = |start: usize, strides| {
+        let end = start.checked_add(box_span(extents, strides, typesize)?)?;
+        Some(start..end)
+    };
+    let src_part = part(src.start, src.strides).ok_or("B2ND copy overflow")?;
+    let dst_part = part(dst.start, dst.strides).ok_or("B2ND copy overflow")?;
+    let strides = [src.strides, dst.strides];
+    let src = src.data.get(src_part).ok_or("B2ND source too small")?;
+    let dst = (dst.data.get_mut(dst_part)).ok_or("B2ND destination too small")?;
+
+    let mut row = typesize;
+    let mut outer = extents;
+    while let Some((&extent, rest)) = outer.split_last() {
+        if extent != 1 && strides.iter().any(|strides| strides[rest.len()] != row) {
+            break;
+        }
+        row *= extent;
+        outer = rest;
+    }
+
+    /// Copy rows of `N..=2 * N` bytes as two parts, which may overlap.
+    fn copy_short_rows<const N: usize>(
+        src: &[u8],
+        dst: &mut [u8],
+        row: usize,
+        outer: &[usize],
+        strides: [&[usize]; 2],
+    ) {
+        for_each_row(outer, strides, |from, to| {
+            let src = &src[from..from + row];
+            let dst = &mut dst[to..to + row];
+            let (Some(head), Some(tail)) = (src.first_chunk::<N>(), src.last_chunk::<N>()) else {
+                return;
+            };
+            if let Some(dst) = dst.first_chunk_mut::<N>() {
+                *dst = *head;
+            }
+            if let Some(dst) = dst.last_chunk_mut::<N>() {
+                *dst = *tail;
+            }
+        });
+    }
+    match row {
+        1 => copy_short_rows::<1>(src, dst, row, outer, strides),
+        2..=3 => copy_short_rows::<2>(src, dst, row, outer, strides),
+        4..=7 => copy_short_rows::<4>(src, dst, row, outer, strides),
+        8..=15 => copy_short_rows::<8>(src, dst, row, outer, strides),
+        16..=31 => copy_short_rows::<16>(src, dst, row, outer, strides),
+        32..=64 => copy_short_rows::<32>(src, dst, row, outer, strides),
+        _ => for_each_row(outer, strides, |from, to| {
+            dst[to..to + row].copy_from_slice(&src[from..from + row]);
+        }),
+    }
+    Ok(())
+}
+
+/// Fill a box of items with zeros.
+fn zero_box(
+    dst: Strided<'_, &mut [u8]>,
+    extents: &[usize],
+    typesize: usize,
+) -> Result<(), &'static str> {
+    if extents.contains(&0) {
+        return Ok(());
+    }
+    let span = box_span(extents, dst.strides, typesize);
+    let end = span.and_then(|span| dst.start.checked_add(span));
+    let data = end.and_then(|end| dst.data.get_mut(dst.start..end));
+    let data = data.ok_or("B2ND destination too small")?;
+    let mut row = typesize;
+    let mut outer = extents;
+    while let Some((&extent, rest)) = outer.split_last() {
+        if extent != 1 && dst.strides[rest.len()] != row {
+            break;
+        }
+        row *= extent;
+        outer = rest;
+    }
+    for_each_row(outer, [dst.strides; 2], |at, _| data[at..at + row].fill(0));
     Ok(())
 }
 
@@ -5887,14 +6099,27 @@ fn copy_chunk_region_to_dense(
     dst_start: &[usize],
     dst_strides: &[usize],
 ) -> Result<(), &'static str> {
-    for_each_chunk_run(
+    for_each_block_box(
         meta,
         layout,
         local_start,
         extents,
         dst_start,
         dst_strides,
-        |src, dst, len| copy_run(chunk.get(src..src + len)?, 0, out, dst, len),
+        |src, block_strides, dst, extents| {
+            let span = box_span(extents, block_strides, layout.typesize);
+            let src = Strided {
+                data: chunk.get(src..src + span.ok_or("B2ND copy overflow")?)?,
+                start: 0,
+                strides: block_strides,
+            };
+            let dst = Strided {
+                data: &mut *out,
+                start: dst,
+                strides: dst_strides,
+            };
+            copy_box(src, dst, extents, layout.typesize)
+        },
     )
 }
 
@@ -5911,15 +6136,100 @@ fn copy_dense_region_to_chunk(
     local_start: &[usize],
     extents: &[usize],
 ) -> Result<(), &'static str> {
-    for_each_chunk_run(
+    for_each_block_box(
         meta,
         layout,
         local_start,
         extents,
         src_start,
         src_strides,
-        |dst, src, len| copy_run(data, src, chunk, dst, len),
+        |dst, block_strides, src, extents| {
+            let src = Strided {
+                data,
+                start: src,
+                strides: src_strides,
+            };
+            let dst = Strided {
+                data: &mut *chunk,
+                start: dst,
+                strides: block_strides,
+            };
+            copy_box(src, dst, extents, layout.typesize)
+        },
     )
+}
+
+/// Visit the chunk-local item region `local_start..local_start + extents` block by block.
+/// The region starts at `dense_start` in a dense buffer. `visit` gets the byte offset in
+/// the chunk of the first item in the block, the strides in the block, the byte offset
+/// of the item in the dense buffer, and the extents of the part in the block.
+fn for_each_block_box(
+    meta: &B2ndMeta,
+    layout: &B2ndLayout,
+    local_start: &[usize],
+    extents: &[usize],
+    dense_start: &[usize],
+    dense_strides: &[usize],
+    mut visit: impl FnMut(usize, &[usize], usize, &[usize]) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let ndim = extents.len();
+    if ndim > B2ND_MAX_DIM {
+        return Err("Invalid B2ND ndim");
+    }
+    if extents.contains(&0) {
+        return Ok(());
+    }
+    let mut block_strides = [0usize; B2ND_MAX_DIM];
+    let mut stride = layout.typesize;
+    for (out, &dim) in block_strides[..ndim].iter_mut().zip(&meta.blockshape).rev() {
+        *out = stride;
+        stride *= dim as usize;
+    }
+    let block_nbytes = stride;
+    let mut first_block = [0usize; B2ND_MAX_DIM];
+    let mut block_counts = [0usize; B2ND_MAX_DIM];
+    for dim in 0..ndim {
+        let stop = local_start[dim].checked_add(extents[dim]);
+        let stop = stop.filter(|&stop| stop <= layout.extchunkshape[dim] as usize);
+        let stop = stop.ok_or("B2ND chunk index out of range")?;
+        let block = meta.blockshape[dim] as usize;
+        first_block[dim] = local_start[dim] / block;
+        block_counts[dim] = (stop - 1) / block + 1 - first_block[dim];
+    }
+
+    let mut idx = [0usize; B2ND_MAX_DIM];
+    let mut dense_offsets = [0usize; B2ND_MAX_DIM];
+    let mut box_extents = [0usize; B2ND_MAX_DIM];
+    loop {
+        // The whole chunk fits in memory, so offsets inside it do not overflow.
+        let mut nblock = 0;
+        let mut inblock = 0;
+        for dim in 0..ndim {
+            let block = meta.blockshape[dim] as usize;
+            let nth = first_block[dim] + idx[dim];
+            nblock = nblock * layout.blocks_in_chunk[dim] + nth;
+            let start = local_start[dim].max(nth * block);
+            let stop = (local_start[dim] + extents[dim]).min((nth + 1) * block);
+            inblock += (start - nth * block) * block_strides[dim];
+            dense_offsets[dim] = start - local_start[dim];
+            box_extents[dim] = stop - start;
+        }
+        let dense = dense_offset(dense_start, &dense_offsets[..ndim], dense_strides)?;
+        visit(
+            nblock * block_nbytes + inblock,
+            &block_strides[..ndim],
+            dense,
+            &box_extents[..ndim],
+        )?;
+        let Some(dim) = (0..ndim)
+            .rev()
+            .find(|&dim| idx[dim] + 1 < block_counts[dim])
+        else {
+            return Ok(());
+        };
+        idx[dim] += 1;
+        idx[dim + 1..].fill(0);
+    }
 }
 
 fn copy_run(
@@ -9731,11 +10041,8 @@ mod tests {
             DParams::default(),
             too_many_metalayers.clone(),
         );
-        assert_eq!(too_many_ctx_rc, BLOSC2_ERROR_SUCCESS);
-        assert_eq!(
-            b2nd_zeros_ctx_c(&too_many_ctx.unwrap()).0,
-            BLOSC2_ERROR_INVALID_PARAM
-        );
+        assert_eq!(too_many_ctx_rc, BLOSC2_ERROR_INVALID_PARAM);
+        assert!(too_many_ctx.is_none());
         let (too_many_parts_rc, too_many_parts) = b2nd_create_ctx_parts_c(
             vec![2, 3],
             vec![2, 3],
@@ -9746,11 +10053,8 @@ mod tests {
             DParams::default(),
             too_many_metalayers,
         );
-        assert_eq!(too_many_parts_rc, BLOSC2_ERROR_SUCCESS);
-        assert_eq!(
-            b2nd_zeros_ctx_c(&too_many_parts.unwrap()).0,
-            BLOSC2_ERROR_INVALID_PARAM
-        );
+        assert_eq!(too_many_parts_rc, BLOSC2_ERROR_INVALID_PARAM);
+        assert!(too_many_parts.is_none());
         assert_eq!(b2nd_free_ctx_c(Some(ctx.clone())), BLOSC2_ERROR_SUCCESS);
 
         let mut zfp_cparams = CParams {
@@ -10704,21 +11008,10 @@ mod tests {
             b2nd_delete_c(&mut one_d, 0, -1, 1),
             BLOSC2_ERROR_INVALID_PARAM
         );
-        let mut grow_by_delete = b2nd_from_cbuffer(
-            B2ndMeta::new(vec![4], vec![2], vec![1], "|u1", 0).unwrap(),
-            &[1, 2, 3, 4],
-            cparams.clone(),
-            DParams::default(),
-        )
-        .unwrap();
+        // C-Blosc2 made the array larger before 3.4.2.
         assert_eq!(
-            b2nd_delete_c(&mut grow_by_delete, 0, 6, -2),
-            BLOSC2_ERROR_SUCCESS
-        );
-        assert_eq!(grow_by_delete.shape(), &[6]);
-        assert_eq!(
-            b2nd_to_cbuffer_vec(&grow_by_delete).unwrap(),
-            vec![1, 2, 3, 4, 0, 0]
+            b2nd_delete_c(&mut one_d, 0, 6, -2),
+            BLOSC2_ERROR_INVALID_PARAM
         );
         assert_eq!(
             b2nd_resize_c(&mut one_d, vec![4], None),

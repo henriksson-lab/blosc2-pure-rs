@@ -187,6 +187,19 @@ impl ChunkReader<'_> {
         Ok(())
     }
 
+    /// Whether a chunk of `nbytes` is known to have only zeros without unpacking it.
+    pub(crate) fn is_zero(&self, idx: usize, nbytes: usize) -> Result<bool, &'static str> {
+        let header = ChunkHeader::read(self.chunks.chunk(idx)?)?;
+        Ok(self.dparams.postfilter.is_none()
+            && header.nbytes as usize == nbytes
+            && header.is_extended()
+            && !header.vl_blocks()
+            && matches!(
+                header.special_type(),
+                BLOSC2_SPECIAL_ZERO | BLOSC2_SPECIAL_UNINIT
+            ))
+    }
+
     pub(crate) fn read(&mut self, idx: usize) -> Result<Vec<u8>, &'static str> {
         self.prepare(idx)?;
         compress::decompress_chunk_with_dparams(self.chunks.chunk(idx)?, &self.dparams)
