@@ -1,7 +1,7 @@
-# Files between versions
+# Compatibility
 
 What to know when files go between this version, the version before the migration (commit `372328d`, 2026-12-27) and
-C-Blosc2. "Current C" is commit `9f8723d1` (2026-12-21). Only known problems are listed.
+C-Blosc2, and what changes for programs that use this crate: [bytes](#changed-bytes), [behaviour](#changed-behaviour), [API](#changes-of-the-api). "Current C" is commit `9f8723d1` (2026-12-21). Only known problems are listed.
 
 ## In short
 
@@ -9,6 +9,8 @@ C-Blosc2. "Current C" is commit `9f8723d1` (2026-12-21). Only known problems are
 - **Files with DELTA** written here are read correctly by this version, `372328d` and current C. **C 3.1.5 and older can
   return wrong data without an error.** The faults are in C; its history says they are gone from C 3.4.1 on.
 - **C 3.1.5 and older also write damaged files** if DELTA is one of three or more filters. No version can repair them.
+- **Files with the Blizz codec** need this version or C 3.10.
+- Apart from these cases, older versions can read what this version writes, although the bytes are often different.
 
 If C before 3.4.1 has to read your files, do not use DELTA.
 
@@ -71,5 +73,88 @@ reader.
 - **LZ4 below level 9**: the bytes differ from those of `372328d` and have the size that C 3.1.5 gives, at most 1.4% larger
   than before. All versions read them.
 
+## Changed bytes
+
+The same data and parameters can give other compressed bytes than with `372328d`. Do not compare compressed files or their
+checksums between versions; compare the data.
+
+| What | Change | Commit |
+|---|---|---|
+| BloscLZ | encoder of version 2.7.2 instead of 2.5.3 | `f58dee6` |
+| LZ4, level 1 to 8 | the level sets the speed again: faster, larger | `0009557` |
+| LZ4 and LZ4HC with a dictionary | 4 bytes of the dictionary; it was damaged slightly before, as in C before 3.5.0 | `8aa72de` |
+| Automatic block size | smaller blocks for BloscLZ and LZ4 with several threads. **The bytes now depend on `nthreads`**, as in C | `5c9c2c4` |
+| Items above 255 bytes | other block sizes, as the header stores such items as single bytes | `5c9c2c4` |
+| DELTA as the last filter, data that do not compress | stored with filters | `05483df` |
+| Chunks for C-Blosc 1.x (`BLOSC_BLOSC1_COMPAT`) | written new. The old ones had the version of Blosc2, and could have contents that Blosc1 cannot read | `ac0020b` |
+| Contiguous frames that were edited | can have unused space between chunks, and a list of it before the trailer. C ignores both | `23b65b4`, `b537567` |
+| Sparse frames that were edited | other numbers of chunk files | `625e2a4`, `cb32e20` |
+
+To get the same block size for any number of threads, set `blocksize`.
+
+Versions since `680ccb7` use LZ4 1.11.1 instead of 1.10.0. That changes the bytes of LZ4, and of LZ4HC at level 10 and above. The format is the same.
+
+## Changed behaviour
+
+**Files**
+- A `Schunk` or `B2ndArray` opened from a file reads chunks when they are used. So a damaged chunk is an error when it is read, not when the file is opened.
+- It keeps a contiguous file open, and needs the file as long as it exists.
+- A contiguous file is changed in place. Before, most changes put a new file in its place, and hard links and programs that had the old one open kept the old data. Now they see the change.
+- Every change starts from what is in the file. Before, the last writer overwrote changes by others.
+- If a file was removed, changing it is an error. It is not made again.
+- `cbytes` and `frame_len` of a file include its unused space, as in C.
+- Changes of more than 48 MB of compressed chunks are done in parts, and are not atomic as a whole.
+- A frame of more than 64 MB is never written again as a whole. Changes that need this are errors.
+- `Schunk::cbytes` and `nbytes` only tell. Setting them has no effect on the file.
+
+**Environment variables**
+- New: `BLOSC_LOCKING`, `BLOSC_PREFETCH`.
+- `BLOSC_BLOSC1_COMPAT` also works together with `BLOSC_NOLOCK`.
+
+**Errors**
+- Array metadata that contradict the super-chunk are refused when the array is opened.
+- More wrong arguments are errors: a number of threads that is not valid (it changes nothing now), a negative number of items, chunks of
+  variable-length blocks that say they are stored raw, cells of NDCELL and NDMEAN beyond their limits.
+- Many error codes of the C-style functions are now those of C. A chunk number out of range is `BLOSC2_ERROR_INVALID_PARAM` everywhere.
+- After an error, the destination of a compression can have any content.
+
+**Other**
+- After `fork()`, the child gets new thread pools. Before, it could wait forever.
+- A prefilter is not used for VL-metalayers any more. It changed their content before.
+- Slices without items touch no chunks, and `b2nd_get_slice_nchunks` accepts a stop after the end, as in C.
+- `blosc2_schunk_get_slice_nchunks` stops at the last chunk. C counts on.
+
+### Different from C on purpose
+- **Without locking, a handle shows changes by others only after `refresh()` or its own next change.** C looks at the file before most reads. This holds for `chunk_range()`
+  and VL-metalayers too, and for VL-metalayers also with locking.
+- A kill during a change leaves the old or the new version. C can leave a damaged file.
+- `flush()` also works for sparse frames.
+- `b2nd_refresh` follows a new shape. If the chunk or block shape changed, it is an error.
+- Read-ahead threads read the data themselves, only when reads turn out to be slow. They also work on Windows and for sparse frames.
+- Errors that only closing a file would give are not seen. `flush()` finds them.
+
+What is missing is in the [README](../../README.md#current-limitations).
+
+## Changes of the API
+
+Compared with `372328d`. There is no compatibility layer.
+
+| Before | Now |
+|---|---|
+| field `Schunk::chunks` | `chunk(n)`, `chunks()`, `chunk_header(n)`. To change chunks, use the methods of `Schunk` |
+| `compressed_chunk_bytes(n)`, `compressed_chunk_bytes_owned(n)`, `compressed_chunk_view(n)` of `Schunk` | `chunk(n)`. It gives `ChunkBytes`, which can be used like `&[u8]` and shares the memory |
+| `blosc2_schunk_get_chunk_ref` | `blosc2_schunk_get_chunk`, which gives `ChunkBytes` |
+| `to_contiguous_frame()`, `chunk_offsets()`, `b2nd_to_cframe`, `blosc2_schunk_to_buffer_vec` | the same, but they return a `Result`, since reading a chunk can fail |
+| `blosc2_schunk_get_slice_nchunks`, `blosc2_get_slice_nchunks`, `b2nd_get_slice_nchunks` | the same, with an `i64` as the first value |
+| `append_`, `insert_` and `replace_compressed_chunk_owned(Vec<u8>)` | also take `ChunkBytes`. A plain `vec.into()` as the argument no longer compiles |
+| `CParams` | new field `prefilter_full_write`. Use `..Default::default()` |
+| `BLOSC2_MAX_DIM` (8) | `B2ND_MAX_DIM` (16) |
+| `BLOSC_LAST_CODEC` was 6 | 7, because Blizz is codec 6 |
+| `schunk::frame::read_frame`, `write_frame`, `read_sframe_dir` and the like | gone; use `Schunk::open`, `to_file`, `open_lazy_frame` |
+
+The new functions are listed in the README under "What is new".
+
 ## Not tested
-C versions between 3.1.5 and current C were not run with these files. That 3.4.1 has all corrections is from the history of C.
+- Changing files on network file systems, and running on Windows and big-endian machines. The code for Windows was only compiled.
+- A power failure.
+- C versions between 3.1.5 and current C were not run with the files of the DELTA tests. That 3.4.1 has all corrections is from the history of C.
