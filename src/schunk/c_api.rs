@@ -298,7 +298,7 @@ pub fn blosc2_schunk_to_buffer(schunk: &Schunk) -> (i64, Option<Cow<'_, [u8]>>, 
     )
 }
 
-fn schunk_file_write_error_code(err: &std::io::Error) -> i32 {
+pub(super) fn schunk_file_write_error_code(err: &std::io::Error) -> i32 {
     match err.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
             BLOSC2_ERROR_FILE_OPEN

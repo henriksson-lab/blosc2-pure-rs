@@ -20,7 +20,7 @@ impl<'a> FrameParts<'a> {
 
     /// Find places for all chunks, one after another in the data section, or with IDs
     /// counted from zero in a sparse frame.
-    pub(super) fn layout(&self, is_sparse: bool) -> StoredFrame {
+    pub(in crate::schunk) fn layout(&self, is_sparse: bool) -> StoredFrame {
         let special_typesize = self.info.special_typesize();
         let mut data_cbytes = 0u64;
         let mut next_id = 0u64;

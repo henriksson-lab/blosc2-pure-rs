@@ -816,6 +816,11 @@ pub fn b2nd_from_cframe_c(frame: &[u8], cframe_len: i64, copy: bool) -> (i32, Op
     }
 }
 
+/// C-style form of [`B2ndArray::flush`].
+pub fn b2nd_flush(array: &B2ndArray) -> i32 {
+    crate::schunk::blosc2_schunk_flush(&array.schunk)
+}
+
 /// C-name alias for [`B2ndArray::to_contiguous_frame`].
 pub fn b2nd_to_cframe(array: &B2ndArray) -> Vec<u8> {
     array.to_contiguous_frame()
@@ -2986,6 +2991,11 @@ impl B2ndArray {
     pub fn open_frame_at(path: impl AsRef<Path>, offset: u64) -> Result<Self, String> {
         let path = normalized_path(path.as_ref());
         Self::from_schunk(Schunk::open_frame_at(path.as_ref(), offset)?).map_err(str::to_string)
+    }
+
+    /// Wait until the array is on the disk, see [`Schunk::flush`].
+    pub fn flush(&self) -> std::io::Result<()> {
+        self.schunk.flush()
     }
 
     /// Serialize the array as a contiguous in-memory frame.
