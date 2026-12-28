@@ -209,6 +209,7 @@ fn compressor_code_to_name(code: u8) -> Option<&'static str> {
         BLOSC_LZ4HC => Some("lz4hc"),
         BLOSC_ZLIB => Some("zlib"),
         BLOSC_ZSTD => Some("zstd"),
+        BLOSC_BLIZZ => Some("blizz"),
         _ => None,
     }
 }
@@ -243,6 +244,7 @@ pub fn blosc2_compname_to_compcode(name: &str) -> Option<u8> {
         "lz4hc" => Some(BLOSC_LZ4HC),
         "zlib" => Some(BLOSC_ZLIB),
         "zstd" => Some(BLOSC_ZSTD),
+        "blizz" => Some(BLOSC_BLIZZ),
         _ => codecs::registered_codec_code(name),
     }
 }
@@ -256,7 +258,7 @@ pub fn blosc2_compname_to_compcode_c(name: &str) -> i32 {
 
 /// Return the built-in compressor names in C-Blosc2 comma-separated list order.
 pub fn blosc2_list_compressors() -> &'static str {
-    "blosclz,lz4,lz4hc,zlib,zstd"
+    "blosclz,lz4,lz4hc,zlib,zstd,blizz"
 }
 
 fn compformat_to_complib_name(compformat: u8) -> Option<&'static str> {
@@ -265,6 +267,7 @@ fn compformat_to_complib_name(compformat: u8) -> Option<&'static str> {
         BLOSC_LZ4_FORMAT => Some("LZ4"),
         BLOSC_ZLIB_FORMAT => Some("Zlib"),
         BLOSC_ZSTD_FORMAT => Some("Zstd"),
+        BLOSC_BLIZZ_FORMAT => Some(BLOSC_BLIZZ_LIBNAME),
         _ => codecs::registered_codec_name_by_complib(compformat),
     }
 }
@@ -295,17 +298,62 @@ fn unsupported_global_filter_error(filter: u8) -> Option<&'static str> {
 }
 
 fn supported_core_or_static_codec(compcode: u8) -> bool {
-    matches!(
-        compcode,
-        BLOSC_BLOSCLZ | BLOSC_LZ4 | BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD
-    ) || codecs::is_static_global_codec_enabled(compcode)
+    core_builtin_codec(compcode) || codecs::is_static_global_codec_enabled(compcode)
 }
 
 fn core_builtin_codec(compcode: u8) -> bool {
     matches!(
         compcode,
-        BLOSC_BLOSCLZ | BLOSC_LZ4 | BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD
+        BLOSC_BLOSCLZ | BLOSC_LZ4 | BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD | BLOSC_BLIZZ
     )
+}
+
+/// Returned for parameters that Blizz cannot use.
+const BLIZZ_PARAMS_ERROR: &str =
+    "Blizz needs zero codec metadata, no filters, no prefilter and no split blocks";
+
+/// Check the restrictions of Blizz, for any codec.
+fn check_blizz_cparams(cparams: &CParams) -> Result<(), &'static str> {
+    let typesize = normalized_typesize(cparams.typesize) as usize;
+    if cparams.compcode == BLOSC_BLIZZ
+        && (cparams.compcode_meta != 0
+            || cparams.prefilter.is_some()
+            || !filters_effectively_noop(&cparams.filters, &cparams.filters_meta, typesize)
+            || cparams.splitmode == BLOSC_ALWAYS_SPLIT)
+    {
+        return Err(BLIZZ_PARAMS_ERROR);
+    }
+    Ok(())
+}
+
+/// Check the parts of a chunk header that are special for Blizz, for any codec.
+fn check_blizz_header(header: &ChunkHeader) -> Result<(), &'static str> {
+    if header.compformat() != BLOSC_BLIZZ_FORMAT {
+        return Ok(());
+    }
+    if header.versionlz != BLOSC_BLIZZ_VERSION_FORMAT {
+        return Err("Unsupported Blizz format version");
+    }
+    if !header.is_extended() {
+        return Err("Invalid chunk: Blizz needs the extended header");
+    }
+    if header.special_type() != BLOSC2_NO_SPECIAL || header.memcpyed() {
+        return Ok(());
+    }
+    // Like C, let filters pass that decoding skips.
+    let typesize = usize::from(header.typesize);
+    let filters_are_noop =
+        header
+            .filters
+            .iter()
+            .zip(&header.filters_meta)
+            .all(|(&filter, &meta)| {
+                filter == BLOSC_TRUNC_PREC || filter_is_noop(filter, meta, typesize)
+            });
+    if !filters_are_noop || header.compcode_meta != 0 || !header.dont_split() {
+        return Err(BLIZZ_PARAMS_ERROR);
+    }
+    Ok(())
 }
 
 fn unsupported_global_filter_for_cparams(filter: u8, cparams: &CParams) -> Option<&'static str> {
@@ -328,6 +376,11 @@ pub fn blosc2_get_complib_info(compname: &str) -> Option<(u8, &'static str, &'st
         "lz4" | "lz4hc" => (BLOSC_LZ4_FORMAT, "LZ4", "1.10.0"),
         "zlib" => (BLOSC_ZLIB_FORMAT, "Zlib", "2.0.7"),
         "zstd" => (BLOSC_ZSTD_FORMAT, "Zstd", "1.5.7"),
+        "blizz" => (
+            BLOSC_BLIZZ_FORMAT,
+            BLOSC_BLIZZ_LIBNAME,
+            BLIZZ_VERSION_STRING,
+        ),
         _ => return codecs::registered_codec_complib_info(compname),
     };
     Some((code, name, version))
@@ -336,7 +389,8 @@ pub fn blosc2_get_complib_info(compname: &str) -> Option<(u8, &'static str, &'st
 /// Set the process-wide default codec used by `blosc1_compress` by name.
 /// Returns the selected codec code, or an error if the name is unknown.
 ///
-/// Recognized names: `blosclz`, `lz4`, `lz4hc`, `zlib`, `zstd`.
+/// Recognized names: `blosclz`, `lz4`, `lz4hc`, `zlib`, `zstd`, `blizz`. Blizz needs
+/// `BLOSC_NOSHUFFLE`.
 pub fn blosc1_set_compressor(name: &str) -> Result<u8, &'static str> {
     let Some(code) = blosc2_compname_to_compcode(name) else {
         GLOBAL_COMPRESSOR.store(-1, Ordering::Relaxed);
@@ -1836,7 +1890,10 @@ pub(crate) fn compute_blocksize(cparams: &CParams, nbytes: i32) -> i32 {
 
     let mut blocksize = nbytes;
 
-    if nbytes >= L1_CACHE as i32 {
+    let is_blizz = cparams.compcode == BLOSC_BLIZZ && clevel > 0;
+    if is_blizz {
+        blocksize = 128 * 1024;
+    } else if nbytes >= L1_CACHE as i32 {
         blocksize = L1_CACHE as i32;
 
         if is_hcr(cparams.compcode) {
@@ -1875,6 +1932,13 @@ pub(crate) fn compute_blocksize(cparams: &CParams, nbytes: i32) -> i32 {
         if blocksize < 32 * 1024 {
             blocksize = 32 * 1024;
         }
+    }
+
+    if is_blizz {
+        // Threads take whole blocks, so give each of them one if the blocks stay large enough.
+        let threads = i32::from(cparams.nthreads.max(1));
+        let target_blocks = 1 << threads.ilog2();
+        blocksize = blocksize.min((nbytes / target_blocks).max(32 * 1024));
     }
 
     if blocksize > nbytes {
@@ -1957,6 +2021,7 @@ pub(crate) fn validate_cparams(cparams: &CParams, nbytes: usize) -> Result<(), &
     {
         return Err("Unsupported codec");
     }
+    check_blizz_cparams(cparams)?;
     if cparams.use_dict && !codecs::codec_supports_dict(cparams.compcode) {
         return Err("Dictionary compression is only supported for Zstd, LZ4, and LZ4HC");
     }
@@ -2009,6 +2074,7 @@ fn validate_header(header: &ChunkHeader, chunk_len: usize) -> Result<(), &'stati
     if header.vl_blocks() && header.special_type() != BLOSC2_NO_SPECIAL {
         return Err("VL-block chunks cannot use special values");
     }
+    check_blizz_header(header)?;
     if header.special_type() == BLOSC2_NO_SPECIAL && !header.memcpyed() {
         if !matches!(
             header.compformat(),
@@ -2016,6 +2082,7 @@ fn validate_header(header: &ChunkHeader, chunk_len: usize) -> Result<(), &'stati
                 | BLOSC_LZ4_FORMAT
                 | BLOSC_ZLIB_FORMAT
                 | BLOSC_ZSTD_FORMAT
+                | BLOSC_BLIZZ_FORMAT
                 | BLOSC_UDCODEC_FORMAT
         ) {
             return Err("Unsupported codec format");
@@ -2059,10 +2126,8 @@ fn validate_header(header: &ChunkHeader, chunk_len: usize) -> Result<(), &'stati
     }
     if header.special_type() == BLOSC2_NO_SPECIAL
         && !header.memcpyed()
-        && !matches!(
-            header.compcode(),
-            BLOSC_BLOSCLZ | BLOSC_LZ4 | BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD | BLOSC_CODEC_NDLZ
-        )
+        && !core_builtin_codec(header.compcode())
+        && header.compcode() != BLOSC_CODEC_NDLZ
         && !codecs::is_registered_codec(header.compcode())
     {
         return Err("Unsupported codec");
@@ -2784,6 +2849,7 @@ fn validate_special_cparams(cparams: &CParams, nbytes: usize) -> Result<(), &'st
     if cparams.nthreads < 1 {
         return Err("Invalid thread count");
     }
+    check_blizz_cparams(cparams)?;
     validate_cctx_create_filters(cparams)?;
     Ok(())
 }
@@ -3971,6 +4037,18 @@ fn compress_pre_filtered_block_with_scratch(
                 &mut result[payload_pos..payload_pos + max_out],
                 dict,
             ),
+            None if cparams.compcode == BLOSC_BLIZZ => {
+                // With less room Blizz may choose another encoding, as in C.
+                let room = output_limit.map_or(max_out, |limit| {
+                    limit.saturating_sub(payload_pos).min(max_out)
+                });
+                codecs::blizz::compress(
+                    cparams.clevel,
+                    typesize,
+                    stream_data,
+                    &mut result[payload_pos..payload_pos + room],
+                )
+            }
             None if core_builtin_codec(cparams.compcode) => codecs::compress_block(
                 cparams.compcode,
                 cparams.clevel,
@@ -4406,8 +4484,10 @@ fn compress_chunk_impl(
     let typesize = cparams.typesize as usize;
     let nblocks = (nbytes as usize).div_ceil(blocksize);
     // Less than one item gives blocks of one byte, whose block table alone is larger than the data.
+    // Blizz gets the limit of the callers in C, because its output depends on that.
+    let is_blizz = cparams.compcode == BLOSC_BLIZZ;
     let output_limit = output_limit.or_else(|| {
-        (less_than_an_item || has_many_tiny_blocks(blocksize, nblocks))
+        (less_than_an_item || is_blizz || has_many_tiny_blocks(blocksize, nblocks))
             .then(|| BLOSC_EXTENDED_HEADER_LENGTH + src.len())
     });
 
@@ -4897,7 +4977,8 @@ fn compress_chunk_impl(
         });
     }
 
-    let should_memcpy_oversized_chunk = output_limit.is_some()
+    // C keeps a Blizz chunk of any size that fits.
+    let should_memcpy_oversized_chunk = (output_limit.is_some() && !is_blizz)
         || (any_literal_stream && codecs::is_known_zfp_codec(cparams.compcode));
     if !all_zero_runs
         && ((should_memcpy_oversized_chunk && output_pos >= memcpyed_len)
@@ -5087,7 +5168,12 @@ fn compress_filtered_vl_block(
     block_idx: i32,
     dict: Option<codecs::CodecDict<'_>>,
 ) -> Result<Vec<u8>, &'static str> {
-    let max_out = filtered.len() + (filtered.len() / 255) + 32;
+    let max_out = if cparams.compcode == BLOSC_BLIZZ {
+        // The room has an influence on what Blizz tries, so give it as much as C does.
+        filtered.len()
+    } else {
+        filtered.len() + (filtered.len() / 255) + 32
+    };
     let mut compressed = vec![0u8; max_out];
     let cbytes = match dict {
         Some(dict) => codecs::compress_block_with_chunk_dict(
@@ -7227,6 +7313,9 @@ fn blosc1_compress_i32_prepared(
             result => result,
         };
     }
+    if cparams.compcode == BLOSC_BLIZZ {
+        return Err("Unsupported Blosc1 compressor code");
+    }
     let compat_headroom = BLOSC_EXTENDED_HEADER_LENGTH - BLOSC_MIN_HEADER_LENGTH;
     let compression_limit = Some(
         dest.len()
@@ -7285,6 +7374,7 @@ pub fn blosc2_error_code(err: &str) -> i32 {
         "Unsupported codec" | "Unsupported Blosc1 compressor code" => BLOSC2_ERROR_CODEC_SUPPORT,
         "Codec compression failed"
         | "Codec decompression failed"
+        | BLIZZ_PARAMS_ERROR
         | "Dictionary compression is only supported for Zstd, LZ4, and LZ4HC" => {
             BLOSC2_ERROR_CODEC_PARAM
         }
@@ -10064,7 +10154,10 @@ pub(crate) mod tests {
             blosc2_compname_to_compcode("openzl"),
             Some(BLOSC_CODEC_OPENZL)
         );
-        assert_eq!(blosc2_list_compressors(), "blosclz,lz4,lz4hc,zlib,zstd");
+        assert_eq!(
+            blosc2_list_compressors(),
+            "blosclz,lz4,lz4hc,zlib,zstd,blizz"
+        );
         assert_eq!(
             blosc2_get_complib_info("lz4hc"),
             Some((BLOSC_LZ4_FORMAT, "LZ4", "1.10.0"))
