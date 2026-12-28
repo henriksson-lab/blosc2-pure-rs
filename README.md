@@ -29,7 +29,7 @@ Blosc2 is a block-oriented compressor optimized for binary data such as numerica
 
 ## Features
 
-- **5 high-level codecs**: BloscLZ (ported from C), LZ4, LZ4HC, Zlib, Zstd — all pure Rust
+- **6 high-level codecs**: BloscLZ and Blizz (ported from C), LZ4, LZ4HC, Zlib, Zstd — all pure Rust
 - **4 high-level filters**: Shuffle, Bitshuffle, Delta, Truncated Precision
 - **Plugin codec/filter IDs**: Lower-level constants and registration APIs support NDLZ, ZFP, BYTEDELTA, INT_TRUNC, NDCELL, and NDMEAN paths.
 - **Frame format**: Compatible with C-Blosc2 `.b2frame` files (read and write)
@@ -112,7 +112,7 @@ blosc2 compress input.bin dict.b2frame -c zstd --use-dict
 ```
 
 Options:
-- `-c, --codec`: Compression codec (`blosclz`, `lz4`, `lz4hc`, `zlib`, `zstd`). Default: `blosclz`
+- `-c, --codec`: Compression codec (`blosclz`, `lz4`, `lz4hc`, `zlib`, `zstd`, `blizz`). Default: `blosclz`
 - `-l, --clevel`: Compression level (0-9). Default: `9`
 - `-t, --typesize`: Element type size in bytes. Default: `1`
 - `-b, --blocksize`: Explicit block size in bytes (`0` = automatic). Default: `0`

@@ -59,9 +59,10 @@ enum Commands {
         /// Number of threads
         #[arg(short, long, default_value_t = 4, value_parser = clap::value_parser!(i16).range(1..))]
         nthreads: i16,
-        /// Filter to apply (nofilter, shuffle, bitshuffle, delta, truncprec)
-        #[arg(short, long, default_value = "shuffle")]
-        filter: String,
+        /// Filter to apply (nofilter, shuffle, bitshuffle, delta, truncprec); blizz takes none
+        /// [default: shuffle, or nofilter for blizz]
+        #[arg(short, long)]
+        filter: Option<String>,
         /// Filter metadata byte; for truncprec this is the precision in bits
         #[arg(long, default_value_t = 0)]
         filter_meta: u8,
@@ -1073,6 +1074,7 @@ fn parse_codec(s: &str) -> Option<u8> {
         "lz4hc" => Some(BLOSC_LZ4HC as u8),
         "zlib" => Some(BLOSC_ZLIB as u8),
         "zstd" => Some(BLOSC_ZSTD as u8),
+        "blizz" => Some(BLOSC_BLIZZ as u8),
         _ => None,
     }
 }
@@ -1151,11 +1153,17 @@ fn main() {
         } => {
             let codec = parse_codec(codec).unwrap_or_else(|| {
                 eprintln!(
-                    "Unknown codec '{}'. Available: blosclz, lz4, lz4hc, zlib, zstd",
+                    "Unknown codec '{}'. Available: blosclz, lz4, lz4hc, zlib, zstd, blizz",
                     codec
                 );
                 std::process::exit(1);
             });
+            let default_filter = if codec == BLOSC_BLIZZ {
+                "nofilter"
+            } else {
+                "shuffle"
+            };
+            let filter = filter.as_deref().unwrap_or(default_filter);
             let filter = parse_filter(filter).unwrap_or_else(|| {
                 eprintln!(
                     "Unknown filter '{}'. Available: nofilter, shuffle, bitshuffle, delta, truncprec",
