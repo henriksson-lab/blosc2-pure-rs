@@ -273,10 +273,21 @@ impl FrameInfo<'_> {
 /// Where the chunks of one version of a frame are: positions in the data section of a
 /// contiguous frame, or IDs of chunk files. Special chunks are encoded in it, see
 /// [`frame::special_type_from_offset`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Index {
     pub(super) offsets: Vec<u64>,
+    /// Something of the store that keeps the bytes of this version in the file for as
+    /// long as an index of it exists.
+    pub(super) pin: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
+
+impl PartialEq for Index {
+    fn eq(&self, other: &Self) -> bool {
+        self.offsets == other.offsets
+    }
+}
+
+impl Eq for Index {}
 
 /// One change of a stored frame.
 pub(super) struct Change<'a> {
@@ -296,6 +307,11 @@ pub(super) enum StoreError {
     Changed,
     /// Other data follow the frame, and its free space is not enough.
     NoRoom,
+    /// The change needs a whole new frame, and the store does not write one of this size
+    /// by itself.
+    NotInPlace(&'static str),
+    /// The change is done and has this index, but the disk did not confirm it.
+    NotSynced(std::io::Error, Index),
     Io(std::io::Error),
 }
 
@@ -320,7 +336,8 @@ pub(super) trait Store: Send + Sync {
     /// Header of a chunk, without reading the rest of it.
     fn read_header(&self, index: &Index, idx: usize) -> Result<ChunkHeader, String>;
 
-    /// Make a change, and return the new index. After an error the frame is as it was.
+    /// Make a change, and return the new index. After an error the frame is as it was,
+    /// except for [`StoreError::NotSynced`].
     fn commit(&self, old: &Index, change: &Change<'_>) -> Result<Index, StoreError>;
 
     /// Size of the data section, free space included. C calls this `cbytes`.
