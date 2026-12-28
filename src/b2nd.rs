@@ -1514,8 +1514,15 @@ fn checked_chunk_nbytes(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, &'sta
     if chunk_nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
         return Err("B2ND chunk too large");
     }
-    if schunk.nchunks() > 0 && schunk.chunksize != 0 && schunk.chunksize != chunk_nbytes {
-        return Err("B2ND chunk size does not match metadata");
+    if schunk.nchunks() > 0 {
+        let stored = match schunk.chunksize {
+            // Chunks of any size, so look at one.
+            0 => compress::chunk_sizes(schunk.chunk_snapshot(Some(0))?.chunk(0)?)?.0,
+            chunksize => chunksize,
+        };
+        if stored != chunk_nbytes {
+            return Err("B2ND chunk size does not match metadata");
+        }
     }
     Ok(chunk_nbytes)
 }
@@ -1606,7 +1613,7 @@ pub fn b2nd_get_sparse_cbuffer(
         (Ok(buffersize), Some(needed)) if needed <= buffersize && array.meta.ndim() > 0 => {}
         _ => return BLOSC2_ERROR_INVALID_PARAM,
     }
-    match array.select_sparse_into(coords, dest) {
+    match array.select_sparse_into(coords, || Ok(dest)) {
         Ok(()) => BLOSC2_ERROR_SUCCESS,
         Err(err) => b2nd_selection_error_code(err),
     }
@@ -3538,10 +3545,11 @@ impl B2ndArray {
         let out_len = product_i64(buffershape)?
             .checked_mul(typesize)
             .ok_or("B2ND slice too large")?;
+        // The typesize of a damaged frame can ask for far too much memory.
+        self.preflight_chunk_count()?;
         if slice.extents.iter().any(|&extent| extent == 0) {
             return zeroed_buffer(out_len);
         }
-        self.preflight_chunk_count()?;
         let mut out = zeroed_buffer(out_len)?;
         self.read_slice_chunks(&slice, buffershape, &mut out, typesize)?;
         Ok(out)
@@ -3643,13 +3651,22 @@ impl B2ndArray {
             .len()
             .checked_mul(b2nd_cparams_typesize(&self.schunk.cparams)?)
             .ok_or("B2ND selection too large")?;
-        let mut out = zeroed_buffer(nbytes)?;
-        self.select_sparse_into(coords, &mut out)?;
+        let mut out = Vec::new();
+        let buffer = &mut out;
+        self.select_sparse_into(coords, move || {
+            *buffer = zeroed_buffer(nbytes)?;
+            Ok(buffer)
+        })?;
         Ok(out)
     }
 
-    /// [`Self::select_sparse`] into `out`, which must have room for the items.
-    fn select_sparse_into(&self, coords: &[i64], out: &mut [u8]) -> Result<(), &'static str> {
+    /// [`Self::select_sparse`] into what `out` returns, which must have room for the
+    /// items. It is called after all checks, as damaged frames can have huge items.
+    fn select_sparse_into<'a>(
+        &self,
+        coords: &[i64],
+        out: impl FnOnce() -> Result<&'a mut [u8], &'static str>,
+    ) -> Result<(), &'static str> {
         if coords.is_empty() {
             return Ok(());
         }
@@ -3734,6 +3751,7 @@ impl B2ndArray {
         let out_len = product_i64(buffershape)?
             .checked_mul(typesize)
             .ok_or("B2ND selection too large")?;
+        self.preflight_chunk_count()?;
         let mut out = zeroed_buffer(out_len)?;
         if extents.iter().any(|&extent| extent == 0) {
             return Ok(out);

@@ -14,12 +14,19 @@ static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 static ZEROED: AtomicUsize = AtomicUsize::new(0);
 static COUNTERS: Mutex<()> = Mutex::new(());
 
+/// More than any test needs. A larger request fails, so that a missing check does not
+/// use up the memory of the machine.
+const LARGEST: usize = 1 << 30;
+
 struct Counting;
 
-// SAFETY: everything is passed on to the system allocator unchanged.
+// SAFETY: everything is passed on to the system allocator unchanged, or refused.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+        if layout.size() > LARGEST {
+            return std::ptr::null_mut();
+        }
         System.alloc(layout)
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
@@ -51,6 +58,95 @@ fn cparams(typesize: i32) -> CParams {
         typesize,
         ..Default::default()
     }
+}
+
+/// A frame with 30 chunks of one 4-byte item, of which the header then claims `typesize`,
+/// and also `chunksize` if there is one.
+fn frame_with_typesize(typesize: i32, chunksize: Option<i32>) -> (Vec<u8>, Vec<u8>) {
+    let data: Vec<u8> = (0..30i32).flat_map(|i| (i * 77).to_le_bytes()).collect();
+    let meta = B2ndMeta::new(vec![30], vec![1], vec![1], "<i4", 0).unwrap();
+    let array = B2ndArray::from_dense_buffer(meta, &data, cparams(4), DParams::default()).unwrap();
+    let mut frame = array.to_contiguous_frame();
+    assert_eq!(frame[48..52], 4i32.to_be_bytes());
+    assert_eq!(frame[58..62], 4i32.to_be_bytes());
+    frame[48..52].copy_from_slice(&typesize.to_be_bytes());
+    if let Some(chunksize) = chunksize {
+        frame[58..62].copy_from_slice(&chunksize.to_be_bytes());
+        assert_eq!(frame[30..38], 120i64.to_be_bytes());
+        frame[30..38].copy_from_slice(&(30 * i64::from(chunksize).max(4)).to_be_bytes());
+    }
+    (frame, data)
+}
+
+/// The size of the output comes from the typesize, which is four bytes of the header.
+#[test]
+fn reads_with_a_damaged_typesize_do_not_allocate_their_output() {
+    let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    let all: Vec<i64> = (0..30).collect();
+    let selection = [all.clone()];
+    type Read<'a> = (
+        &'a str,
+        &'a dyn Fn(&B2ndArray) -> Result<Vec<u8>, &'static str>,
+    );
+    let reads: [Read<'_>; 8] = [
+        ("select_sparse", &|array| array.select_sparse(&all)),
+        ("select_orthogonal", &|array| {
+            array.select_orthogonal(&selection)
+        }),
+        ("padded orthogonal", &|array| {
+            array.orthogonal_selection_to_dense_buffer(&selection, &[30])
+        }),
+        ("to_dense_buffer", &|array| array.to_dense_buffer()),
+        ("get_slice", &|array| array.get_slice(&[0], &[30])),
+        ("slice", &|array| {
+            array.slice(&[0], &[30])?.to_dense_buffer()
+        }),
+        ("empty slice", &|array| {
+            array.slice_to_dense_buffer(&[3], &[3], &[30])
+        }),
+        ("empty orthogonal", &|array| {
+            array.orthogonal_selection_to_dense_buffer(&[vec![]], &[30])
+        }),
+    ];
+    let (frame, data) = frame_with_typesize(4, None);
+    let array = B2ndArray::from_contiguous_frame(&frame).unwrap();
+    for (name, read) in &reads[..6] {
+        assert_eq!(read(&array).unwrap(), data, "{name}");
+    }
+    for (name, read) in &reads[6..] {
+        assert_eq!(read(&array).unwrap(), [0; 120], "{name}");
+    }
+    let size = 0x1300_0001;
+    // With 0 the frame has chunks of any size. Other wrong sizes do not get past opening.
+    for chunksize in [None, Some(0)] {
+        let (frame, _) = frame_with_typesize(size, chunksize);
+        let array = B2ndArray::from_contiguous_frame(&frame).unwrap();
+        for (name, read) in &reads {
+            let (result, mb) = allocated_mb(|| read(&array));
+            assert!(result.is_err(), "{name}");
+            assert!(mb < 4, "{name}: {mb} MB");
+        }
+    }
+    let (frame, _) = frame_with_typesize(size, Some(size));
+    assert!(B2ndArray::from_contiguous_frame(&frame).is_err());
+}
+
+/// The output may well be much larger than the frame.
+#[test]
+fn large_selections_of_a_small_array_can_be_read() {
+    let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    let meta = B2ndMeta::new(vec![4, 1000], vec![2, 100], vec![1, 100], "|V64", 0).unwrap();
+    let array = B2ndArray::zeros(meta, cparams(64), DParams::default()).unwrap();
+    assert!(array.to_contiguous_frame().len() < 1000);
+    let len = 32 << 20;
+    let coords = vec![3999; len / 64];
+    assert_eq!(array.select_sparse(&coords).unwrap(), vec![0; len]);
+    let selection = [vec![1; len / 64 / 1000], (0..1000).collect()];
+    let expected = len / 64 / 1000 * 64_000;
+    assert_eq!(
+        array.select_orthogonal(&selection).unwrap(),
+        vec![0; expected]
+    );
 }
 
 const NCHUNKS: usize = 300;

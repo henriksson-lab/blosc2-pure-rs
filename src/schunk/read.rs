@@ -676,16 +676,17 @@ impl Schunk {
     }
 
     /// [`Self::get_sparse_items`] of an array, for which all chunks must have `chunk_nbytes`.
-    pub(crate) fn sparse_items_of_array(
+    /// The buffer comes from `out` once the chunks are known to be fine.
+    pub(crate) fn sparse_items_of_array<'a>(
         &self,
         coords: &[i64],
         chunk_nbytes: usize,
-        out: &mut [u8],
+        out: impl FnOnce() -> Result<&'a mut [u8], &'static str>,
     ) -> Result<(), &'static str> {
         let items = SparseItems::new(coords, self.cparams.typesize)?;
         let chunks = self.chunk_snapshot(None)?;
         let located = chunks.locate_items(&items, Some(chunk_nbytes))?;
-        self.read_sparse(&items, &located, &chunks.unmasked_reader(), out)
+        self.read_sparse(&items, &located, &chunks.unmasked_reader(), out()?)
     }
 
     /// Read `items` into `out`, which must have room for them.
