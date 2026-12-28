@@ -867,11 +867,12 @@ impl Version {
 ///   version. C moves chunks before it writes the header, so its changes can go unnoticed.
 #[derive(Debug)]
 pub struct Snapshot<S: Storage> {
+    /// Knows which versions are in use. This goes before the file is closed, as another file
+    /// can get the inode then.
+    pub(super) shared: Arc<Shared>,
     pub(super) store: Arc<S>,
     pub(super) base: u64,
     pub(super) version: Arc<Version>,
-    /// Knows which versions are in use.
-    pub(super) shared: Arc<Shared>,
 }
 
 impl<S: Storage> Clone for Snapshot<S> {

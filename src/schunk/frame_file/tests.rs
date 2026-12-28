@@ -629,3 +629,46 @@ fn tail_len(version: &Version) -> u64 {
     let start = (version.header.len() + version.trailer.len()) as u64 + version.cbytes;
     version.frame_len - start
 }
+
+/// A lazy handle does not keep its file open, so a new file can get the inode when that one
+/// is removed.
+#[test]
+fn a_file_with_the_inode_of_another_frame_in_use_is_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let mut lazy = Vec::new();
+    for round in 0..200 {
+        let old = dir.path().join("old");
+        let mut schunk = Schunk::new(cparams(), DParams::default());
+        schunk.append_buffer(&data(round, 1024)).unwrap();
+        schunk.to_file(old.to_str().unwrap()).unwrap();
+        lazy.push(Schunk::open_lazy_frame(&old).unwrap());
+
+        let mut new = Schunk::new(cparams(), DParams::default());
+        new.add_metalayer("meta", b"abc").unwrap();
+        new.to_file(path.to_str().unwrap()).unwrap();
+        let store = FrameStore::open(&path, 0, None).unwrap();
+        std::fs::remove_file(&old).unwrap();
+        let chunk = chunk(1000 + round, 1024);
+        let append = ChunkEdit::insert(0, [chunk.clone().into()]);
+        // Another length of the header puts a new file in place.
+        new.metalayers[0].content.push(1);
+        for (edit, len) in [(ChunkEdit::default(), 0), (append, 1)] {
+            let info = FrameInfo {
+                nchunks: len,
+                nbytes: 1024 * len as i64,
+                chunksize: 1024,
+                ..new.frame_info()
+            };
+            let change = Change {
+                edit: &edit,
+                info,
+                chunks: &Contents::default(),
+            };
+            let index = store.snapshot();
+            store.change(&index, &change, &edit_of(&change)).unwrap();
+        }
+        assert!(store.snapshot().read(0).unwrap()[..] == chunk[..]);
+        assert!(lazy.last().unwrap().decompress_chunk(0).is_err());
+    }
+}

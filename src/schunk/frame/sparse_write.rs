@@ -1047,7 +1047,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_sparse_frame_stays_in_place_when_old_one_cannot_be_removed() {
+    fn test_sparse_frame_in_a_read_only_directory_is_not_changed() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame");
@@ -1063,11 +1063,10 @@ mod tests {
             let mode = std::fs::Permissions::from_mode(0o755);
             std::fs::set_permissions(entry.unwrap().path(), mode).unwrap();
         }
-        assert_eq!(result, Ok(2));
-        assert_eq!(
-            chunks_on_disk(&path),
-            vec![mixed_data(4000), mixed_data(3000)]
-        );
+        assert_eq!(result.unwrap_err(), READ_ONLY);
+        assert_eq!(chunks_on_disk(&path), vec![mixed_data(4000)]);
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(names.len(), 1);
     }
 
     #[cfg(unix)]

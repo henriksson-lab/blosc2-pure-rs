@@ -1542,8 +1542,18 @@ impl<S: Storage> FrameFile<S> {
         } else {
             // Somebody can have opened the new file already, and even changed it.
             let mut present = lock(&shared.state);
-            match &*present {
+            let is_there = version.presence_in(&*store, self.base);
+            let is_there = is_there.is_ok_and(|presence| presence != Presence::No);
+            match &mut *present {
                 Some(state) if state.version.is_same(&version) => state.version.clone(),
+                // This is about a removed file that had the inode before.
+                Some(state) if is_there => {
+                    let version = Arc::new(version);
+                    shared.go_on_from(&self.shared);
+                    shared.set_marks(vec![version.mark()]);
+                    state.replace(version.clone(), list);
+                    version
+                }
                 Some(_) => {
                     version.is_lost = true.into();
                     Arc::new(version)
