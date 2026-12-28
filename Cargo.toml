@@ -136,6 +136,10 @@ required-features = ["_ffi"]
 name = "lz4_byte_equal"
 required-features = ["_ffi"]
 
+[[test]]
+name = "blizz_equivalence"
+required-features = ["_ffi"]
+
 [profile.release]
 lto = true
 codegen-units = 1
