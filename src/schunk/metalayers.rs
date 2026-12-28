@@ -772,6 +772,9 @@ fn compress_vlmetalayer_content_with_cparams(
     cparams: &CParams,
 ) -> Result<Vec<u8>, &'static str> {
     let mut cparams = cparams.clone();
+    // That is for the data of chunks. Callers often pass the parameters of the schunk.
+    cparams.prefilter = None;
+    cparams.prefilter_full_write = false;
     // C cannot read zeros that are not a multiple of the typesize.
     if cparams.typesize > 0
         && !content.len().is_multiple_of(cparams.typesize as usize)
