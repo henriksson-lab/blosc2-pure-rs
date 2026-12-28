@@ -178,7 +178,7 @@ fn vlmetalayers_are_not_filtered() {
         check(&Schunk::from_contiguous_frame(&frame).unwrap());
         assert_eq!((PREFILTERED.get(), POSTFILTERED.get()), (0, 0));
 
-        check(&array.schunk.copy_schunk());
+        check(&array.schunk.copy_schunk().unwrap());
         let lossy = CParams {
             filters: [BLOSC_TRUNC_PREC, 0, 0, 0, 0, BLOSC_SHUFFLE],
             filters_meta: [8, 0, 0, 0, 0, 0],

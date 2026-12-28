@@ -1028,7 +1028,7 @@ mod tests {
         assert!(schunk.get_slice(7, 2).is_err());
         assert!(schunk.set_slice(7, b"zz").is_err());
 
-        let copied = schunk.copy_schunk();
+        let copied = schunk.copy_schunk().unwrap();
         schunk.update_chunk(0, b"1111").unwrap();
         assert_eq!(copied.decompress_all().unwrap(), b"BBxyzzcc");
         assert_eq!(schunk.decompress_all().unwrap(), b"1111zzcc");

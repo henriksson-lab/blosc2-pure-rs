@@ -34,6 +34,7 @@ pub mod frame;
 #[doc(hidden)]
 pub mod frame_file;
 mod frame_lock;
+mod index_file;
 mod lazy;
 mod locks;
 mod metalayers;
@@ -71,6 +72,7 @@ pub use self::follow::LockableSchunk;
 pub(crate) use self::frame_lock::sidecar_path;
 use self::frame_lock::wait_for_frame;
 pub use self::frame_lock::{FrameLock, FrameLockGuard, StdioParams};
+use self::index_file::*;
 use self::lazy::*;
 pub use self::lazy::{LazyChunkRef, LazySchunk, SchunkLazyChunkAccessor};
 use self::locks::*;
@@ -153,10 +155,15 @@ pub struct Schunk {
 
 impl Clone for Schunk {
     /// The copy is independent of this schunk, but both share the chunks until they change.
-    /// Those of a contiguous frame file are not read: the copy keeps that file open, and
-    /// their space is not used again as long as it exists. If another process changes the
-    /// file, reading them can give an error; [`Self::to_file`] makes a real copy.
+    /// Those of a frame file are not read: the copy keeps that file open, and their space is
+    /// not used again as long as it exists. If another process changes the file, reading them
+    /// can give an error; [`Self::copy_schunk`] and [`Self::to_file`] make a real copy.
     fn clone(&self) -> Self {
+        // As reading would show it. If that fails, then reading the copy will tell.
+        let present = self.present();
+        if let Ok(Some(now)) = present.map(|present| present.schunk) {
+            return now;
+        }
         let mut copy = self.with_backing(Backing::new(self.last_contents(), None));
         if self.is_current() {
             let stored = self.attached_frame.as_ref().and(self.stored_frame());
@@ -315,19 +322,27 @@ impl Schunk {
         dparams
     }
 
-    /// Deep-copy the super-chunk.
-    pub fn copy_schunk(&self) -> Self {
-        let contents = self.last_contents();
+    /// A copy in memory that does not depend on anything else, also not on the file of an
+    /// attached frame.
+    ///
+    /// All compressed chunks of a file are read for this, so there must be enough memory for
+    /// them. `cbytes` tells how much that is. Cloning a schunk leaves them in the file
+    /// instead, and [`Self::save`] copies them to another one.
+    pub fn copy_schunk(&self) -> Result<Self, &'static str> {
+        let present = self.present()?;
+        if let Some(now) = &present.schunk {
+            return now.copy_schunk();
+        }
+        let contents = Arc::new(self.last_contents().in_memory()?);
         let mut copy = self.with_backing(Backing::new(Arc::clone(&contents), None));
         (copy.seen_changes, copy.seen_refreshes) = (0, 0);
         copy.set_totals(contents.totals());
         (copy.chunksize, copy.variable_chunks) =
             ChunksizeRule::Derived.chunksize_after(self.chunksize, false, contents.totals());
-        copy
+        Ok(copy)
     }
 
-    /// Deep-copy the super-chunk using destination compression and
-    /// decompression parameters.
+    /// [`Self::copy_schunk`] with other compression and decompression parameters.
     pub fn copy_schunk_with_params(
         &self,
         cparams: CParams,
@@ -344,6 +359,10 @@ impl Schunk {
         b2nd: Option<Vec<u8>>,
         file: Option<NewFile<'_>>,
     ) -> Result<Self, BuildError> {
+        let present = self.present()?;
+        if let Some(now) = &present.schunk {
+            return now.copy_with_b2nd_metadata(cparams, dparams, b2nd, file);
+        }
         if cparams.blocksize == 0 {
             cparams.blocksize = self.cparams.blocksize;
         }
@@ -374,8 +393,7 @@ impl Schunk {
             || (schunk_cparams_raw_copy_compatible(&self.cparams, &copied.cparams)
                 && self.dparams.postfilter.is_none());
         if is_stored && file.is_none() {
-            // The chunks may be in a file that is larger than the memory.
-            let contents = self.last_contents();
+            let contents = Arc::new(self.last_contents().in_memory()?);
             let totals = *contents.totals();
             if totals.nchunks > 0 {
                 let rule = match totals.regular_nbytes {

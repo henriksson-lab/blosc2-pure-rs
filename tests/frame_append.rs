@@ -1088,7 +1088,7 @@ fn sparse_frames_can_be_opened_during_endless_appends() {
             .unwrap();
         schunk.append_buffer(&noise(3, CHUNK)).unwrap();
         let before = schunk.decompress_all().unwrap();
-        let (calls, handle) = (Arc::new(AtomicUsize::new(0)), schunk.copy_schunk());
+        let (calls, handle) = (Arc::new(AtomicUsize::new(0)), schunk.copy_schunk().unwrap());
         let after = Arc::new(std::sync::Mutex::new(handle));
         let (counter, copy) = (Arc::clone(&calls), Arc::clone(&after));
         *DURING_OPEN.lock().unwrap() = Some(Box::new(move || {
@@ -1096,7 +1096,7 @@ fn sparse_frames_can_be_opened_during_endless_appends() {
             // Stop some time, or a reader that starts again needs very long.
             if step < if in_place { 20 } else { 2 } {
                 change(&mut schunk, step);
-                *copy.lock().unwrap() = schunk.copy_schunk();
+                *copy.lock().unwrap() = schunk.copy_schunk().unwrap();
             }
         }));
         let lazy = Schunk::open_lazy_frame(&path).unwrap();

@@ -57,9 +57,9 @@ const MAX_TABLE_READ: u64 = 64 << 10;
 
 /// Different for every version that this crate writes, also by other processes. Only the
 /// metadata can change while it stays, see [`super`].
-pub(super) type Stamp = [u8; 16];
+pub(in crate::schunk) type Stamp = [u8; 16];
 
-pub(super) fn new_stamp() -> Stamp {
+pub(in crate::schunk) fn new_stamp() -> Stamp {
     use std::hash::{BuildHasher, Hasher, RandomState};
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
@@ -543,6 +543,8 @@ impl Version {
         base: u64,
     ) -> Result<(Self, Option<StoredList>), FrameError> {
         let load = || Self::load_once(&Ends::read(store, base)?, base);
+        let start = || read_part(store, base, HEADER_MIN as u64).ok();
+        let mut before = start();
         let mut result = load();
         for attempt in 0..20 {
             // It belongs together if the header is still the same afterwards. The parts of
@@ -552,10 +554,12 @@ impl Version {
                 if header == version.header && version.has_stamp(store, base)? != Some(false) {
                     return result;
                 }
-            } else if attempt == 3 {
+            } else if attempt >= 3 && start() == before {
+                // Not because somebody keeps changing it.
                 return result;
             }
             std::thread::sleep(Duration::from_millis(attempt));
+            before = start();
             result = load();
         }
         Err(result.err().unwrap_or(FrameError::Changed))

@@ -28,7 +28,7 @@ struct DirState {
     /// The version that was written or opened last.
     latest: Weak<Pin>,
     /// Index file of that version.
-    index: Option<FileIdentity>,
+    index: Option<IndexFile>,
     versions: u64,
     /// The first version after the last change by somebody else.
     after_others: u64,
@@ -187,7 +187,7 @@ impl Drop for Pin {
 impl Pin {
     /// For a version that was just read. The caller keeps this process from changing the
     /// frame meanwhile.
-    pub(super) fn of_read(path: &Path, index: Option<FileIdentity>) -> Result<Arc<Self>, String> {
+    pub(super) fn of_read(path: &Path, index: Option<IndexFile>) -> Result<Arc<Self>, String> {
         let path = &fixed_sframe_path(path);
         let dir =
             SparseDir::of(path).map_err(|err| format!("Failed to read sframe directory: {err}"))?;
@@ -221,7 +221,7 @@ impl Pin {
     }
 
     /// For the version after this one.
-    fn next(&self, removed: Vec<u64>, index: FileIdentity) -> Arc<Self> {
+    fn next(&self, removed: Vec<u64>, index: IndexFile) -> Arc<Self> {
         // Dropping it can take the lock.
         let latest;
         let mut state = lock_recovering(&self.dir.state);
@@ -239,7 +239,7 @@ impl Pin {
         state: &mut DirState,
         latest: Option<&Self>,
         path: &Path,
-        index: Option<FileIdentity>,
+        index: Option<IndexFile>,
         is_after_others: bool,
     ) -> Arc<Self> {
         state.versions += 1;
@@ -340,8 +340,6 @@ pub(in crate::schunk) struct SparseFrame {
     /// Several chunks can have the same file. Only other writers do that.
     pub(super) has_shared_files: bool,
     pin: Arc<Pin>,
-    /// The index has another content, though its file seems to be the same.
-    is_outdated: AtomicBool,
     /// What [`FrameLockGuard::seq`] was when this was last known to be the present version,
     /// or [`NO_SEQ`].
     seq: AtomicU64,
@@ -365,7 +363,6 @@ impl SparseFrame {
             offset,
             has_shared_files,
             pin,
-            is_outdated: AtomicBool::new(false),
             seq: AtomicU64::new(NO_SEQ),
         }
     }
@@ -374,11 +371,11 @@ impl SparseFrame {
     /// its metadata.
     pub(in crate::schunk) fn open(path: &Path, offset: u64) -> Result<(Self, Schunk), String> {
         // This can call codecs of the user, so it must not be done under the lock.
-        let decode = |bytes: &[u8], header_size: usize, offsets_end: usize| {
+        let decode = |bytes: &[u8], header_size: usize, trailer: usize| {
             // The kind of frame is checked already.
             let mut as_contiguous = bytes[..header_size].to_vec();
             as_contiguous[26] = 0;
-            schunk_from_header(&as_contiguous, &bytes[offsets_end..])
+            schunk_from_header(&as_contiguous, &bytes[trailer..])
         };
         let read = |index: SframeIndex<Schunk>, _: &FrameVersion| {
             after_sframe_step("read index");
@@ -401,6 +398,7 @@ impl SparseFrame {
         // Else there is more in the index file than this frame.
         let file = index
             .file
+            .map(|index| index.file)
             .filter(|file| offset == 0 && file.len == index.bytes.len() as u64);
         let mut stored = StoredFrame {
             file: file.filter(|_| !index.offsets.is_empty()),
@@ -426,27 +424,27 @@ impl SparseFrame {
 
     /// What a change of this version made, without the chunk files `removed`. The caller
     /// keeps others in this process from reading the index file meanwhile.
-    pub(super) fn next(&self, stored: StoredFrame, removed: Vec<u64>, file: FileIdentity) -> Self {
+    /// `trailer` is where the trailer starts in the tail.
+    pub(super) fn next(
+        &self,
+        stored: StoredFrame,
+        trailer: usize,
+        removed: Vec<u64>,
+        file: FileIdentity,
+    ) -> Self {
+        let index = IndexFile::new(file, self.offset, &stored.header, &stored.tail, trailer);
         Self {
             stored: StoredFrame {
                 file: Some(file),
-                index: Some(file),
+                index: Some(index),
                 ..stored
             },
             path: self.path.clone(),
             offset: self.offset,
             has_shared_files: self.has_shared_files,
-            pin: self.pin.next(removed, file),
-            is_outdated: AtomicBool::new(false),
+            pin: self.pin.next(removed, index),
             seq: AtomicU64::new(NO_SEQ),
         }
-    }
-
-    /// Whether the frame at `path` still has this index file.
-    pub(in crate::schunk) fn is_at(&self, path: &Path) -> bool {
-        let now = std::fs::metadata(path.join("chunks.b2frame"));
-        let now = now.ok().and_then(|now| FileIdentity::of(&now));
-        now.is_some() && now == self.stored.index && !self.is_outdated.load(Ordering::SeqCst)
     }
 
     /// Whether the frame at `path` still is this version, while `guard` keeps others from
@@ -456,19 +454,15 @@ impl SparseFrame {
         path: &Path,
         guard: Option<&FrameLockGuard>,
     ) -> bool {
-        if !self.is_at(path) {
-            return false;
-        }
-        let Some(guard) = guard else {
-            return true;
-        };
-        if guard.is_current(self.seq.load(Ordering::SeqCst)) {
+        // The number in the lock file tells it without reading the index.
+        let is_known = guard.is_some_and(|guard| guard.is_current(self.seq.load(Ordering::SeqCst)));
+        let index = self.stored.index.filter(|_| is_known);
+        let is_there = |index: IndexFile| index.file.is_at(&path.join("chunks.b2frame"));
+        if index.is_some_and(is_there) && self.pin.dir.is_at(path) {
             return true;
         }
-        // C writes the index in place, and two changes shortly after each other can leave it
-        // with the same size and time.
-        let is_same = self.is_in(&path.join("chunks.b2frame"));
-        if is_same {
+        let is_same = self.is_in(path);
+        if let (true, Some(guard)) = (is_same, guard) {
             self.has_looked(guard);
         }
         is_same
@@ -479,20 +473,12 @@ impl SparseFrame {
         self.seq.store(guard.seq(), Ordering::SeqCst);
     }
 
-    /// Whether the index file has the bytes of this version.
-    pub(super) fn is_in(&self, index: &Path) -> bool {
-        let is_there = |index: Vec<u8>| {
-            let start = usize::try_from(self.offset).ok();
-            let frame = start.and_then(|start| index.get(start..));
-            let tail = frame.and_then(|frame| frame.strip_prefix(self.stored.header.as_slice()));
-            tail.is_some_and(|tail| tail.starts_with(&self.stored.tail))
-        };
-        std::fs::read(index).is_ok_and(is_there)
-    }
-
-    /// Next time, the index is read again.
-    pub(super) fn set_outdated(&self) {
-        self.is_outdated.store(true, Ordering::SeqCst);
+    /// Whether the directory at `path` is the one of this frame, and its index has the content
+    /// of this version.
+    pub(super) fn is_in(&self, path: &Path) -> bool {
+        let index = self.stored.index;
+        let is_there = |index: IndexFile| index.is_at(&path.join("chunks.b2frame"));
+        self.pin.dir.is_at(path) && index.is_some_and(is_there)
     }
 
     /// Whether a chunk file that was read is the one of this version. `modified` is when it
@@ -503,23 +489,28 @@ impl SparseFrame {
             return false;
         };
         let now = index.ok().and_then(|index| FileIdentity::of(&index));
-        if now.is_some_and(|now| now.is_same_file(&own)) {
+        let is_index = |index: IndexFile| {
+            let time = modified.as_ref().ok().copied();
+            index.is_index_of(&self.path.join("chunks.b2frame"), now, time)
+        };
+        if is_index(own) {
             return true;
         }
         {
             let state = lock_recovering(&self.pin.dir.state);
-            let is_latest = match (now, state.index) {
-                (Some(now), Some(latest)) => now.is_same_file(&latest),
-                _ => false,
-            };
-            if is_latest && state.saved.is_none() && self.pin.version >= state.after_others {
+            let is_after_others = self.pin.version >= state.after_others;
+            let latest = state
+                .index
+                .filter(|_| state.saved.is_none() && is_after_others);
+            drop(state);
+            if latest.is_some_and(is_index) {
                 return true;
             }
         }
         // Somebody else changed the frame. C uses the largest ID again when it was removed,
         // but such a file is not older than this index. Times are not exact, so the same
         // one does not tell.
-        self.pin.dir.is_at(&self.path) && modified.is_ok_and(|time| time < own.modified())
+        self.pin.dir.is_at(&self.path) && modified.is_ok_and(|time| time < own.file.modified())
     }
 
     fn saved(&self, id: u64) -> Option<Option<ChunkBytes>> {
@@ -548,7 +539,7 @@ impl SparseFrame {
             let (result, modified) = match result {
                 Ok((result, modified)) => (result, modified),
                 Err(err) => {
-                    let what = match self.is_at(&self.path) {
+                    let what = match self.is_in(&self.path) {
                         true => READ_FAILED,
                         false => FRAME_CHANGED,
                     };
@@ -656,6 +647,11 @@ impl ChunkSource for SparseFrame {
                 StoredChunk::Part(part) => StoredChunk::Part(part),
             })
         })
+    }
+
+    fn place(&self, idx: usize) -> Option<u64> {
+        let id = self.stored.offsets.get(idx).copied();
+        id.filter(|&id| special_type_from_offset(id).is_none())
     }
 
     fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str> {

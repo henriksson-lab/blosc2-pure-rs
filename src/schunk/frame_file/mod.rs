@@ -63,7 +63,7 @@ pub use storage::{DiskFile, FileKey, Replaced, Storage};
 #[cfg(test)]
 pub(super) use store::FAIL_AFTER_FIRST_CHUNK;
 pub(super) use store::{edit_of, FrameStore};
-pub(super) use version::{Mark, VersionPin};
+pub(super) use version::{new_stamp, Mark, VersionPin};
 pub use version::{Snapshot, Version};
 
 use crate::constants::*;
@@ -256,6 +256,8 @@ struct State {
     is_long: bool,
     /// Another process may still read older versions, see [`FrameFile::claim`].
     has_foreign_readers: bool,
+    /// [`Storage::settled`] before `version` was read.
+    settled: Option<std::time::SystemTime>,
 }
 
 /// How far the frame can go, counted like the offsets.
@@ -342,6 +344,19 @@ impl State {
             is_unsynced: true,
             sync_failed: false,
             is_long: false,
+            settled: None,
+        }
+    }
+
+    /// Whether nobody has changed the frame since `version`, which was `found` in it. The
+    /// number in the lock file only tells that somebody may have. A version with a stamp is
+    /// never written a second time. C leaves none, and could have written other chunks to the
+    /// same places, but not without another time of the file.
+    fn is_unchanged<S: Storage>(&self, store: &S, found: Presence) -> bool {
+        match found {
+            Presence::Sure => true,
+            Presence::Likely => self.settled.is_some() && store.settled() == self.settled,
+            Presence::No => false,
         }
     }
 
@@ -718,11 +733,12 @@ impl<S: Storage> FrameFile<S> {
         guard: Option<&FrameLockGuard>,
     ) -> Result<Arc<Version>, FrameError> {
         let mut state = lock(&shared.state);
-        // Somebody else that uses locks may have changed it and changed it back.
-        if let Some(state) = state.as_mut().filter(|_| shared.is_current(guard)) {
+        if let Some(state) = state.as_mut() {
             let found = state.version.presence_in(&**store, base);
             let found = found.unwrap_or(Presence::No);
-            if found != Presence::No {
+            // Somebody else that uses locks may have changed it and changed it back.
+            let may_differ = !shared.is_current(guard) && !state.is_unchanged(&**store, found);
+            if found != Presence::No && !may_differ {
                 if found == Presence::Likely && state.version.stamp().is_some() {
                     // Without chunks. Somebody added some and took them out, or our marker is
                     // lost.
@@ -733,12 +749,16 @@ impl<S: Storage> FrameFile<S> {
                 return Ok(state.version.clone());
             }
         }
+        let settled = store.settled();
         let (version, list) = Version::load(&**store, base)?;
         let version = Arc::new(version);
         shared.set_marks(vec![version.mark()]);
         match &mut *state {
             Some(state) => state.replace(version.clone(), list),
             None => *state = Some(State::new(version.clone(), list)),
+        }
+        if let Some(state) = &mut *state {
+            state.settled = settled;
         }
         shared.has_looked(guard);
         Ok(version)
@@ -785,11 +805,15 @@ impl<S: Storage> FrameFile<S> {
         let is_present = guard
             .as_ref()
             .is_some_and(|state| Arc::ptr_eq(&state.version, &self.snapshot.version));
-        if !is_present || !shared.is_current(frame_guard.as_ref()) || !self.store.is_current() {
+        if !is_present || !self.store.is_current() {
             return Err(FrameError::Changed);
         }
         let state = guard.as_mut().expect("checked before");
-        match self.version.presence_in(&*self.store, self.base)? {
+        let found = self.version.presence_in(&*self.store, self.base)?;
+        if !shared.is_current(frame_guard.as_ref()) && !state.is_unchanged(&*self.store, found) {
+            return Err(FrameError::Changed);
+        }
+        match found {
             Presence::Sure => {}
             Presence::Likely => state.distrust(),
             Presence::No => return Err(FrameError::Changed),
@@ -1016,6 +1040,7 @@ impl<S: Storage> FrameFile<S> {
         state.space().keep();
         state.data_end = next.data_end;
         state.has_foreign_readers = false;
+        state.settled = None;
         for offset in removed {
             state.lengths.remove(offset);
         }

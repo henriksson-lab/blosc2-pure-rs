@@ -8,10 +8,10 @@ pub(super) struct SframeIndex<T> {
     pub(super) bytes: Vec<u8>,
     pub(super) header_size: usize,
     pub(super) offsets: Vec<u64>,
-    pub(super) offsets_end: usize,
+    pub(super) trailer_start: usize,
     pub(super) pin: Arc<Pin>,
     /// The file that it was read from.
-    pub(super) file: Option<FileIdentity>,
+    pub(super) file: Option<IndexFile>,
     /// What the caller decoded from it.
     pub(super) decoded: T,
 }
@@ -113,13 +113,13 @@ pub(super) fn read_sframe_at<T, U>(
         drop(lock);
         let file = index.as_ref().ok().and_then(|(_, index)| index.2);
         let result = index.and_then(|(pin, (bytes, header_size, file))| {
-            let (offsets, offsets_end) = parse_sframe_offsets(&bytes, header_size)?;
+            let (offsets, trailer_start) = parse_sframe_offsets(&bytes, header_size)?;
             let index = SframeIndex {
-                decoded: decode(&bytes, header_size, offsets_end)?,
+                decoded: decode(&bytes, header_size, trailer_start)?,
                 bytes,
                 header_size,
                 offsets,
-                offsets_end,
+                trailer_start,
                 file,
                 pin,
             };
@@ -151,7 +151,7 @@ pub(super) fn read_sframe_at<T, U>(
 fn read_sframe_index_at(
     path: &Path,
     offset: u64,
-) -> Result<(Vec<u8>, usize, Option<FileIdentity>), String> {
+) -> Result<(Vec<u8>, usize, Option<IndexFile>), String> {
     let index_path = path.join("chunks.b2frame");
     let file =
         open_frame_file(&index_path).map_err(|e| format!("Failed to read sframe index: {e}"))?;
@@ -207,11 +207,17 @@ fn read_sframe_index_at(
             "Failed to read sframe index",
         )?;
     }
-    Ok((full_index, header_size, identity))
+    let index_file = identity.map(|identity| {
+        let (header, tail) = full_index.split_at(header_size);
+        let trailer = u32::from_be_bytes(full_index[frame_size - 22..][..4].try_into().unwrap());
+        let trailer = tail.len().saturating_sub(trailer as usize);
+        IndexFile::new(identity, offset, header, tail, trailer)
+    });
+    Ok((full_index, header_size, index_file))
 }
 
-/// Chunk IDs and special offsets in the index of a sparse frame, and the end of
-/// the chunk that holds them.
+/// Chunk IDs and special offsets in the index of a sparse frame, and the start of the
+/// trailer.
 fn parse_sframe_offsets(index: &[u8], header_size: usize) -> Result<(Vec<u64>, usize), String> {
     let frame_size = index.len();
     if index[24] != MSGPACK_STR4 {
@@ -265,15 +271,15 @@ fn parse_sframe_offsets(index: &[u8], header_size: usize) -> Result<(Vec<u64>, u
     }
     terminal_empty_offset_index(offsets.len(), nbytes, chunksize as usize)?;
 
-    Ok((offsets, offsets_end))
+    Ok((offsets, offsets_end + stamp_len(&index[offsets_end..])))
 }
 
 fn parse_sframe_index_metadata(
     index: &[u8],
     header_size: usize,
-    offsets_end: usize,
+    trailer_start: usize,
 ) -> Result<FrameMetadata, String> {
-    if index.len() < header_size || offsets_end > index.len() {
+    if index.len() < header_size || trailer_start > index.len() {
         return Err("Invalid frame: sparse index truncated".into());
     }
     let metalayers = parse_metalayers(&index[..header_size])?;
@@ -368,7 +374,7 @@ fn parse_sframe_index_metadata(
     let nfilters = index[70] as usize;
     let (filters, filters_meta) = read_frame_filters(index, 71, 79, nfilters);
     let use_dict = index[FRAME_OTHER_FLAGS2] & 0x01 != 0;
-    let parsed_vlmetalayers = parse_vlmetalayers(&index[offsets_end..], has_vlmeta)?;
+    let parsed_vlmetalayers = parse_vlmetalayers(&index[trailer_start..], has_vlmeta)?;
     Ok(FrameMetadata {
         cparams: CParams {
             compcode,
@@ -405,10 +411,10 @@ fn contiguous_frame_from_sframe_index(
     index: &[u8],
     header_size: usize,
     offsets: &[u64],
-    old_offsets_end: usize,
+    trailer_start: usize,
     path: &Path,
 ) -> Result<Vec<u8>, String> {
-    let trailer = &index[old_offsets_end..];
+    let trailer = &index[trailer_start..];
     let mut frame = index[..header_size].to_vec();
     let mut offsets_data = Vec::with_capacity(offsets.len() * 8);
     let mut data_cbytes = 0u64;
@@ -512,7 +518,7 @@ pub fn read_sframe_dir_at(path: &Path, offset: u64) -> Result<Schunk, String> {
             &index.bytes,
             index.header_size,
             &index.offsets,
-            index.offsets_end,
+            index.trailer_start,
             path,
         )?;
         Ok((frame, index))

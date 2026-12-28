@@ -7,7 +7,7 @@
 mod frame_lock_util;
 
 use blosc2_pure_rs::schunk::frame_file::{Edit, FrameError, FrameFile};
-use blosc2_pure_rs::schunk::{FrameLock, LazySchunk, Schunk, StdioParams};
+use blosc2_pure_rs::schunk::{FrameLock, LazySchunk, LockableSchunk, Schunk, StdioParams};
 use blosc2_pure_rs::{
     blosc2_remove_urlpath, blosc2_schunk_lock, blosc2_schunk_open, blosc2_schunk_refresh,
     blosc2_schunk_unlock, constants::BLOSC2_ERROR_LOCK,
@@ -27,6 +27,8 @@ fn child() {
     };
     match role.as_str() {
         "environment" => check_environment(&path, number == 1),
+        "counter" => count_up(&path, number),
+        "crosswise saver" => save_crosswise(&path, number),
         "unlocked writer" => write_unlocked(&path, number),
         role => run(role, &path, number),
     }
@@ -112,28 +114,111 @@ fn writers_take_turns() {
     assert_eq!(tags[NCHUNKS + 1..], (10..30).collect::<Vec<_>>());
 }
 
-/// The number in the lock file counts, even if the bytes of the frame are the same again:
-/// its old chunks may have been overwritten meanwhile.
+/// The stamp tells that nobody has changed the frame, although the number in the lock file is
+/// another one. C leaves no stamp, and could have overwritten chunks without a trace in the
+/// index. Then only the time of the file tells, if it is not too new.
 #[test]
-fn a_change_that_was_undone_is_still_a_change() {
+fn a_lock_without_a_change_does_not_matter() {
     let (_dir, path) = new_frame(false);
-    let mut frame = FrameFile::open_with(&path, 0, true, LOCKING).unwrap();
     let edit = Edit {
         inserted: vec![(0, Cow::Owned(chunk(5, 0)))],
         ..Edit::default()
     };
+    let other = FrameLock::new(&path, false).unwrap();
+    {
+        // Without a stamp yet.
+        let mut frame = FrameFile::open_with(&path, 0, true, LOCKING).unwrap();
+        drop(other.exclusive().unwrap());
+        assert!(matches!(frame.commit(&edit), Err(FrameError::Changed)));
+    }
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    let before = std::time::SystemTime::now() - Duration::from_secs(60);
+    file.set_modified(before).unwrap();
+    let mut frame = FrameFile::open_with(&path, 0, true, LOCKING).unwrap();
+    let first = frame.snapshot();
+    drop(other.exclusive().unwrap());
+    first.read_chunk(1).unwrap();
     frame.commit(&edit).unwrap();
     let old = frame.snapshot();
-    old.read_chunk(1).unwrap();
-    let other = FrameLock::new(&path, false).unwrap();
-    drop(other.exclusive().unwrap());
-    assert!(matches!(frame.commit(&edit), Err(FrameError::Changed)));
-    assert!(frame.refresh().unwrap());
-    frame.commit(&edit).unwrap();
-    assert!(matches!(old.read_chunk(1), Err(FrameError::Changed)));
-    drop(other.shared().unwrap());
-    frame.commit(&edit).unwrap();
-    assert_eq!(frame.nchunks(), NCHUNKS + 3);
+    for _ in 0..3 {
+        drop(other.exclusive().unwrap());
+        assert!(!frame.refresh().unwrap());
+        drop(other.exclusive().unwrap());
+        frame.commit(&edit).unwrap();
+        for old in [&first, &old] {
+            old.read_chunk(1).unwrap();
+        }
+    }
+    assert_eq!(frame.nchunks(), NCHUNKS + 4);
+}
+
+/// Most file systems use the inode of a removed file again at once, and their clock stands
+/// still for some milliseconds. So two versions of the index of a sparse frame can look the
+/// same from outside. On a tmpfs that never happens, hence the other directory.
+#[test]
+fn no_change_is_lost_if_index_files_look_the_same() {
+    const CHANGES: u32 = 400;
+    let on_disk = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    for (dir, is_sparse) in [(&on_disk, true), (&on_disk, false), (&elsewhere, true)] {
+        let path = dir.path().join(format!("frame{is_sparse}"));
+        create(&path, is_sparse);
+        let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+        schunk.update_chunk(0, &data(0, 0)).unwrap();
+        let counters = [(); 3].map(|()| ("counter", spawn("counter", &path, CHANGES, true)));
+        finish(counters.into());
+        let schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+        let (count, _) = tag_of(&schunk.decompress_chunk(0).unwrap());
+        assert_eq!(count, 3 * CHANGES, "sparse {is_sparse}");
+    }
+}
+
+fn count_up(path: &Path, changes: u32) {
+    let mut schunk = Schunk::open_with(path, 0, LOCKING).unwrap();
+    for _ in 0..changes {
+        let lock = schunk.frame_lock().unwrap().clone();
+        let _guard = lock.exclusive().unwrap();
+        schunk.refresh().unwrap();
+        let (count, _) = tag_of(&schunk.decompress_chunk(0).unwrap());
+        schunk.update_chunk(0, &data(count + 1, 0)).unwrap();
+    }
+}
+
+/// Each of two processes saves its frame in the place of the other one.
+#[test]
+fn saving_crosswise_does_not_wait_forever() {
+    for is_sparse in [false, true] {
+        let (_dir, path) = new_frame(is_sparse);
+        create(&other_path(&path), is_sparse);
+        let mut children = [0, 1].map(|number| spawn("crosswise saver", &path, number, true));
+        let start = std::time::Instant::now();
+        while children.iter_mut().any(|c| c.try_wait().unwrap().is_none()) {
+            if start.elapsed() > Duration::from_secs(60) {
+                children.iter_mut().for_each(|child| child.kill().unwrap());
+                panic!("they wait for each other");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        finish(children.map(|child| ("crosswise saver", child)).into());
+        for path in [&path, &other_path(&path)] {
+            assert_eq!(tags(path).len(), NCHUNKS);
+        }
+    }
+}
+
+fn other_path(path: &Path) -> PathBuf {
+    path.with_file_name("other.b2frame")
+}
+
+fn save_crosswise(path: &Path, number: u32) {
+    let (own, other) = match number {
+        0 => (path.to_path_buf(), other_path(path)),
+        _ => (other_path(path), path.to_path_buf()),
+    };
+    let schunk = Schunk::open_with(&own, 0, LOCKING).unwrap();
+    for _ in 0..200 {
+        schunk.save(&other).unwrap();
+    }
 }
 
 /// `test_env_locking`

@@ -142,6 +142,8 @@ pub fn write_frame(schunk: &Schunk) -> std::io::Result<Vec<u8>> {
 
 /// Write a frame directly to a writer without materializing the whole frame.
 pub fn write_frame_to_writer<W: Write>(schunk: &Schunk, writer: &mut W) -> std::io::Result<()> {
+    let present = schunk.present_to_save()?;
+    let schunk = present.get(schunk);
     let contents = schunk.last_contents();
     let parts = schunk.frame_parts(&contents);
     validate_info(&parts.info)?;

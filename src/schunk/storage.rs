@@ -232,7 +232,7 @@ pub(super) struct StoredFrame {
     /// `None` if the next change has to write all of it.
     pub(super) file: Option<FileIdentity>,
     /// The index file, to notice changes by others.
-    pub(super) index: Option<FileIdentity>,
+    pub(super) index: Option<IndexFile>,
     pub(super) header: Vec<u8>,
     /// Offsets chunk and trailer.
     pub(super) tail: Vec<u8>,
@@ -431,8 +431,18 @@ fn write_contiguous_frame_file(
     path: &Path,
     old_frame: Option<(std::fs::File, u64, u64)>,
 ) -> std::io::Result<(StoredFrame, Option<FileIdentity>)> {
-    validate_info(&parts.info)?;
     let path = &resolve_symlink(path);
+    let (stored, staging) = stage_contiguous_frame(parts, path, old_frame)?;
+    Ok((stored, staging.publish(path)?))
+}
+
+/// The part of [`write_contiguous_frame_file`] that makes the new file, next to `path`.
+fn stage_contiguous_frame(
+    parts: &frame::FrameParts<'_>,
+    path: &Path,
+    old_frame: Option<(std::fs::File, u64, u64)>,
+) -> std::io::Result<(StoredFrame, ContiguousFrameStagingFile)> {
+    validate_info(&parts.info)?;
     let (staging, staging_file) = ContiguousFrameStagingFile::create(path)?;
     let mut writer = BufWriter::new(staging_file);
     let mut suffix = None;
@@ -448,7 +458,7 @@ fn write_contiguous_frame_file(
     }
     writer.flush()?;
     drop(writer.into_inner().map_err(|err| err.into_error())?);
-    Ok((written, staging.publish(path)?))
+    Ok((written, staging))
 }
 
 pub(super) struct ContiguousFrameStagingFile {
@@ -654,8 +664,10 @@ impl Schunk {
 
     /// Return the exact serialized contiguous frame length in bytes.
     pub fn serialized_frame_len(&self) -> Result<i64, &'static str> {
-        let contents = self.last_contents();
-        let layout = self.frame_parts(&contents).layout(false);
+        let present = self.present()?;
+        let schunk = present.get(self);
+        let contents = schunk.last_contents();
+        let layout = schunk.frame_parts(&contents).layout(false);
         let layout = layout.map_err(|_| "Failed to read the chunks")?;
         i64::try_from(layout.frame_len()).map_err(|_| "Frame too large")
     }
@@ -715,10 +727,15 @@ impl Schunk {
     /// Write to a file path in b2frame format, returning the written frame length.
     pub fn write_contiguous_frame_path(&self, path: impl AsRef<Path>) -> std::io::Result<i64> {
         let path = normalized_path(path.as_ref());
-        let _guard = self.lock_to_replace(path.as_ref(), false)?;
-        let contents = self.last_contents();
-        let (stored, _) =
-            write_contiguous_frame_file(&self.frame_parts(&contents), path.as_ref(), None)?;
+        let target = &resolve_symlink(path.as_ref());
+        let write = |schunk: &Self| {
+            let contents = schunk.last_contents();
+            stage_contiguous_frame(&schunk.frame_parts(&contents), target, None)
+        };
+        let publish = |(stored, staging): (_, ContiguousFrameStagingFile)| {
+            staging.publish(target).map(|_| stored)
+        };
+        let stored: StoredFrame = self.replace_frame(path.as_ref(), false, write, publish)?;
         i64::try_from(stored.frame_len())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Frame too large"))
     }
@@ -727,25 +744,58 @@ impl Schunk {
     ///
     /// Returns the byte offset where the frame starts.
     pub fn append_contiguous_frame_file(&self, path: impl AsRef<Path>) -> std::io::Result<u64> {
-        let contents = self.last_contents();
-        let parts = self.frame_parts(&contents);
-        validate_info(&parts.info)?;
         let path = normalized_path(path.as_ref());
-        let _guard = self.lock_to_replace(path.as_ref(), false)?;
+        let path = path.as_ref();
+        let own_lock = self.lock_of(path, false)?.filter(|(_, is_own)| *is_own);
+        if own_lock.is_none() && self.frame_lock().is_some() {
+            // The frame is written to another file first, so that not both are locked at once.
+            let target = &resolve_symlink(path);
+            let (staging, staged) = ContiguousFrameStagingFile::create(target)?;
+            {
+                let present = self.present_to_save()?;
+                let schunk = present.get(self);
+                let contents = schunk.last_contents();
+                let mut writer = BufWriter::new(staged);
+                let parts = schunk.frame_parts(&contents);
+                validate_info(&parts.info)?;
+                parts.write_to(&mut writer)?;
+                writer.flush()?;
+            }
+            return self.append_to_file(path, |out| {
+                let mut staged = std::fs::File::open(&staging.path)?;
+                std::io::copy(&mut staged, out).map(|_| ())
+            });
+        }
+        self.append_to_file(path, |out| {
+            let present = self.present_to_save()?;
+            let schunk = present.get(self);
+            let contents = schunk.last_contents();
+            schunk.frame_parts(&contents).write_to(out).map(|_| ())
+        })
+    }
+
+    /// Append what `write` writes to a file with frames. Returns where it starts.
+    fn append_to_file(
+        &self,
+        path: &Path,
+        write_frame: impl FnOnce(&mut BufWriter<&std::fs::File>) -> std::io::Result<()>,
+    ) -> std::io::Result<u64> {
+        validate_info(&self.frame_info())?;
+        let _guard = self.lock_to_replace(path, false)?;
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true).read(true);
         // Not while another thread changes a frame in the file.
-        let (file, _change) = open_frame_file_for_change(path.as_ref(), &options)?;
+        let (file, _change) = open_frame_file_for_change(path, &options)?;
         let _lock = lock_frame_for_writing(&file);
         let metadata = file.metadata()?;
         let offset = metadata.len();
         if offset == 0 {
             // It may just have been created.
-            FrameVersion::publish(&metadata, path.as_ref());
+            FrameVersion::publish(&metadata, path);
         }
         let write = || {
             let mut writer = BufWriter::new(&file);
-            parts.write_to(&mut writer)?;
+            write_frame(&mut writer)?;
             writer.flush()
         };
         // Do not leave a part of the frame behind.
@@ -974,22 +1024,60 @@ impl Schunk {
         self.storage = storage;
     }
 
-    /// Lock the frame at `path` for replacing it, if there is one and locking is on.
-    pub(super) fn lock_to_replace(
+    /// The lock to take for replacing the frame at `path`, if there is one and locking is on,
+    /// and whether this schunk has the same frame.
+    fn lock_of(
         &self,
         path: &Path,
         is_sparse: bool,
-    ) -> std::io::Result<Option<FrameLockGuard>> {
+    ) -> std::io::Result<Option<(Arc<FrameLock>, bool)>> {
         let own = self.frame_on_disk().and_then(|frame| frame.lock.as_ref());
         if own.is_none() && !StdioParams::default().is_locking() || !path.exists() {
             return Ok(None);
         }
         let lock = FrameLock::new(path, is_sparse)?;
-        match own.filter(|own| own.path() == lock.path()) {
-            Some(own) => own.exclusive().map(Some),
-            None if StdioParams::default().is_locking() => lock.exclusive().map(Some),
-            None => Ok(None),
-        }
+        Ok(match own.filter(|own| own.path() == lock.path()) {
+            Some(own) => Some((own.clone(), true)),
+            None => StdioParams::default().is_locking().then_some((lock, false)),
+        })
+    }
+
+    fn lock_to_replace(
+        &self,
+        path: &Path,
+        is_sparse: bool,
+    ) -> std::io::Result<Option<FrameLockGuard>> {
+        let lock = self.lock_of(path, is_sparse)?;
+        lock.map(|(lock, _)| lock.exclusive()).transpose()
+    }
+
+    /// Put this schunk, as reading shows it, in the place of the frame at `path`. `write` makes
+    /// the new file or directory next to it, and `publish` puts that in place.
+    ///
+    /// The frame of this schunk is only locked for the first step, and the other one only for
+    /// the second. Two locks at once could wait for each other. If both are the same frame, it
+    /// is locked all the time, so that no change by others is lost in between.
+    pub(super) fn replace_frame<T, U>(
+        &self,
+        path: &Path,
+        is_sparse: bool,
+        write: impl FnOnce(&Self) -> std::io::Result<T>,
+        publish: impl FnOnce(T) -> std::io::Result<U>,
+    ) -> std::io::Result<U> {
+        let lock = self.lock_of(path, is_sparse)?;
+        let own_guard = match lock {
+            Some((lock, true)) => Some(lock.exclusive()?),
+            _ => None,
+        };
+        let staged = {
+            let present = self.present_to_save()?;
+            write(present.get(self))?
+        };
+        let _guard = match own_guard {
+            Some(guard) => Some(guard),
+            None => self.lock_to_replace(path, is_sparse)?,
+        };
+        publish(staged)
     }
 
     /// The attached frame, or that of the viewed array.

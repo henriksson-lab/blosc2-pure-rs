@@ -261,7 +261,7 @@ pub struct LazySchunk {
     /// Index of the locks of a sparse frame.
     pub(super) sframe_slot: usize,
     /// The index file that a sparse frame was read from.
-    pub(super) sframe_index: Option<FileIdentity>,
+    pub(super) sframe_index: Option<IndexFile>,
     pub(super) version: FrameVersion,
     /// Keeps the chunks of a contiguous frame in the file while this process changes it.
     /// `None` if the frame is one that cannot be changed in place.
@@ -634,8 +634,22 @@ impl LazySchunk {
                 return Err(FRAME_REWRITTEN.into());
             }
         }
-        file.map(|(file, _)| file)
-            .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))
+        let (file, _) = file.map_err(|e| format!("Failed to open sparse frame chunk: {e}"))?;
+        // C can use the ID of a removed chunk again. Then the file is newer than the index that
+        // was read here, unless the clock stood still in between.
+        if let Some(index) = &self.sframe_index {
+            let modified = file.metadata().and_then(|metadata| metadata.modified());
+            let modified = modified.ok();
+            let is_own = || {
+                let path = self.path.join("chunks.b2frame");
+                let now = std::fs::metadata(&path).ok();
+                index.is_index_of(&path, now.and_then(|now| FileIdentity::of(&now)), modified)
+            };
+            if modified.is_none_or(|time| time > index.file.modified()) && !is_own() {
+                return Err(FRAME_REWRITTEN.into());
+            }
+        }
+        Ok(file)
     }
 
     pub(super) fn check_frame_file(&self, file: &File) -> Result<(), String> {

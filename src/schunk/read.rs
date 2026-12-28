@@ -645,9 +645,18 @@ impl Schunk {
     /// Like [`Self::chunk`], this shares the bytes of chunks in memory and does not copy
     /// them. Use [`Self::chunk_header`] if only the sizes are needed. Getting a chunk is
     /// an error if it cannot be read.
+    ///
+    /// If file locking is on, nobody can change the frame before the iterator is dropped.
     pub fn chunks(&self) -> impl ExactSizeIterator<Item = Result<ChunkBytes, &'static str>> {
-        let contents = self.last_contents();
-        (0..contents.len()).map(move |idx| contents.chunk(idx))
+        let present = self.present();
+        let contents = match &present {
+            Ok(present) => present.get(self).last_contents(),
+            Err(_) => self.last_contents(),
+        };
+        (0..contents.len()).map(move |idx| match &present {
+            Ok(_) => contents.chunk(idx),
+            Err(err) => Err(*err),
+        })
     }
 
     /// Decompress a chunk by index into a caller-provided destination buffer.
@@ -817,13 +826,15 @@ impl Schunk {
     /// Return compressed chunk offsets relative to the data section of a new frame, without
     /// free space.
     pub fn chunk_offsets(&self) -> Result<Vec<u64>, &'static str> {
-        let contents = self.last_contents();
+        let present = self.present()?;
+        let schunk = present.get(self);
+        let contents = schunk.last_contents();
         let totals = contents.totals();
         // Frames without data have no chunks, but these do have offsets.
         let info = FrameInfo {
             nchunks: totals.nchunks,
-            chunksize: i32::try_from(self.current_chunksize().0).unwrap_or(0),
-            ..self.metadata().frame_info(totals)
+            chunksize: i32::try_from(schunk.current_chunksize().0).unwrap_or(0),
+            ..schunk.metadata().frame_info(totals)
         };
         let layout = frame::FrameParts::new(info, &contents, None).layout(false);
         layout

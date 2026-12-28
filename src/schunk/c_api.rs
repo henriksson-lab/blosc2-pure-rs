@@ -336,7 +336,7 @@ pub fn blosc2_schunk_copy(
         (Some(cparams), Some(dparams)) => schunk.copy_schunk_with_params(cparams, dparams),
         (Some(cparams), None) => schunk.copy_schunk_with_params(cparams, schunk.dparams.clone()),
         (None, Some(dparams)) => schunk.copy_schunk_with_params(schunk.cparams.clone(), dparams),
-        (None, None) => Ok(schunk.copy_schunk()),
+        (None, None) => schunk.copy_schunk(),
     }
 }
 

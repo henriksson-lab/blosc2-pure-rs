@@ -4,15 +4,19 @@ use super::*;
 
 /// Write a sparse frame directory with c-blosc2-compatible chunk files.
 pub fn write_sframe_dir(schunk: &Schunk, path: &Path) -> std::io::Result<()> {
-    let contents = schunk.last_contents();
-    let parts = schunk.frame_parts(&contents);
-    validate_info(&parts.info)?;
     let path = &resolve_sframe_dir(path);
-    let _guard = schunk.lock_to_replace(path, true)?;
-    let (_change, timeout) = lock_sframe_writers(sframe_slot(path));
-    let staging = SframeStagingDir::new(path)?;
-    write_sframe_dir_contents(&parts, staging.path())?;
-    staging.publish(path, timeout).map(|_| ())
+    let write = |schunk: &Schunk| {
+        let contents = schunk.last_contents();
+        let parts = schunk.frame_parts(&contents);
+        validate_info(&parts.info)?;
+        let staging = SframeStagingDir::new(path)?;
+        write_sframe_dir_contents(&parts, staging.path())?;
+        Ok(staging)
+    };
+    schunk.replace_frame(path, true, write, |staging| {
+        let (_change, timeout) = lock_sframe_writers(sframe_slot(path));
+        staging.publish(path, timeout, None).map(|_| ())
+    })
 }
 
 /// Make a change of an attached sparse frame, see [`store_frame`].
@@ -41,7 +45,7 @@ pub(in crate::schunk) fn store_sframe(
         drop(ContiguousFrameStagingFile::create(&index_path)?);
     }
     let parts = FrameParts::new(change.info, change.chunks, Some(change.edit));
-    let written = replace_sframe(&parts, &frame.path, frame.offset)?;
+    let written = replace_sframe(&parts, &frame.path, frame.offset, old)?;
     let opened = SparseFrame::open(&frame.path, frame.offset);
     let (opened, _) = opened.map_err(std::io::Error::other)?;
     match opened.stored.header == written.header && opened.stored.tail == written.tail {
@@ -75,6 +79,7 @@ fn replace_sframe(
     parts: &FrameParts<'_>,
     path: &Path,
     offset: u64,
+    old: Option<&SparseFrame>,
 ) -> std::io::Result<StoredFrame> {
     let path = &resolve_sframe_dir(path);
     let index_path = path.join("chunks.b2frame");
@@ -106,7 +111,7 @@ fn replace_sframe(
             std::fs::write(&staged_index, index)?;
         }
     }
-    staging.publish(path, timeout)?;
+    staging.publish(path, timeout, old)?;
     Ok(stored)
 }
 
@@ -243,7 +248,13 @@ fn change_sframe(
         // The IDs start from zero again in a new directory.
         return Ok(None);
     }
-    let (header, tail) = header_and_tail(&info, &offsets, data_cbytes, true);
+    let (mut header, mut tail) = header_and_tail(&info, &offsets, data_cbytes, true);
+    let trailer_len = build_trailer(&info).len();
+    let offsets_len = tail.len() - trailer_len;
+    if offsets_len > 0 {
+        add_stamp(&mut header, &mut tail, offsets_len);
+    }
+    let trailer = tail.len() - trailer_len;
     let new = StoredFrame {
         file: None,
         index: None,
@@ -253,7 +264,7 @@ fn change_sframe(
         data_cbytes,
         is_sparse: true,
     };
-    publish_sframe_change(frame, new, &new_chunks, renamed, removed)
+    publish_sframe_change(frame, (new, trailer), &new_chunks, renamed, removed)
 }
 
 /// [`stored_frame_chunk`] for a chunk that may be shared.
@@ -279,7 +290,7 @@ fn stored_chunk(
 /// error.
 fn publish_sframe_change(
     old: &SparseFrame,
-    new: StoredFrame,
+    (new, trailer): (StoredFrame, usize),
     chunks: &[(u64, ChunkBytes)],
     renamed: Option<(u64, u64)>,
     removed: Vec<u64>,
@@ -305,11 +316,7 @@ fn publish_sframe_change(
     if !index.is_file() {
         return Ok(None);
     }
-    if FileIdentity::of(&index) != Some(old_file) {
-        return Err(StoreError::Changed);
-    }
-    if !old.is_in(&index_path) {
-        old.set_outdated();
+    if !old.is_in(dir) {
         return Err(StoreError::Changed);
     }
 
@@ -358,7 +365,7 @@ fn publish_sframe_change(
     match result {
         Ok(file) => {
             // Before a test hook can see it.
-            let new = old.next(new, removed, file);
+            let new = old.next(new, trailer, removed, file);
             after_sframe_step("index");
             Ok(Some(new))
         }
@@ -516,7 +523,9 @@ impl SframeStreamWriter {
         let index = [header, tail].concat();
         std::fs::write(self.staging.path().join("chunks.b2frame"), index)?;
         let (_change, timeout) = lock_sframe_writers(sframe_slot(&self.target));
-        self.staging.publish(&self.target, timeout).map(|_| ())
+        self.staging
+            .publish(&self.target, timeout, None)
+            .map(|_| ())
     }
 }
 
@@ -679,15 +688,22 @@ impl SframeStagingDir {
     /// by their paths, so it would change or remove those of the new one. Therefore a
     /// frame is only moved away with its lock, or if there are no locks at all.
     /// An error leaves the present one there if somebody has the lock for too long.
+    ///
+    /// If `old` is given, it is an error if the present one is another version.
     fn publish(
         mut self,
         target: &Path,
         timeout: Duration,
+        old: Option<&SparseFrame>,
     ) -> std::io::Result<Option<FileIdentity>> {
         let deadline = Instant::now() + timeout;
         loop {
             let lock = lock_sframe_index(&target.join("chunks.b2frame"), deadline)?;
             after_sframe_step("looked for index");
+            let is_locked = matches!(lock, SframeLock::Locked(_) | SframeLock::Unsupported);
+            if is_locked && old.is_some_and(|old| !old.is_in(target)) {
+                return Err(std::io::Error::other(FRAME_CHANGED));
+            }
             let published = match lock {
                 SframeLock::Missing => self.put_in_free_place(target)?,
                 lock => self.replace(target, lock)?,
@@ -1078,6 +1094,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("frame");
             write_filled_sframe(&path, 1, 3);
+            // A chunk as old as the index could be one of C with an ID that was used before.
+            for id in 0..3 {
+                let chunk = std::fs::File::options()
+                    .write(true)
+                    .open(sframe_chunk_path(&path, id));
+                let before = std::time::SystemTime::now() - Duration::from_secs(1);
+                chunk.unwrap().set_modified(before).unwrap();
+            }
             let (index, new_index) = (path.join("chunks.b2frame"), path.join("staging"));
             let append = move |_| {
                 std::fs::copy(&index, &new_index).unwrap();

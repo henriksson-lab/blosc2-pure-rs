@@ -116,8 +116,10 @@ impl Schunk {
         if let Some(frame) = self.borrowed_contiguous_frame() {
             return write_into(frame.len(), &|out| out.write_all(frame));
         }
-        let contents = self.last_contents();
-        let parts = self.frame_parts(&contents);
+        let present = self.present_to_save()?;
+        let schunk = present.get(self);
+        let contents = schunk.last_contents();
+        let parts = schunk.frame_parts(&contents);
         validate_info(&parts.info)?;
         let len = usize::try_from(parts.layout(false)?.frame_len());
         let len = len.map_err(|_| std::io::ErrorKind::OutOfMemory)?;

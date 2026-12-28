@@ -49,6 +49,9 @@ pub(super) trait ChunkSource: Send + Sync + std::fmt::Debug {
     /// Compressed bytes of a chunk, which were checked like those of a new one.
     fn read(&self, idx: usize) -> Result<ChunkBytes, &'static str>;
 
+    /// Chunks with the same place are the same one. `None` if the chunk takes no space.
+    fn place(&self, idx: usize) -> Option<u64>;
+
     /// Header of a chunk, without reading the rest of it.
     fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str>;
 
@@ -308,6 +311,41 @@ impl Contents {
             }
         }
         Ok(self.ends.get_or_init(|| ends))
+    }
+
+    /// The same chunks without any that are in a file.
+    pub(super) fn in_memory(&self) -> Result<Self, &'static str> {
+        // A small file can have the same chunk many times.
+        let mut known = std::collections::HashMap::new();
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(self.len())
+            .map_err(|_| "Failed to allocate the list of chunks")?;
+        for idx in 0..self.len() {
+            let (source, place) = match &self.table {
+                Table::Stored(source) => (Some(source), idx),
+                Table::Slots(all) => match &all[idx] {
+                    Slot::Stored(source, idx) => (Some(source), *idx),
+                    Slot::Memory(_) => (None, 0),
+                },
+            };
+            let place = source.and_then(|source| {
+                let address = Arc::as_ptr(source).cast::<()>() as usize;
+                Some((address, source.place(place)?))
+            });
+            let chunk = match place.and_then(|place| known.get(&place)) {
+                Some(chunk) => ChunkBytes::clone(chunk),
+                None => self.chunk(idx)?,
+            };
+            if let Some(place) = place {
+                known.insert(place, chunk.clone());
+            }
+            slots.push(Slot::Memory(chunk));
+        }
+        Ok(Self {
+            table: Table::Slots(slots),
+            ..self.clone()
+        })
     }
 
     pub(super) fn totals(&self) -> &Totals {

@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How long to wait for another process that is changing the same file.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,6 +48,11 @@ pub trait Storage: Send + Sync + Sized {
     /// False if another file has taken the place of this one.
     fn is_current(&self) -> bool {
         true
+    }
+    /// When it was written last, if any change since then would show another time. Times are
+    /// not exact, so this is only known for a file that was not written just now.
+    fn settled(&self) -> Option<SystemTime> {
+        None
     }
     /// The file that is there now.
     fn reopen(&self) -> io::Result<Self> {
@@ -302,6 +307,12 @@ impl Storage for DiskFile {
         if cfg!(unix) {
             let _ = self.file.unlock();
         }
+    }
+
+    fn settled(&self) -> Option<SystemTime> {
+        let modified = self.file.metadata().ok()?.modified().ok()?;
+        let age = SystemTime::now().duration_since(modified).ok()?;
+        (age > Duration::from_secs(2)).then_some(modified)
     }
 
     fn is_current(&self) -> bool {

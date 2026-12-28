@@ -154,11 +154,6 @@ impl Schunk {
             false => usize::MAX,
         }
     }
-
-    /// Whether one is a view of the other, or both are views.
-    pub(crate) fn shares_chunks_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.backing, &other.backing)
-    }
 }
 
 #[cfg(test)]

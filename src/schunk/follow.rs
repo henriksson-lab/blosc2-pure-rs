@@ -18,10 +18,12 @@ pub(super) struct Watch {
     offset: u64,
     /// Number of the lock at that time.
     seq: u64,
-    /// The frame file, or the index file of a sparse frame.
+    /// Only for contiguous frames.
     file: Option<FileIdentity>,
     /// Only for contiguous frames.
     mark: Option<Mark>,
+    /// Only for sparse frames.
+    index: Option<IndexFile>,
     /// What others have changed the frame to.
     present: Mutex<Option<Arc<LazySchunk>>>,
 }
@@ -34,6 +36,7 @@ impl Clone for Watch {
             seq: self.seq,
             file: self.file,
             mark: self.mark.clone(),
+            index: self.index,
             present: Mutex::new(lock_recovering(&self.present).clone()),
         }
     }
@@ -87,19 +90,20 @@ impl LazySchunk {
         let guard = lock.as_ref().map(FrameLock::shared).transpose();
         let guard = guard.map_err(lock_failed)?;
         let seq = guard.as_ref().map_or(0, FrameLockGuard::seq);
-        let watch = |file, mark| {
+        let watch = |file, mark, index| {
             Some(Watch {
                 lock: lock.clone(),
                 offset,
                 seq,
                 file,
                 mark,
+                index,
                 present: Mutex::default(),
             })
         };
         if is_frame_dir(path) {
             let mut schunk = frame::read_lazy_sframe_dir_at(path, offset)?;
-            schunk.watch = watch(schunk.sframe_index, None);
+            schunk.watch = watch(None, None, schunk.sframe_index);
             return Ok(schunk);
         }
         for _ in 0..TRIES {
@@ -114,7 +118,7 @@ impl LazySchunk {
             let is_same_file = |schunk: &Self| schunk.version.check(&metadata).is_ok();
             match schunk {
                 Ok(mut schunk) if before == after && before.is_some() && is_same_file(&schunk) => {
-                    schunk.watch = watch(FileIdentity::of(&metadata), before);
+                    schunk.watch = watch(FileIdentity::of(&metadata), before, None);
                     return Ok(schunk);
                 }
                 Err(err) if before == after => return Err(err),
@@ -142,8 +146,8 @@ impl LazySchunk {
     /// Those that do not use the lock are noticed by the file.
     fn is_present(&self, guard: &FrameLockGuard) -> bool {
         let is_present = |watch: &Watch| {
-            guard.is_current(watch.seq)
-                && watch.file.is_some_and(|file| file.is_at(&self.main_file()))
+            let file = watch.file.or(watch.index.map(|index| index.file));
+            guard.is_current(watch.seq) && file.is_some_and(|file| file.is_at(&self.main_file()))
         };
         self.watch.as_ref().is_some_and(is_present)
     }
@@ -195,8 +199,8 @@ impl LazySchunk {
                 None => {
                     let is_dir_same = std::fs::metadata(&self.path)
                         .is_ok_and(|dir| self.version.check(&dir).is_ok());
-                    let is_at = |file: FileIdentity| file.is_at(&self.main_file());
-                    is_dir_same && watch.file.is_some_and(is_at)
+                    let is_at = |index: IndexFile| index.is_at(&self.main_file());
+                    is_dir_same && watch.index.is_some_and(is_at)
                 }
             },
         };

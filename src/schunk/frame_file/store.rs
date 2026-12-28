@@ -198,6 +198,11 @@ impl ChunkSource for Snapshot<DiskFile> {
         }
     }
 
+    fn place(&self, idx: usize) -> Option<u64> {
+        let place = self.version.offsets.get(idx);
+        place.copied().filter(|place| place >> 63 == 0)
+    }
+
     fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str> {
         frame::usable_header(self.chunk_header(idx).map_err(read_error)?)
     }

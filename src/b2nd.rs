@@ -2511,12 +2511,25 @@ struct B2ndMetaDecode {
 /// before the write. A filter callback that runs for such a write gets an error
 /// if it writes to the array or its views, and must not wait for another thread
 /// that does so.
-#[derive(Clone)]
 pub struct B2ndArray {
     /// Shape descriptor stored as the b2nd metalayer.
     pub meta: B2ndMeta,
     /// Underlying owned super-chunk holding the compressed chunks.
     pub schunk: Schunk,
+}
+
+impl Clone for B2ndArray {
+    /// See [`Schunk::clone`].
+    fn clone(&self) -> Self {
+        let present = self.present();
+        if let Ok(Some(now)) = present.map(|present| present.other) {
+            return now;
+        }
+        Self {
+            meta: self.meta.clone(),
+            schunk: self.schunk.clone(),
+        }
+    }
 }
 
 /// See [`B2ndArray::present`].
@@ -3410,8 +3423,8 @@ impl B2ndArray {
         Ok(())
     }
 
-    /// Deep-copy this array, preserving fixed and variable-length user
-    /// metalayers.
+    /// A copy of this array in memory, with all metalayers. It needs memory for all compressed
+    /// chunks, see [`Schunk::copy_schunk`].
     pub fn copy_array(&self) -> Result<Self, &'static str> {
         let present = self.present()?;
         if let Some(array) = &present.other {
@@ -3506,20 +3519,12 @@ impl B2ndArray {
     /// Damaged data in them is then only found when they are read, as in C. The same goes
     /// for chunks that a view cannot decode, see [`Self::expand_dims_view`].
     pub fn concatenate_in_place(&mut self, other: &Self, axis: usize) -> Result<(), &'static str> {
+        // Also because a view of this array could not be read any more once the shape has
+        // changed.
+        let other = &other.without_frame()?;
         self.atomic_mutation(|array| {
-            let other = other.present()?;
-            let other = other.get();
             let mut new_meta = array.meta.clone();
             new_meta.shape = array.concatenated_shape(other, axis)?;
-            // A view of this array could not be read any more once the shape has changed.
-            let copy;
-            let other = match other.schunk.shares_chunks_with(&array.schunk) {
-                true => {
-                    copy = other.clone();
-                    &copy
-                }
-                false => other,
-            };
             let mut start = vec![0; array.meta.ndim()];
             start[axis] = array.meta.shape[axis];
             let slice = validate_slice_bounds(&new_meta, &start, &new_meta.shape)?;
@@ -3557,8 +3562,9 @@ impl B2ndArray {
         dparams: DParams,
         file: Option<NewFile<'_>>,
     ) -> Result<Self, BuildError> {
-        let (own, other) = (self.present()?, other.present()?);
-        let (own, other) = (own.get(), other.get());
+        let other = &other.without_frame()?;
+        let own = self.present()?;
+        let own = own.get();
         meta.shape = own.concatenated_shape(other, axis)?;
         b2nd_validate_cparams_for_array(&cparams)?;
         own.validate_destination_typesize(&cparams)?;
@@ -4585,6 +4591,16 @@ impl B2ndArray {
             other: other.transpose()?,
             _present: present,
         })
+    }
+
+    /// See [`Schunk::without_frame`].
+    fn without_frame(&self) -> Result<Self, &'static str> {
+        let present = self.present()?;
+        let now = present.get();
+        Ok(Self::from_parts(
+            now.meta.clone(),
+            now.schunk.without_frame()?,
+        ))
     }
 
     fn ensure_viewable_metalayers(&self) -> Result<(), &'static str> {

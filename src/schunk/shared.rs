@@ -76,6 +76,13 @@ pub(crate) struct Present {
     _guard: Option<FrameLockGuard>,
 }
 
+impl Present {
+    /// `own` is the schunk that this was made from.
+    pub(super) fn get<'a>(&'a self, own: &'a Schunk) -> &'a Schunk {
+        self.schunk.as_ref().unwrap_or(own)
+    }
+}
+
 /// Writers take turns in the order of their tickets.
 #[derive(Debug, Default)]
 pub(super) struct WriterTurns {
@@ -461,6 +468,30 @@ impl Schunk {
             None => None,
         };
         Ok((guard, fresh))
+    }
+
+    /// This schunk without its frame, for reading while another frame is locked. Two locks at
+    /// once could wait for each other. The chunks of a locked frame are read into memory if
+    /// these are not many. Otherwise, reading them later gives an error if somebody else
+    /// overwrote them meanwhile.
+    pub(crate) fn without_frame(&self) -> Result<Self, &'static str> {
+        let present = self.present()?;
+        let now = present.schunk.as_ref().unwrap_or(self);
+        let mut contents = now.last_contents();
+        let cbytes = contents.totals().cbytes.max(0) as u64;
+        if present._guard.is_some() && cbytes <= frame_file::REWRITE_LIMIT {
+            contents = Arc::new(contents.in_memory()?);
+        }
+        let mut copy = now.with_backing(Backing::new(contents, None));
+        (copy.chunksize, copy.variable_chunks) = now.current_chunksize();
+        copy.set_totals(copy.last_contents().totals());
+        (copy.seen_changes, copy.seen_refreshes) = (0, 0);
+        Ok(copy)
+    }
+
+    /// [`Self::present`] for writing it somewhere.
+    pub(super) fn present_to_save(&self) -> std::io::Result<Present> {
+        self.present().map_err(std::io::Error::other)
     }
 
     /// For reading several things that belong together, see [`Present`].
