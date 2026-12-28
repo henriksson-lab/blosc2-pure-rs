@@ -1187,3 +1187,49 @@ fn c_reads_vlmetalayers_of_zeros() {
         ffi::blosc2_schunk_free(c_schunk);
     }
 }
+
+/// Like C's `test_resize_frame_growth.c`: an array that grows in many small steps does not
+/// get a larger file with each of them. C allows 4096 bytes more than for an array that is
+/// written at once. Here it is the room of a few chunks, however long the array is, because
+/// chunks in use are never overwritten.
+#[test]
+fn many_small_resizes_do_not_bloat_the_file() {
+    const ITEMS: i64 = 300_000;
+    const STEP: i64 = 1000;
+    let bytes =
+        |items: std::ops::Range<i64>| -> Vec<u8> { items.flat_map(i64::to_le_bytes).collect() };
+    let new_array = |data: &[u8]| {
+        let shape = vec![data.len() as i64 / 8];
+        let meta = B2ndMeta::new(shape, vec![16384], vec![256], "<i8", 0).unwrap();
+        let cparams = CParams {
+            typesize: 8,
+            ..Default::default()
+        };
+        B2ndArray::from_dense_buffer(meta, data, cparams, DParams::default()).unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let [grown, whole] = ["grown", "whole"].map(|name| dir.path().join(name));
+    let all = bytes(0..ITEMS);
+    let save = |path: &std::path::Path, data: &[u8]| {
+        let array = new_array(data);
+        array.schunk.write_contiguous_frame_path(path).unwrap();
+    };
+    save(&whole, &all);
+    save(&grown, &[]);
+    let mut array = B2ndArray::open(&grown).unwrap();
+    for start in (0..ITEMS).step_by(STEP as usize) {
+        let stop = start + STEP;
+        array.resize(vec![stop]).unwrap();
+        array
+            .set_slice(&[start], &[stop], &bytes(start..stop))
+            .unwrap();
+    }
+    let [grown_len, whole_len] =
+        [&grown, &whole].map(|path| std::fs::metadata(path).unwrap().len());
+    assert!(B2ndArray::open(&grown).unwrap().to_dense_buffer().unwrap() == all);
+    let chunk_len = whole_len / (ITEMS as u64 / 16384);
+    assert!(
+        grown_len <= whole_len + 6 * chunk_len,
+        "{grown_len} {whole_len}"
+    );
+}
