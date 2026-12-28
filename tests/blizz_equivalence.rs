@@ -801,9 +801,9 @@ fn arrays_work_both_ways() {
             // The same chunks, if the threads of C do not change their order.
             if cparams.nthreads == 1 {
                 for (i, (chunk, _)) in c_chunks((*theirs).sc).iter().enumerate() {
-                    let own = ours.schunk.compressed_chunk_bytes(i as i64).unwrap();
+                    let own = ours.schunk.chunk(i as i64).unwrap();
                     if !is_only_a_mark(chunk) {
-                        assert_same(own, chunk, &format!("round {round}, chunk {i}"));
+                        assert_same(&own, chunk, &format!("round {round}, chunk {i}"));
                     }
                 }
             }
