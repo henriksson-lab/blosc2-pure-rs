@@ -4,7 +4,8 @@
 use blosc2_pure_rs::b2nd::{b2nd_get_slice_nchunks, B2ndArray, B2ndMeta};
 use blosc2_pure_rs::compress::{decompress, CContext, CParams, DParams, PostfilterParams};
 use blosc2_pure_rs::constants::{
-    BLOSC2_ERROR_INVALID_PARAM, BLOSC_LZ4, BLOSC_SHUFFLE, BLOSC_TRUNC_PREC, BLOSC_ZLIB,
+    BLOSC2_ERROR_INVALID_HEADER, BLOSC2_ERROR_INVALID_PARAM, BLOSC_LZ4, BLOSC_SHUFFLE,
+    BLOSC_TRUNC_PREC, BLOSC_ZLIB,
 };
 use blosc2_pure_rs::header::ChunkHeader;
 use blosc2_pure_rs::schunk::*;
@@ -120,17 +121,18 @@ fn reads_with_a_damaged_typesize_do_not_allocate_their_output() {
     }
     let size = 0x1300_0001;
     // With 0 the frame has chunks of any size. Other wrong sizes do not get past opening.
-    for chunksize in [None, Some(0)] {
-        let (frame, _) = frame_with_typesize(size, chunksize);
-        let array = B2ndArray::from_contiguous_frame(&frame).unwrap();
-        for (name, read) in &reads {
-            let (result, mb) = allocated_mb(|| read(&array));
-            assert!(result.is_err(), "{name}");
-            assert!(mb < 4, "{name}: {mb} MB");
-        }
+    let (frame, _) = frame_with_typesize(size, Some(0));
+    let array = B2ndArray::from_contiguous_frame(&frame).unwrap();
+    for (name, read) in &reads {
+        let (result, mb) = allocated_mb(|| read(&array));
+        assert!(result.is_err(), "{name}");
+        assert!(mb < 4, "{name}: {mb} MB");
     }
-    let (frame, _) = frame_with_typesize(size, Some(size));
-    assert!(B2ndArray::from_contiguous_frame(&frame).is_err());
+    for chunksize in [None, Some(size)] {
+        let (frame, _) = frame_with_typesize(size, chunksize);
+        let (result, mb) = allocated_mb(|| B2ndArray::from_contiguous_frame(&frame));
+        assert!(result.is_err() && mb < 4, "{mb} MB");
+    }
 }
 
 /// With huge items or shapes, a slice could seem to touch millions of chunks.
@@ -167,7 +169,7 @@ fn slices_only_list_chunks_that_exist() {
         .add_metalayer("b2nd", &meta.serialize().unwrap())
         .unwrap();
     let (result, mb) = allocated_mb(|| blosc2_get_slice_nchunks(&schunk, &[0], &[1 << 20]));
-    assert_eq!(result, (invalid, None));
+    assert_eq!(result, (i64::from(BLOSC2_ERROR_INVALID_HEADER), None));
     assert!(mb < 4, "{mb} MB");
     let array = B2ndArray::zeros(meta, cparams, DParams::default()).unwrap();
     let (count, chunks) = b2nd_get_slice_nchunks(&array, &[5], &[i64::MAX / 2]);

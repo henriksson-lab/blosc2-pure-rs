@@ -19,8 +19,8 @@ thread_local! {
 }
 
 fn map_items(input: &[u8], output: &mut [u8], f: impl Fn(i32) -> i32) {
-    for (item, out) in input.chunks_exact(4).zip(output.chunks_exact_mut(4)) {
-        out.copy_from_slice(&f(i32::from_le_bytes(item.try_into().unwrap())).to_le_bytes());
+    for (item, out) in input.as_chunks().0.iter().zip(output.as_chunks_mut().0) {
+        *out = f(i32::from_le_bytes(*item)).to_le_bytes();
     }
 }
 

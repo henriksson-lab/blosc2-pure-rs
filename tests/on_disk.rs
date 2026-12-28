@@ -163,10 +163,9 @@ const NITEMS: usize = 20_000;
 const STAMP: i32 = 1 << 20;
 
 fn stamp_prefilter(params: &mut PrefilterParams<'_>) -> i32 {
-    let items = params.input.chunks_exact(4);
-    for (item, out) in items.zip(params.output.chunks_exact_mut(4)) {
-        let item = i32::from_le_bytes(item.try_into().unwrap());
-        out.copy_from_slice(&(item + params.nchunk as i32 * STAMP).to_le_bytes());
+    let (items, _) = params.input.as_chunks();
+    for (item, out) in items.iter().zip(params.output.as_chunks_mut().0) {
+        *out = (i32::from_le_bytes(*item) + params.nchunk as i32 * STAMP).to_le_bytes();
     }
     0
 }
