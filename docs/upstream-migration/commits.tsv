@@ -425,7 +425,7 @@ M6	cbed864b	2026-11-09	speed	prefetch: check for GPFS once per thread and file s
 M6	d5ab9b85	2026-11-10	speed	prefetch: populate only where the kernel can, and do not ask the page cache then		blosc2.c prefetch.c	skipped: only for mapped files, which we do not have
 M6	1ed2aab0	2026-11-11	release	Getting ready for release 3.6.1		blosc2.h	skipped: release
 M6	9168d0c0	2026-11-11	release	Post 3.6.1 release actions done		blosc2.h	skipped: release
-M6	a2f6f843	2026-11-12	docs/build	Update bundled LZ4 from 1.10.0 to 1.11.1			open: LZ4 is still 1.10.0 here
+M6	a2f6f843	2026-11-12	docs/build	Update bundled LZ4 from 1.10.0 to 1.11.1			open: comes with 680ccb7
 M6	b9cf2730	2026-11-12	release	Getting ready for release 3.6.2		blosc2.h	skipped: release
 M7	1f25f0e9	2026-11-12	release	Post 3.6.2 release actions done		blosc2.h	skipped: release
 M7	bd4f49c0	2026-11-13	speed	Reuse LZ4 worker state and reduce scheduler locking		blosc2.c	skipped after measuring: reuse changes no bytes in C (LZ4 1.10.0 and 1.11.1 alone, and C-Blosc2 with and without it, 5760 chunks). It gains speed only for streams below 1 KB (64 bytes x2, 256 bytes +28 %), and lz4-pure-rs has only a full reset under the name LZ4_compress_fast_extState_fastReset. test_dict_lz4_content.c ported (1a54c7e)
@@ -475,7 +475,7 @@ M7	07ca278c	2026-11-23	port	Preserve schunk->typesize > 255 when copying super-c
 M7	e05be041	2026-11-24	check	b2nd: deep-copy vlmetalayers in views to prevent double free (fixes #876)		b2nd.c	had it: tests/stored_chunks.rs (738ac47)
 M7	01e7b082	2026-11-24	port	ZFP: allow compressed blocks smaller than 8 bytes for ZFP_BIT_STREAM_WORD_SIZE < 64 (fixes #893)		blosc2-zfp.c	had it: streams below 8 bytes tested (3df9f1b)
 M7	0fab8ee6	2026-11-24	port	Propagate frame close errors and add blosc2_schunk_flush/b2nd_flush (fixes #848)		b2nd.c b2nd.h blosc2.h frame.c frame.h schunk.c	ported (a544e5f): flush() of Schunk and B2ndArray, blosc2_schunk_flush, b2nd_flush; errors of close() alone are not seen, as the standard library hides them
-M7	f6a89698	2026-11-23	docs/build	Update bundled Zstd to 1.6.0 (fixes CVE-2026-124851)			open: Zstd is still 1.5.7 here
+M7	f6a89698	2026-11-23	docs/build	Update bundled Zstd to 1.6.0 (fixes CVE-2026-124851)			had it: zstd-pure-rs follows 1.6.0; the version that we report said 1.5.7 until 680ccb7
 M7	4f99b7a7	2026-11-23	n/a	Fix label followed by a declaration in BloscLZ		blosclz.c	skipped: only about C syntax
 M7	365a4030	2026-11-24	blosclz	BloscLZ: make HTAB_GET and short-match row lookup branchless; simplify far-distance check		blosclz.c	ported (final form, combined in f58dee6)
 M7	f272a2c9	2026-11-25	release	Getting ready for release 3.9.0		blosc2.h	skipped: release

@@ -5,7 +5,7 @@ Written 2026-12-28, tested with a prototype. The prototype, a C test driver and 
 Decided 2026-12-28: large edits switch every 64 MB of chunks; a large frame that has no room because other data follow it
 gives an error instead of a rewrite. "Large" is over 64 MB for the new file, which can be set (`Options::rewrite_limit`).
 
-Steps 1 to 7 are done. Step 6 is `src/schunk/frame_file/`; `Schunk` uses it for attached contiguous frames, with all chunks still in memory. Where it differs from the prototype, the text below describes the
+Steps 1 to 9 and `compact()` are done, see "Order of steps". Step 6 is `src/schunk/frame_file/`, which `Schunk` uses for attached contiguous frames. Where it differs from the prototype, the text below describes the
 Rust version. Its formats of the list and the marker have new magic numbers, so files of the prototype just count as files without a list.
 
 ## Answer
@@ -18,10 +18,10 @@ Rust version. Its formats of the list and the marker have new magic numbers, so 
 3. Freed space is used again. Under long random editing 2-10% of the file stays unused, up to about 17% for small files.
 4. C 3.1.5, 3.2.3, 3.3.3, 3.4.1, 3.5.0, 3.6.2, 3.9.2 and `9f8723d1` open, read and edit such files.
 
-Three things in the plan have to change:
+Three things in the first plan had to change:
 
 - **Gaps cannot be found from the offsets, and reading all headers is too slow on a cold disk** (about 6 hours for a
-  million chunks one by one on `/big`, 1 hour with 32 at once). So we store a list of free space where C ignores it and drops
+  million chunks one by one, 1 hour with 32 at once). So we store a list of free space where C ignores it and drops
   it as soon as it edits the chunks.
 - **Plain best fit makes the file grow without end.** The space behind the last chunk must only be used when nothing else fits.
 - **C keeps its own faults on these files**: one update that changes a chunk's size still moves everything behind it, and a
@@ -314,7 +314,7 @@ C's in-place updates have all of these, and one more: between moving data and wr
 
 ## In memory
 
-### How it is now
+### How it was before step 1
 - `Schunk.chunks: Vec<Vec<u8>>` is public. Outside of tests, `schunk.rs` uses `.chunks` on 179 lines. `b2nd.rs` does not
   use it at all: it goes through `chunk_snapshot`, `replace_chunks`, `rearrange_chunks` and `chunk_writer`. **The b2nd layer is nearly ready.**
 - Tests use it on about 60 lines in `schunk.rs`, 15 in `b2nd.rs`, and in 14 files in `tests/` and `benches/`.
@@ -369,9 +369,9 @@ struct FreeSpace { by_place: BTreeMap<u64, u64>, by_size: BTreeSet<(u64, u64)>, 
   needs the size of every chunk before it, that is all headers, as in C. We could store the sizes next to the free list later.
 - `LazySchunk` becomes a `Schunk` opened for reading.
 
-### Large edits need a decision
-Space freed within an edit is not free yet. Overwriting a whole 1 TB array in one atomic edit would need 1 TB more. I propose: `set_slice` and
-similar calls switch after every 64 MB of chunks, so each part is atomic but not the whole (C does it chunk by chunk). For
+### Large edits
+Space freed within an edit is not free yet. Overwriting a whole 1 TB array in one atomic edit would need 1 TB more. So `set_slice` and
+similar calls switch after every 48 MB of chunks (`FrameFile` itself after 64 MB), and each part is atomic but not the whole (C does it chunk by chunk). For
 begin/end updates (`updates.rs`, C `57f90db5`): new chunks wait in memory, and chunks and index are written once at the end, or earlier when 48 MB wait. C writes
 the index with each change instead, and closes the gaps at the end. If writing fails, the schunk goes back to what the file has.
 
@@ -462,8 +462,8 @@ and reads up to 32 headers. The last run was with a load of about 20.
   insertions, appends and deletes 25-60 ms and at most 74 MB, reading a slice 0.03 ms.
 
 ## Risks and open points
-1. **Decision: switch large edits in parts** (64 MB), not as a whole. See above.
-2. **Decision: other data behind the frame and no room:** error or full rewrite. I would give an error above a size limit.
+1. Decided: large edits switch in parts, not as a whole. See above.
+2. Decided: if other data are behind the frame and leave no room, there is an error above 64 MB, and a full rewrite below.
 3. Another C version could start to refuse bytes between index and trailer. Eight versions from 3.1.5 to `9f8723d1` accept them, and python-blosc2 4.1.2
    (C 2.23.1) reads such a file. If it ever happens, the list can move before the index, into the reserve, with the same hash.
 4. The format description says chunks are stored "one after the other". The files are valid for all C versions tried, but not by that sentence. Worth

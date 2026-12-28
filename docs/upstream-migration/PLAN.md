@@ -1,12 +1,21 @@
 # blosc2-rs: migration to current C-Blosc2
 
-Written 2026-12-28. Progress is in the `status` column of `commits.tsv` and in the git history.
+Written 2026-12-28, before the work. What became of each commit is in the `status` column of `commits.tsv`, and what changed for users in
+`COMPATIBILITY.md`. The text below is the plan as it was; where it says "now" or "ours", it means `372328d`.
+
+**State:** M0 to M8 and S are done, except for what `commits.tsv` marks as `open`:
+
+- `57f90db5`: begin and end of updates, and `compact()` for super-chunks and arrays
+- `1aae9481`: slices of arrays without a buffer of one chunk, which is only about speed
+- `a2f6f843`: LZ4 1.11.1, which `680ccb7` brings
+
+M9: the public functions were compared. The version constants still say 3.1.5, and changes of the API that follow from the comparison are open.
 
 - From: `22e744e0` (2026-04-10, "3.0.0.dev"). Our `c-blosc2/` matches it exactly.
 - To: `9f8723d1` (2026-12-21, after v3.10.1). Fixed target; anything newer is a separate, small step at the end.
 - 551 commits. 68 are release bumps, 5 merges, 124 only docs, build or tests. 354 touch the library.
 - Every commit has a line in `commits.tsv`: milestone, kind, status. The kinds are a first
-  guess from titles, files and release notes; the diffs have not been read yet.
+  guess from titles, files and release notes. Where the diff showed something else, the status says so.
 
 | kind | meaning | commits |
 |---|---|---|
@@ -18,7 +27,7 @@ Written 2026-12-28. Progress is in the `status` column of `commits.tsv` and in t
 | n/a | C threads, C memory handling, C platforms: confirm and skip | 71 |
 
 ## Requirements that upstream does not meet
-From the user, 2026-12-28: files can reach 1 TB. Those who edit files probably have the largest ones, and edit
+Files can reach 1 TB. Those who edit files probably have the largest ones, and edit
 them often. So "written once, read many times" is NOT the case to design for.
 
 1. Opening, reading a chunk and changing a chunk must not depend on the size of the data. Only the index
@@ -27,7 +36,7 @@ them often. So "written once, read many times" is NOT the case to design for.
 3. A crash leaves the old or the new version.
 4. Files stay readable and writable by C.
 
-Where things stand:
+Where things stood:
 
 - **Ours: fails 1 and 2.** `Schunk` holds all chunks in memory (`pub chunks: Vec<Vec<u8>>`), and opening reads
   everything. A 1 TB file cannot be opened for editing. This also holds for the sparse frames of `372328d`:
