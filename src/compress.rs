@@ -1857,11 +1857,11 @@ pub(crate) fn checked_blocksize(cparams: &CParams, nbytes: i32) -> Result<i32, &
 /// Compute the automatic blocksize (stune algorithm), or clip an explicit one to `nbytes`.
 ///
 /// Automatic blocksizes are at most 4 MiB, far below `BLOSC2_MAXBLOCKSIZE`.
-/// Like C, this needs the typesize before it is capped by [`normalized_cparams`], so that
-/// blocks hold whole items.
+/// Like in C, items of more than 255 bytes count as single bytes here, as they do in the
+/// chunk header: readers divide the chunk by the blocksize in the header.
 pub(crate) fn compute_blocksize(cparams: &CParams, nbytes: i32) -> i32 {
     let clevel = cparams.clevel as i32;
-    let typesize = cparams.typesize;
+    let typesize = normalized_typesize(cparams.typesize);
 
     if nbytes < typesize {
         return 1;
@@ -1934,11 +1934,22 @@ pub(crate) fn compute_blocksize(cparams: &CParams, nbytes: i32) -> i32 {
         }
     }
 
-    if is_blizz {
-        // Threads take whole blocks, so give each of them one if the blocks stay large enough.
-        let threads = i32::from(cparams.nthreads.max(1));
+    // Threads take whole blocks, so the fast codecs get smaller ones if several threads can
+    // share the work. The number of blocks to aim for is the largest power of two up to
+    // nthreads. Blizz does this with one thread too, which limits its blocks to `nbytes`.
+    let threads = i32::from(cparams.nthreads.max(1));
+    let is_fast = matches!(cparams.compcode, BLOSC_BLOSCLZ | BLOSC_LZ4) && clevel > 0;
+    if is_blizz || (is_fast && threads > 1) {
         let target_blocks = 1 << threads.ilog2();
-        blocksize = blocksize.min((nbytes / target_blocks).max(32 * 1024));
+        let min_limit = if is_blizz {
+            32 * 1024
+        } else if do_split {
+            // Split blocks need more room to keep useful history in each byte plane.
+            128 * 1024
+        } else {
+            64 * 1024
+        };
+        blocksize = blocksize.min((nbytes / target_blocks).max(min_limit));
     }
 
     if blocksize > nbytes {
@@ -4455,9 +4466,9 @@ fn compress_chunk_impl(
     let schunk_typesize = schunk_filter_typesize(cparams.schunk, cparams.typesize);
     let nbytes = src.len() as i32;
     let blocksize = checked_blocksize(cparams, nbytes)? as usize;
-    let less_than_an_item = nbytes < cparams.typesize;
     let normalized_cparams = normalized_cparams_cow(cparams);
     let cparams: &CParams = &normalized_cparams;
+    let less_than_an_item = nbytes < cparams.typesize;
 
     // Handle empty input
     if nbytes == 0 {
@@ -5032,14 +5043,20 @@ fn compress_chunk_impl(
 /// but compresses each chunk single-threaded.
 pub fn compress_many(buffers: &[&[u8]], cparams: &CParams) -> Result<Vec<Vec<u8>>, &'static str> {
     if let Some((pool, _)) = thread_pool_for_jobs(cparams.nthreads, buffers.len()) {
-        let per_chunk_params = CParams {
-            nthreads: 1,
-            ..cparams.clone()
-        };
         pool.install(|| {
             buffers
                 .par_iter()
-                .map(|buffer| compress(buffer, &per_chunk_params))
+                .map(|buffer| {
+                    validate_cparams(cparams, buffer.len())?;
+                    let per_chunk_params = CParams {
+                        // Not the one for a single thread: the chunk does not depend on
+                        // how many buffers there are.
+                        blocksize: compute_blocksize(cparams, buffer.len() as i32),
+                        nthreads: 1,
+                        ..cparams.clone()
+                    };
+                    compress(buffer, &per_chunk_params)
+                })
                 .collect()
         })
     } else {
@@ -11182,7 +11199,12 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(i, &byte)| if i / 50_000 % 3 == 0 { 7 } else { byte })
             .collect();
-        for (data, blocksize) in [(&noise, 0), (&mixed, 0), (&mixed, 4096), (&mixed, 1 << 20)] {
+        for (data, blocksize) in [
+            (&noise, 1 << 18),
+            (&mixed, 1 << 18),
+            (&mixed, 4096),
+            (&mixed, 1 << 20),
+        ] {
             let cparams = |nthreads| CParams {
                 compcode: BLOSC_LZ4,
                 typesize: 4,
@@ -12964,50 +12986,50 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_blocks_hold_whole_items_above_255_bytes() {
-        fn whole_items_prefilter(params: &mut PrefilterParams<'_>) -> i32 {
-            params.output.copy_from_slice(params.input);
-            i32::from(params.output_offset % 300 != 0 || params.input.len() % 300 != 0)
-        }
+    fn test_items_above_255_bytes_are_blocked_like_single_bytes() {
         let data: Vec<u8> = (0..600_000u32).map(|i| (i % 300 / 3) as u8).collect();
-        for (blocksize, expected) in [(0, 130_800), (1000, 900)] {
+        for (blocksize, expected) in [(0, 65_536), (1000, 1000), (900, 900)] {
             let cparams = CParams {
                 compcode: BLOSC_LZ4,
                 typesize: 300,
                 blocksize,
-                prefilter: Some(whole_items_prefilter),
                 ..Default::default()
             };
             let chunk = compress(&data, &cparams).unwrap();
             assert_eq!(chunk_sizes(&chunk).unwrap().2, expected);
             assert_eq!(decompress(&chunk).unwrap(), data);
+            let bytes = CParams {
+                typesize: 1,
+                ..cparams.clone()
+            };
+            assert_eq!(chunk, compress(&data, &bytes).unwrap());
             let zeros =
                 special_chunk_with_cparams_no_env(BLOSC2_SPECIAL_ZERO, data.len(), &cparams, None)
                     .unwrap();
             assert_eq!(chunk_sizes(&zeros).unwrap().2, expected);
         }
 
-        // The largest typesize does not overflow the automatic blocksize.
         let cparams = CParams {
             clevel: 9,
             typesize: BLOSC2_MAXTYPESIZE as i32,
             splitmode: BLOSC_ALWAYS_SPLIT,
             ..Default::default()
         };
-        assert_eq!(compute_blocksize(&cparams, i32::MAX), 4 * 1024 * 1024);
+        assert_eq!(compute_blocksize(&cparams, i32::MAX), 512 * 1024);
 
-        // A chunk with the blocksize of older versions can still be changed in place.
+        // Chunks with the blocks of older versions, which held whole items, can still be
+        // changed in place.
         let cparams = CParams {
             compcode: BLOSC_LZ4,
             typesize: 300,
             ..Default::default()
         };
         let old_cparams = CParams {
-            typesize: 1,
+            blocksize: 130_800,
             ..cparams.clone()
         };
         let old = compress(&data, &old_cparams).unwrap();
-        assert_eq!(chunk_sizes(&old).unwrap().2, 65_536);
+        assert_eq!(chunk_sizes(&old).unwrap().2, 130_800);
         let updated = replace_aligned_blocks(&old, 65_400, &[9; 300], &cparams)
             .unwrap()
             .unwrap();
@@ -13081,7 +13103,7 @@ pub(crate) mod tests {
         }
         let mut data = noisy_bytes(60_000);
         data.extend((0..60_000u32).map(|i| (i / 400) as u8));
-        for blocksize in [0, 1000, 8192] {
+        for blocksize in [1 << 18, 1000, 8192] {
             for filters in [[0; 6], [0, 0, 0, 0, BLOSC_DELTA, BLOSC_SHUFFLE]] {
                 let mut cparams = CParams {
                     compcode: BLOSC_LZ4,
@@ -13573,7 +13595,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_less_than_an_item_is_stored_raw() {
-        for (len, typesize) in [(299, 300), (3000, 5000), (100, 255), (40, 41)] {
+        for (len, typesize) in [(250, 251), (100, 255), (40, 41)] {
             for data in [vec![0; len], vec![7; len], noisy_bytes(len)] {
                 let cparams = CParams {
                     typesize,
@@ -17616,6 +17638,8 @@ pub(crate) mod tests {
             compcode: BLOSC_LZ4,
             clevel: 5,
             typesize: 4,
+            // The automatic size depends on the number of threads.
+            blocksize: 32 * 1024,
             nthreads: 1,
             ..Default::default()
         };

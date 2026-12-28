@@ -3445,7 +3445,7 @@ fn test_c_reads_chunks_with_unusual_blocks_and_delta() {
     let cases = [
         (300, 0, BLOSC_FORWARD_COMPAT_SPLIT, shuffle, true),
         (300, 0, BLOSC_FORWARD_COMPAT_SPLIT, delta, true),
-        (300, 1000, BLOSC_FORWARD_COMPAT_SPLIT, shuffle, false),
+        (300, 1000, BLOSC_FORWARD_COMPAT_SPLIT, shuffle, true),
         (300, 900, BLOSC_ALWAYS_SPLIT, shuffle, true),
         (240, 100, BLOSC_ALWAYS_SPLIT, shuffle, false),
         (2, 0, BLOSC_FORWARD_COMPAT_SPLIT, delta, true),
@@ -3558,6 +3558,16 @@ fn test_c_reads_frame_with_items_above_255_bytes() {
             assert_eq!(&reopened.decompress_chunk(idx as i64).unwrap(), expected);
         }
     }
+}
+
+fn compress_with_room_for_raw(data: &[u8], cparams: &CParams) -> Vec<u8> {
+    let mut chunk = vec![0u8; data.len() + BLOSC2_MAX_OVERHEAD];
+    let len = blosc2_create_cctx(cparams.clone())
+        .unwrap()
+        .compress_into(data, &mut chunk)
+        .unwrap();
+    chunk.truncate(len);
+    chunk
 }
 
 fn c_compress_with_room_for_raw(data: &[u8], cparams: &CParams) -> Vec<u8> {
@@ -3693,7 +3703,7 @@ fn test_less_than_an_item_gives_the_bytes_of_c() {
                     filters,
                     ..Default::default()
                 };
-                let chunk = compress(&data, &cparams).unwrap();
+                let chunk = compress_with_room_for_raw(&data, &cparams);
                 assert_eq!(chunk, c_compress_with_room_for_raw(&data, &cparams));
                 let mut schunk = Schunk::new(cparams, DParams::default());
                 schunk.append_buffer(&data).unwrap();
@@ -3702,6 +3712,83 @@ fn test_less_than_an_item_gives_the_bytes_of_c() {
             }
         }
     }
+}
+
+/// The automatic block sizes, for any number of threads, and those of large items.
+#[test]
+fn test_block_sizes_match_c() {
+    let _b = init_blosc2();
+    if !c_version_is_at_least(3, 10, 2) {
+        return;
+    }
+    let mut rng = Rng(0x5DEE_CE66_D1CE_4E5B);
+    let data: Vec<u8> = (0..3_000_000usize)
+        .map(|i| ((i * 7) ^ (i >> 5)) as u8)
+        .collect();
+    for _ in 0..400 {
+        let mut filters = [0; BLOSC2_MAX_FILTERS];
+        filters[5] = [BLOSC_NOFILTER, BLOSC_SHUFFLE, BLOSC_BITSHUFFLE][rng.below(3)];
+        let cparams = CParams {
+            compcode: [
+                BLOSC_BLOSCLZ,
+                BLOSC_LZ4,
+                BLOSC_LZ4HC,
+                BLOSC_ZLIB,
+                BLOSC_ZSTD,
+            ][rng.below(5)],
+            // High levels of the slow codecs take too long here.
+            clevel: 1 + rng.below(5) as u8,
+            typesize: [1, 2, 3, 4, 8, 16, 17, 255, 256, 300, 1000][rng.below(11)],
+            blocksize: [0, 0, 0, 1, 1000, 77_777][rng.below(6)],
+            splitmode: 1 + rng.below(4) as i32,
+            nthreads: 1 + rng.below(20) as i16,
+            filters,
+            ..Default::default()
+        };
+        let cparams = CParams {
+            clevel: if matches!(cparams.compcode, BLOSC_BLOSCLZ | BLOSC_LZ4) {
+                rng.below(10) as u8
+            } else {
+                cparams.clevel
+            },
+            ..cparams
+        };
+        let bits = 1 + rng.below(21);
+        let nbytes = 1 + rng.below(1 << bits);
+        let src = &data[..nbytes];
+        let rust = compress_with_room_for_raw(src, &cparams);
+        let c = c_compress_all(src, &cparams);
+        // Version, codec, flags, typesize, nbytes and blocksize.
+        assert_eq!(rust[..12], c[..12], "nbytes {nbytes} {cparams:?}");
+        // Zeros are for whole items only.
+        if nbytes.is_multiple_of(cparams.typesize as usize) {
+            let rust = blosc2_chunk_zeros_with_cparams(nbytes, &cparams).unwrap();
+            let c = c_zeros_chunk(nbytes, &cparams);
+            assert_eq!(rust, c, "nbytes {nbytes} {cparams:?}");
+        }
+    }
+}
+
+fn c_zeros_chunk(nbytes: usize, cparams: &CParams) -> Vec<u8> {
+    let mut chunk = vec![0u8; BLOSC_EXTENDED_HEADER_LENGTH];
+    let rc = unsafe {
+        let mut c_cparams = ffi::blosc2_get_blosc2_cparams_defaults();
+        c_cparams.compcode = cparams.compcode;
+        c_cparams.clevel = cparams.clevel;
+        c_cparams.typesize = cparams.typesize;
+        c_cparams.blocksize = cparams.blocksize;
+        c_cparams.splitmode = cparams.splitmode;
+        c_cparams.filters = cparams.filters;
+        c_cparams.nthreads = cparams.nthreads;
+        ffi::blosc2_chunk_zeros(
+            c_cparams,
+            nbytes as i32,
+            chunk.as_mut_ptr().cast(),
+            chunk.len() as i32,
+        )
+    };
+    assert_eq!(rc, chunk.len() as i32);
+    chunk
 }
 
 /// First chunk of a B2ND array that C makes from `data`, or C's error code.
@@ -3961,7 +4048,7 @@ fn c_compress_all(data: &[u8], cparams: &CParams) -> Vec<u8> {
         c_cparams.blocksize = cparams.blocksize;
         c_cparams.splitmode = cparams.splitmode;
         c_cparams.filters = cparams.filters;
-        c_cparams.nthreads = 1;
+        c_cparams.nthreads = cparams.nthreads;
         let ctx = ffi::blosc2_create_cctx(c_cparams);
         // C may write to its input.
         let mut src = data.to_vec();
