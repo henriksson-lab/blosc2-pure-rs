@@ -3,7 +3,10 @@
 Written 2026-12-28, tested with a prototype. The prototype, a C test driver and the simulations are in `prototype/`.
 
 Decided 2026-12-28: large edits switch every 64 MB of chunks; a large frame that has no room because other data follow it
-gives an error instead of a rewrite.
+gives an error instead of a rewrite. "Large" is over 64 MB for the new file, which can be set (`Options::rewrite_limit`).
+
+Step 6 is done: `src/schunk/frame_file/`, not used by `Schunk` yet. Where it differs from the prototype, the text below describes the
+Rust version. Its formats of the list and the marker have new magic numbers, so files of the prototype just count as files without a list.
 
 ## Answer
 **It works.** All four conditions can be met:
@@ -49,9 +52,11 @@ Not checked by C: overlaps, gaps, order, and `cbytes` against the sum of the chu
   Without it, every append would leave a gap as large as the index.
 - **Free list**, directly before the trailer:
 
-      compressed (start, length) pairs | "b2free\0\1" | count u32 | length of the pairs u32 | end of the last chunk i64 | hash 16 bytes
+      compressed pairs of u64 | "b2free\0\2" | count u32 | length of the pairs u32 | flags u32 | 0 u32 | XXH64
 
-  The hash covers `cbytes`, `header_len`, the bytes of the index and the list. The space from the last chunk to the index
+  All numbers are little-endian. A pair is the distance from the end of the gap before, and the length. Flag 1: there can be
+  gaps that are not listed. Flag 2: reading headers to find more was of no use. The hash covers `cbytes`, `header_len`, the hash
+  of the index, the hash of the pairs, and the fields before it. The space from the last chunk to the index
   is not listed, as it follows from the other fields. Gaps below 1/16 of the mean chunk are left out.
 - **Spare**: only there after a kill, or if other data follow the frame. See "Data behind the frame".
 - **`frame_len` is one more than before, modulo 4096.** Up to 4095 bytes before the index are used for that. Open readers
@@ -83,7 +88,9 @@ and the file does not grow. In the 1 TB file the length went in a cycle of three
 
 "Free" is what the present version does not use. What an edit frees is only free for the next one.
 
-0. Compare header and file identity with what we know. If they differ, somebody else changed the file: read the index again.
+0. Compare header, index, trailer and file identity with what we know. If they differ, somebody else changed the file: an error, and
+   the caller reads the index again. The header alone is not enough, as a reorder by C leaves it as it was. This reads the
+   index once per edit, which the prototype did not do. On Unix the file is locked (`flock`) during the edit, against other writers of this crate.
 1. Read the 32-byte headers of the replaced or deleted chunk and of the chunk stored before it. Everything between the end
    of that neighbour and the start of the next stored chunk is free after the switch. This also finds gaps that were not listed.
 2. Choose a place for the new chunk, see "Allocator". Special chunks (zeros, NaN, uninit) need none.
@@ -125,12 +132,14 @@ C's `flush` (M7) is the natural place for it.
 
 ### Data behind the frame
 C cuts the file at the end of the frame on each edit, and so destroys other frames behind it (seen in both versions). We must not.
-But after a kill there may be left-overs of ours. The spare marker tells the difference: 32 bytes
-`"b2spare\1" | frame_len | end of the spare space | hash`, at the end of the frame.
+But after a kill there may be left-overs of ours. The spare marker tells the difference: 40 bytes
+`"b2spare\2" | frame_len | size of the file before | end of the spare space | hash`, at the end of the frame. Both sizes count from the
+start of the frame.
 
-- Nothing behind the frame, or a valid marker whose end is the file's end (or the file ends right after the marker): ours, may grow.
+- Nothing behind the frame, or a valid marker and the file has one of its two sizes, or the file ends within the marker: ours, may grow.
+  The size before allows a new marker where the file cannot be cut (Windows, or chunks there that a handle still reads).
 - Otherwise other data follow. The frame may use its own free space, up to the marker's end. If that is not enough: an error or,
-  as today, a rewrite of the file. **This is the one case where an edit can still cost the whole file.**
+  up to 64 MB, a rewrite of the file. **This is the one case where an edit can still cost the whole file.**
 - Left-overs are cut off before the next marker is written, else a second kill could make them look foreign (the test found this).
 
 ### Crashes: why, and what was tested
@@ -141,6 +150,8 @@ no version uses. So before 7 the old version is complete, after it the new one.
   (about 17,000 more with earlier variants of it), each one opened and fully read by both C versions: always exactly the old or the new version.
 - 400 edits, one per opening, with 179 simulated kills in between: correct, and the file did not grow (726 KB for 662 KB of chunks).
 - 100 real `kill -9` during 9,829 edits (on tmpfs): old version 98 times, new version 2 times, never anything else.
+- Rust version (`tests/frame_file.rs`, `tests/frame_file_c.rs`): the same with regular, variable-size and VL-block chunks, b2nd shapes,
+  frames at an offset, and each write failing once or for good. Read by C 3.1.5 and `9f8723d1`, about 3,000 states each.
 - 1 TB of offsets, 1 million chunks at uneven places, after 9 of our edits: both C versions read every chunk right.
 
 ## Free space
@@ -166,7 +177,7 @@ no version uses. So before 7 the old version is complete, after it the new one.
   the list is gone exactly when it may be wrong.
 - Changes of VL-metalayers by C keep it, and it is still right.
 - The hash catches everything else.
-- One more check to add (not in the prototype): before using a listed gap, read the header of the stored chunk before it and see that it ends
+- One more check (not in the prototype): before using a listed gap, read the header of the stored chunk before it and see that it ends
   there. That is one read of 32 bytes, and a damaged or hostile list can then not make us overwrite a chunk.
 
 A VL-metalayer would be worse: users see it, C keeps it when it is outdated, and it uses up a name. A separate file can be lost or
@@ -205,7 +216,8 @@ neighbours always joined.**
 
 ### Compacting
 `compact()` need not copy the file. Take the last chunk, move it into a gap below, switch, repeat. Each step costs one chunk plus index and is
-safe on its own, so it can have a limit and be stopped any time. Not prototyped. One chunk move per index write is slow for many
+safe on its own, so it can have a limit and be stopped any time. `FrameFile::compact(max_bytes)` does this, and reads at most 10,000
+headers per call to find gaps. It does not move a chunk that fits into no gap further down, so some space can stay unused. One chunk move per index write is slow for many
 chunks; move about 64 MB per switch.
 
 ## What C can safely do with such a file
@@ -370,9 +382,25 @@ Python prototype, sizes are what counts. The read column includes about 100 byte
 | 1 TB, 1 million chunks at uneven places, 1 million gaps | 9.4 MB | 0.1 KB | 9.4 MB + chunk | 9.4 MB |
 
 - Index of 1 million chunks with real, uneven sizes: 3.1-3.3 MB (5.2 MB if shuffled). Compressing 7-10 ms on one thread, decompressing 1-2 ms.
-- Expected time per edit in Rust with 1 million chunks: 15-30 ms plus the chunk, mostly index and hash. An estimate, not measured. The prototype
+- Expected time per edit in Rust with 1 million chunks: 15-30 ms plus the chunk, mostly index and hash. An estimate; measured below. The prototype
   takes 30-60 ms with few gaps and 3-5 s with a million gaps, nearly all of it Python lists.
 - With small chunks the index dominates: 1 TB in 64 KB chunks means about 50 MB written per edit. Then only begin/end updates help, as in C.
+
+### The Rust version
+Test `an_edit_of_a_file_of_1_tb` (`--release -- --ignored --nocapture`, about 2 GB in `BLOSC2_BIG_DIR`), on tmpfs and a machine that others
+used too, so times vary. "Reads" and "writes" are without the new chunk. The first edit after opening also sorts the offsets
+and reads up to 16 headers.
+
+| frame | open | an edit reads | writes | first edit | later updates | deletes, appends |
+|---|---|---|---|---|---|---|
+| 1 million chunks, even places | 9-21 ms, 43 KB | 44 KB | 44 KB | 47-66 ms | 16-25 ms | 22-28 ms |
+| 1 million chunks, uneven places | 9-11 ms, 3.1 MB | 3.1 MB | 3.1 MB | 49-52 ms | 22 ms | 25-39 ms |
+| the same with 500,000 listed gaps | 8-13 ms, 6.1 MB | 6.1 MB | 6.1 MB | 110-153 ms | 38-47 ms | not measured |
+
+- The writes are as in the prototype. The reads are larger, since each edit compares the index in the file with the known one.
+- An append also reads as much as it writes for the chunk, because the test reads it back.
+- The aim of 30 ms per edit is met for updates with few gaps, but not always for deletes and appends, the first edit of a handle, or 500,000 gaps.
+  Compressing the index takes 9-15 ms of it, the rest is mostly copying tables of 8 MB.
 
 ## Risks and open points
 1. **Decision: switch large edits in parts** (64 MB), not as a whole. See above.
@@ -383,9 +411,9 @@ Python prototype, sizes are what counts. The read column includes about 100 byte
    asking upstream, maybe with our list as a proposal.
 5. Offered to users only as safe against a killed process. Power failure needs `sync`.
 6. NFS and FUSE: write order between client and server, and small writes in one piece, were not tested.
-7. Windows: a mapped or open file may not be cut. The marker already covers a file that stays longer; an error from step 8 can be ignored. Not tested.
-8. Not tested: big-endian, variable-size chunks and VL-blocks (only read in the code: the offsets are the same), b2nd shape changes in the switch,
-   frames with over 1 million chunks, a file with 1 TB of real data.
+7. Windows: a mapped or open file may not be cut. The marker already covers a file that stays longer; an error from step 8 is ignored. The Rust version is tested with
+   a file that cannot be cut, and compiles for Windows, but has not run there.
+8. Not tested: big-endian, frames with over 1 million chunks, a file with 1 TB of real data.
 9. A file grows by one index and the reserve at the first edit after C made it. For a small frame with large chunks this can double `ls -l` size, but not the disk space.
 
 ## Files
