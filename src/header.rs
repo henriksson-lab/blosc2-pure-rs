@@ -245,6 +245,9 @@ impl ChunkHeader {
         if h.version > BLOSC2_VERSION_FORMAT && (h.blosc2_flags2 & !BLOSC2_VL_BLOCKS) != 0 {
             return Err("Unsupported chunk version features");
         }
+        if h.vl_blocks() && h.memcpyed() {
+            return Err("Invalid memcpyed VL-block chunk");
+        }
         h.normalize_regular_blocksize();
 
         Ok(h)

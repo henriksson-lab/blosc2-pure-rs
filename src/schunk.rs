@@ -18231,7 +18231,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge-block-count.b2frame");
         std::fs::write(&path, &frame).unwrap();
-        let expected = Some("Invalid frame: chunk too small for block table".to_string());
+        let expected = Some("Invalid frame: invalid chunk header".to_string());
         assert_eq!(Schunk::open_lazy_frame(&path).err(), expected);
         assert_eq!(Schunk::from_contiguous_frame(&frame).err(), expected);
     }

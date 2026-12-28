@@ -1027,8 +1027,9 @@ fn test_getitem() {
             0,
         );
         assert_eq!(
-            rc, 0,
-            "negative nitems that leave a non-negative stop should match C and copy 0 bytes"
+            rc,
+            ffi::BLOSC2_ERROR_INVALID_PARAM,
+            "negative nitems should be rejected even if start+nitems is not negative"
         );
 
         let rc = ffi::blosc2_getitem(
@@ -1040,8 +1041,9 @@ fn test_getitem() {
             -1,
         );
         assert_eq!(
-            rc, 0,
-            "negative nitems at the end should return before negative destsize checks"
+            rc,
+            ffi::BLOSC2_ERROR_INVALID_PARAM,
+            "negative nitems should be rejected before negative destsize checks"
         );
 
         let rc = ffi::blosc2_getitem(
@@ -1202,8 +1204,9 @@ fn test_getitem() {
             0,
         );
         assert_eq!(
-            rc, 0,
-            "negative nitems that leave a non-negative stop should match C and copy 0 bytes"
+            rc,
+            ffi::BLOSC2_ERROR_INVALID_PARAM,
+            "negative nitems should be rejected even if start+nitems is not negative"
         );
 
         let rc = ffi::blosc2_getitem_ctx(
@@ -1216,8 +1219,9 @@ fn test_getitem() {
             -1,
         );
         assert_eq!(
-            rc, 0,
-            "negative nitems at the end should return before negative destsize checks"
+            rc,
+            ffi::BLOSC2_ERROR_INVALID_PARAM,
+            "negative nitems should be rejected before negative destsize checks"
         );
 
         let rc = ffi::blosc2_getitem_ctx(

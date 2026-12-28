@@ -7,13 +7,13 @@
 /// Major version of the vendored C-Blosc2 public API snapshot.
 pub const BLOSC2_VERSION_MAJOR: u8 = 3;
 /// Minor version of the vendored C-Blosc2 public API snapshot.
-pub const BLOSC2_VERSION_MINOR: u8 = 0;
+pub const BLOSC2_VERSION_MINOR: u8 = 1;
 /// Patch/release version of the vendored C-Blosc2 public API snapshot.
-pub const BLOSC2_VERSION_RELEASE: u8 = 0;
+pub const BLOSC2_VERSION_RELEASE: u8 = 5;
 /// String version of the vendored C-Blosc2 public API snapshot.
-pub const BLOSC2_VERSION_STRING: &str = "3.0.0.dev";
+pub const BLOSC2_VERSION_STRING: &str = "3.1.5";
 /// Date marker from the vendored C-Blosc2 public API snapshot.
-pub const BLOSC2_VERSION_DATE: &str = "$Date:: 2026-03-27 #$";
+pub const BLOSC2_VERSION_DATE: &str = "$Date:: 2026-06-26 #$";
 /// Blosc1-compatible alias for the major public API version.
 pub const BLOSC_VERSION_MAJOR: u8 = BLOSC2_VERSION_MAJOR;
 /// Blosc1-compatible alias for the minor public API version.
@@ -289,6 +289,10 @@ pub const BLOSC_CODEC_OPENHTJ2K: u8 = 36;
 pub const BLOSC_CODEC_GROK: u8 = 37;
 /// Global plugin codec ID: OpenZL.
 pub const BLOSC_CODEC_OPENZL: u8 = 38;
+/// Global plugin codec ID: JPEG 2000.
+pub const BLOSC_CODEC_J2K: u8 = 39;
+/// Global plugin codec ID: High Throughput JPEG 2000.
+pub const BLOSC_CODEC_HTJ2K: u8 = 40;
 /// First codec ID reserved for user-registered codecs.
 ///
 /// IDs 32..=159 are reserved for globally registered Blosc2 codecs.

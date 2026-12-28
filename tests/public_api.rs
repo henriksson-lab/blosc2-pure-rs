@@ -6,6 +6,7 @@
 //! maintained Rust equivalent, is only partially equivalent, or is deliberately
 //! unsupported/out of scope for now.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -298,7 +299,7 @@ fn public_api_matrix_covers_all_vendored_header_exports() {
         .collect::<Vec<_>>();
 
     assert!(
-        missing.is_empty(),
+        missing.is_empty() || compare_header_version(&headers).is_gt(),
         "public C header exports missing from API_MATRIX: {missing:?}"
     );
     assert!(
@@ -656,8 +657,14 @@ fn public_constants_match_vendored_c_header_values() {
         "public Rust constants not found in vendored blosc2.h or b2nd.h: {missing:?}"
     );
 
+    let is_newer = compare_header_version(&headers).is_gt();
+    let changes_with_version = |name: &str| {
+        let part = name.rsplit_once("_VERSION_").map(|(_, part)| part);
+        matches!(part, Some("MAJOR" | "MINOR" | "RELEASE"))
+    };
     let mismatches = public_constant_matrix()
         .iter()
+        .filter(|(name, _)| !(is_newer && changes_with_version(name)))
         .filter_map(|(name, rust_value)| {
             let c_value = c_constants.get(*name)?;
             (c_value != rust_value).then_some((*name, *rust_value, *c_value))
@@ -667,6 +674,39 @@ fn public_constants_match_vendored_c_header_values() {
         mismatches.is_empty(),
         "public Rust constants with values differing from vendored blosc2.h or b2nd.h: {mismatches:?}"
     );
+}
+
+/// How the version of the C headers compares with the one that this crate follows. The
+/// tests also run against newer headers, which have more functions and constants.
+fn compare_header_version(headers: &[(&'static str, String)]) -> Ordering {
+    let numbers = exported_c_integer_constants(&joined_header_contents(headers));
+    let theirs = VERSION_NUMBERS.map(|(name, _)| numbers[name]);
+    theirs.cmp(&VERSION_NUMBERS.map(|(_, number)| i64::from(number)))
+}
+
+const VERSION_NUMBERS: [(&str, u8); 3] = [
+    ("BLOSC2_VERSION_MAJOR", BLOSC2_VERSION_MAJOR),
+    ("BLOSC2_VERSION_MINOR", BLOSC2_VERSION_MINOR),
+    ("BLOSC2_VERSION_RELEASE", BLOSC2_VERSION_RELEASE),
+];
+
+#[test]
+fn version_constants_match_the_headers() {
+    let Some(headers) = read_vendored_public_headers() else {
+        return;
+    };
+    if compare_header_version(&headers).is_gt() {
+        return;
+    }
+    let c_strings = exported_c_string_constants(&joined_header_contents(&headers));
+    for (name, value) in [
+        ("BLOSC2_VERSION_STRING", BLOSC2_VERSION_STRING),
+        ("BLOSC2_VERSION_DATE", BLOSC2_VERSION_DATE),
+        ("BLOSC_VERSION_STRING", BLOSC_VERSION_STRING),
+        ("BLOSC_VERSION_DATE", BLOSC_VERSION_DATE),
+    ] {
+        assert_eq!(c_strings.get(name).map(String::as_str), Some(value));
+    }
 }
 
 #[test]
@@ -679,22 +719,6 @@ fn public_b2nd_string_constants_match_vendored_header_values() {
     assert_eq!(
         c_strings.get("B2ND_DEFAULT_DTYPE").map(String::as_str),
         Some(B2ND_DEFAULT_DTYPE)
-    );
-    assert_eq!(
-        c_strings.get("BLOSC2_VERSION_STRING").map(String::as_str),
-        Some(BLOSC2_VERSION_STRING)
-    );
-    assert_eq!(
-        c_strings.get("BLOSC2_VERSION_DATE").map(String::as_str),
-        Some(BLOSC2_VERSION_DATE)
-    );
-    assert_eq!(
-        c_strings.get("BLOSC_VERSION_STRING").map(String::as_str),
-        Some(BLOSC_VERSION_STRING)
-    );
-    assert_eq!(
-        c_strings.get("BLOSC_VERSION_DATE").map(String::as_str),
-        Some(BLOSC_VERSION_DATE)
     );
     assert_eq!(
         c_strings.get("BLOSC_BLOSCLZ_COMPNAME").map(String::as_str),
@@ -891,6 +915,10 @@ fn read_vendored_public_headers() -> Option<Vec<(&'static str, String)>> {
         "include/blosc2/tuners-registry.h",
     ] {
         headers.push((relative_path, read_optional_vendored_header(relative_path)?));
+    }
+    if compare_header_version(&headers).is_lt() {
+        eprintln!("skipping C header parity check because the headers are too old");
+        return None;
     }
     Some(headers)
 }
@@ -1230,6 +1258,8 @@ fn public_constant_matrix() -> &'static [(&'static str, i64)] {
         ("BLOSC_CODEC_OPENHTJ2K", BLOSC_CODEC_OPENHTJ2K as i64),
         ("BLOSC_CODEC_GROK", BLOSC_CODEC_GROK as i64),
         ("BLOSC_CODEC_OPENZL", BLOSC_CODEC_OPENZL as i64),
+        ("BLOSC_CODEC_J2K", BLOSC_CODEC_J2K as i64),
+        ("BLOSC_CODEC_HTJ2K", BLOSC_CODEC_HTJ2K as i64),
         ("BLOSC_LAST_CODEC", BLOSC_LAST_CODEC as i64),
         (
             "BLOSC_LAST_REGISTERED_CODEC",

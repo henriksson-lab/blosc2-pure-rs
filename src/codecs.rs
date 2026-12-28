@@ -460,6 +460,16 @@ const KNOWN_GLOBAL_CODECS: &[KnownGlobalCodec] = &[
         name: "openzl",
         version: 1,
     },
+    KnownGlobalCodec {
+        compcode: BLOSC_CODEC_J2K,
+        name: "j2k",
+        version: 1,
+    },
+    KnownGlobalCodec {
+        compcode: BLOSC_CODEC_HTJ2K,
+        name: "htj2k",
+        version: 1,
+    },
 ];
 
 impl UserCodec {
@@ -3135,6 +3145,8 @@ mod tests {
             (BLOSC_CODEC_OPENHTJ2K, "openhtj2k"),
             (BLOSC_CODEC_GROK, "grok"),
             (BLOSC_CODEC_OPENZL, "openzl"),
+            (BLOSC_CODEC_J2K, "j2k"),
+            (BLOSC_CODEC_HTJ2K, "htj2k"),
         ] {
             assert!(is_known_global_codec(code));
         }
@@ -3146,6 +3158,8 @@ mod tests {
             (BLOSC_CODEC_OPENHTJ2K, "openhtj2k"),
             (BLOSC_CODEC_GROK, "grok"),
             (BLOSC_CODEC_OPENZL, "openzl"),
+            (BLOSC_CODEC_J2K, "j2k"),
+            (BLOSC_CODEC_HTJ2K, "htj2k"),
         ] {
             assert!(is_registered_codec(code));
             assert_eq!(registered_codec_name(code), Some(name));
@@ -4022,7 +4036,7 @@ mod tests {
 
     #[test]
     fn internal_global_codec_registration_accepts_global_ids_like_c_private_path() {
-        const CODE: u8 = 40;
+        const CODE: u8 = 45;
         assert_eq!(
             register_global_codec_with_metadata(
                 CODE,

@@ -1020,7 +1020,7 @@ fn test_private_registered_codec_range_and_lookup_match_c_private_path() {
     );
 
     // Not the first free ID, which another test needs to stay unregistered.
-    let private_code = first_unused_codec_id(BLOSC_CODEC_OPENZL + 2);
+    let private_code = first_unused_codec_id(BLOSC_CODEC_HTJ2K + 2);
     let private_name = static_test_name("private-plugin-codec", private_code);
     assert!(
         codecs::register_private_codec_with_metadata(
@@ -1071,6 +1071,8 @@ fn test_global_plugin_codec_registry_descriptors_match_c_registry() {
         (BLOSC_CODEC_OPENHTJ2K, "openhtj2k"),
         (BLOSC_CODEC_GROK, "grok"),
         (BLOSC_CODEC_OPENZL, "openzl"),
+        (BLOSC_CODEC_J2K, "j2k"),
+        (BLOSC_CODEC_HTJ2K, "htj2k"),
     ] {
         assert_eq!(
             compress::blosc2_compcode_to_compname_c(code),
@@ -1093,11 +1095,11 @@ fn test_global_plugin_codec_registry_descriptors_match_c_registry() {
         assert_eq!(compcode_to_version(code), BLOSC_UDCODEC_VERSION_FORMAT);
     }
 
-    let first_unregistered_global = BLOSC_CODEC_OPENZL + 1;
+    let first_unregistered_global = BLOSC_CODEC_HTJ2K + 1;
     assert_eq!(
         compress::blosc2_compcode_to_compname_c(first_unregistered_global),
-        (i32::from(first_unregistered_global), None),
-        "C returns the numeric code for unknown IDs >= BLOSC_LAST_CODEC but leaves the name NULL"
+        (-1, None),
+        "C knows neither a code nor a name for unregistered IDs"
     );
     assert_eq!(
         compress::blosc2_compname_to_compcode_c("not-a-c-blosc2-codec"),

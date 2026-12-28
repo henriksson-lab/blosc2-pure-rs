@@ -222,7 +222,6 @@ pub fn blosc2_compcode_to_compname(code: u8) -> Option<&'static str> {
 pub fn blosc2_compcode_to_compname_c(code: u8) -> (i32, Option<&'static str>) {
     match blosc2_compcode_to_compname(code) {
         Some(name) => (i32::from(code), Some(name)),
-        None if code >= BLOSC_LAST_CODEC => (i32::from(code), None),
         None => (-1, None),
     }
 }
@@ -319,7 +318,7 @@ fn unsupported_global_filter_for_cparams(filter: u8, cparams: &CParams) -> Optio
 
 /// Return the bundled C-Blosc2-compatible version string.
 pub fn blosc2_get_version_string() -> &'static str {
-    "3.0.0.dev"
+    BLOSC2_VERSION_STRING
 }
 
 /// Return the compression library code, library name, and library version for a compressor.
@@ -7540,15 +7539,7 @@ pub fn getitem_c(chunk: &[u8], start: i32, nitems: i32, dest: &mut [u8]) -> i32 
         if header.vl_blocks() {
             return blosc2_error_code("getitem is not supported for VL-block chunks");
         }
-        let typesize = i32::from(header.typesize);
-        let stop = start.wrapping_add(nitems);
-        if start < 0 || start.saturating_mul(typesize) > header.nbytes {
-            return BLOSC2_ERROR_INVALID_PARAM;
-        }
-        if stop < 0 || stop.saturating_mul(typesize) > header.nbytes {
-            return BLOSC2_ERROR_INVALID_PARAM;
-        }
-        return 0;
+        return BLOSC2_ERROR_INVALID_PARAM;
     }
     if start < 0 {
         return BLOSC2_ERROR_INVALID_PARAM;
@@ -7653,22 +7644,16 @@ pub fn blosc2_getitem_c(
         Ok(header) => header,
         Err(_) => return BLOSC2_ERROR_INVALID_PARAM,
     };
-    let typesize = header.typesize as i32;
-    let stop = start.wrapping_add(nitems);
-    if nitems.saturating_mul(typesize) > destsize {
-        return BLOSC2_ERROR_WRITE_BUFFER;
-    }
-    if start < 0 || start.saturating_mul(typesize) > header.nbytes {
-        return BLOSC2_ERROR_INVALID_PARAM;
-    }
-    if stop < 0 || stop.saturating_mul(typesize) > header.nbytes {
-        return BLOSC2_ERROR_INVALID_PARAM;
-    }
     if nitems < 0 {
-        return 0;
+        return BLOSC2_ERROR_INVALID_PARAM;
     }
-    if destsize < 0 {
+    let (start64, nitems64) = (i64::from(start), i64::from(nitems));
+    let (typesize, nbytes) = (i64::from(header.typesize), i64::from(header.nbytes));
+    if nitems64 * typesize > i64::from(destsize) {
         return BLOSC2_ERROR_WRITE_BUFFER;
+    }
+    if start < 0 || (start64 + nitems64) * typesize > nbytes {
+        return BLOSC2_ERROR_INVALID_PARAM;
     }
     let destsize = destsize as usize;
     if destsize > dest.len() {
@@ -7706,22 +7691,16 @@ pub fn blosc2_getitem_ctx_c(
         Ok(header) => header,
         Err(_) => return BLOSC2_ERROR_INVALID_PARAM,
     };
-    let typesize = header.typesize as i32;
-    let stop = start.wrapping_add(nitems);
-    if nitems.saturating_mul(typesize) > destsize {
-        return BLOSC2_ERROR_WRITE_BUFFER;
-    }
-    if start < 0 || start.saturating_mul(typesize) > header.nbytes {
-        return BLOSC2_ERROR_INVALID_PARAM;
-    }
-    if stop < 0 || stop.saturating_mul(typesize) > header.nbytes {
-        return BLOSC2_ERROR_INVALID_PARAM;
-    }
     if nitems < 0 {
-        return 0;
+        return BLOSC2_ERROR_INVALID_PARAM;
     }
-    if destsize < 0 {
+    let (start64, nitems64) = (i64::from(start), i64::from(nitems));
+    let (typesize, nbytes) = (i64::from(header.typesize), i64::from(header.nbytes));
+    if nitems64 * typesize > i64::from(destsize) {
         return BLOSC2_ERROR_WRITE_BUFFER;
+    }
+    if start < 0 || (start64 + nitems64) * typesize > nbytes {
+        return BLOSC2_ERROR_INVALID_PARAM;
     }
     let destsize = destsize as usize;
     if destsize > dest.len() {
@@ -9390,8 +9369,12 @@ pub(crate) mod tests {
             BLOSC2_ERROR_INVALID_PARAM
         );
         items.fill(0x5a);
-        assert_eq!(getitem_c(chunk, 10, -1, &mut items), 0);
-        assert_eq!(blosc1_getitem(chunk, 10, -1, &mut items), 0);
+        for rc in [
+            getitem_c(chunk, 10, -1, &mut items),
+            blosc1_getitem(chunk, 10, -1, &mut items),
+        ] {
+            assert_eq!(rc, BLOSC2_ERROR_INVALID_PARAM);
+        }
         assert_eq!(items, vec![0x5a; 8 * 4]);
         assert_eq!(getitem_c(chunk, -1, 0, &mut items), 0);
         assert_eq!(
@@ -10113,7 +10096,7 @@ pub(crate) mod tests {
             blosc2_compcode_to_compname_c(BLOSC_LZ4),
             (BLOSC_LZ4 as i32, Some("lz4"))
         );
-        assert_eq!(blosc2_compcode_to_compname_c(250), (250, None));
+        assert_eq!(blosc2_compcode_to_compname_c(250), (-1, None));
         assert_eq!(
             blosc2_compcode_to_compname_int_c(BLOSC_ZSTD as i32),
             (BLOSC_ZSTD as i32, Some("zstd"))
@@ -10131,7 +10114,7 @@ pub(crate) mod tests {
         );
         assert_eq!(blosc2_compcode_to_compname_int_c(-1), (-1, None));
         assert_eq!(blosc2_compcode_to_compname_int_c(256), (-1, None));
-        assert_eq!(blosc2_get_version_string(), "3.0.0.dev");
+        assert_eq!(blosc2_get_version_string(), BLOSC2_VERSION_STRING);
         assert!(blosc1_set_compressor("LZ4").is_err());
         assert_eq!(blosc1_get_compressor_code(), 255);
         blosc1_set_compressor_code(BLOSC_BLOSCLZ);
@@ -10178,7 +10161,13 @@ pub(crate) mod tests {
     #[test]
     fn test_known_global_plugin_codecs_validate_static_support() {
         let data = b"plugin codec validation";
-        for compcode in [BLOSC_CODEC_OPENHTJ2K, BLOSC_CODEC_GROK, BLOSC_CODEC_OPENZL] {
+        for compcode in [
+            BLOSC_CODEC_OPENHTJ2K,
+            BLOSC_CODEC_GROK,
+            BLOSC_CODEC_OPENZL,
+            BLOSC_CODEC_J2K,
+            BLOSC_CODEC_HTJ2K,
+        ] {
             let err = compress(
                 data,
                 &CParams {
