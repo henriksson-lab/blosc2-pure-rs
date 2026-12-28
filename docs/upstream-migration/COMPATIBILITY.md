@@ -87,8 +87,8 @@ checksums between versions; compare the data.
 | Items above 255 bytes | other block sizes, as the header stores such items as single bytes | `5c9c2c4` |
 | DELTA as the last filter, data that do not compress | stored with filters | `05483df` |
 | Chunks for C-Blosc 1.x (`BLOSC_BLOSC1_COMPAT`) | written new. The old ones had the version of Blosc2, and could have contents that Blosc1 cannot read | `ac0020b` |
-| Contiguous frames that were edited | can have unused space between chunks, and a list of it before the trailer. C ignores both | `23b65b4`, `b537567` |
-| Sparse frames that were edited | other numbers of chunk files | `625e2a4`, `cb32e20` |
+| Contiguous frames that were edited | can have unused space between chunks, and a list of it before the trailer. C ignores both | `a41e12a`, `fbad3c9` |
+| Sparse frames that were edited | other numbers of chunk files | `625e2a4`, `4f058da` |
 
 To get the same block size for any number of threads, set `blocksize`.
 

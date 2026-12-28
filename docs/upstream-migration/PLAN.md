@@ -3,13 +3,8 @@
 Written 2026-12-28, before the work. What became of each commit is in the `status` column of `commits.tsv`, and what changed for users in
 `COMPATIBILITY.md`. The text below is the plan as it was; where it says "now" or "ours", it means `372328d`.
 
-**State:** M0 to M8 and S are done, except for what `commits.tsv` marks as `open`:
-
-- `57f90db5`: begin and end of updates, and `compact()` for super-chunks and arrays
-- `1aae9481`: slices of arrays without a buffer of one chunk, which is only about speed
-- `a2f6f843`: LZ4 1.11.1, which `680ccb7` brings
-
-M9: the public functions were compared. The version constants still say 3.1.5, and changes of the API that follow from the comparison are open.
+**State:** M0 to M8 and S are done. Open is `1aae9481` (slices of arrays without a buffer of one chunk), which is only about speed.
+M9: the public functions were compared, and the API is being changed to what follows from that.
 
 - From: `22e744e0` (2026-04-10, "3.0.0.dev"). Our `c-blosc2/` matches it exactly.
 - To: `9f8723d1` (2026-12-21, after v3.10.1). Fixed target; anything newer is a separate, small step at the end.
