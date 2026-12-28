@@ -616,31 +616,33 @@ fn slices_read_only_the_blocks_they_need() {
     let array =
         B2ndArray::from_dense_buffer(meta.unwrap(), &data, cparams(4), DParams::default()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("array.b2nd");
-    array.schunk.to_file(path.to_str().unwrap()).unwrap();
-
-    let array = B2ndArray::open(&path).unwrap();
-    let lazy = LazySchunk::open_with(&path, 0, StdioParams::default()).unwrap();
-    let start = 4 * ((1 << 18) + 5000);
-    let expected = &data[start..start + 40];
-    let cost = |read: &dyn Fn() -> Vec<u8>| {
-        let before = bytes_read();
-        assert_eq!(read(), expected);
-        bytes_read() - before
-    };
-    let slices: [&dyn Fn() -> Vec<u8>; 4] = [
-        &|| array.get_slice(&[1, 5000], &[2, 5010]).unwrap(),
-        &|| {
-            array
-                .select_orthogonal(&[vec![1], (5000..5010).collect()])
-                .unwrap()
-        },
-        &|| array.schunk.get_slice(start, 40).unwrap(),
-        &|| lazy.get_slice(start, 40).unwrap(),
-    ];
-    for (idx, slice) in slices.iter().enumerate() {
-        // A chunk has 1 MiB and a block 16 KiB.
-        let cost = cost(slice);
-        assert!(cost < 40_000, "slice {idx} read {cost} bytes");
+    let paths = [dir.path().join("array.b2nd"), dir.path().join("array")];
+    array.schunk.to_file(paths[0].to_str().unwrap()).unwrap();
+    array.save_sframe(&paths[1]).unwrap();
+    for path in paths {
+        let array = B2ndArray::open(&path).unwrap();
+        let lazy = LazySchunk::open_with(&path, 0, StdioParams::default()).unwrap();
+        let start = 4 * ((1 << 18) + 5000);
+        let expected = &data[start..start + 40];
+        let cost = |read: &dyn Fn() -> Vec<u8>| {
+            let before = bytes_read();
+            assert_eq!(read(), expected);
+            bytes_read() - before
+        };
+        let slices: [&dyn Fn() -> Vec<u8>; 4] = [
+            &|| array.get_slice(&[1, 5000], &[2, 5010]).unwrap(),
+            &|| {
+                array
+                    .select_orthogonal(&[vec![1], (5000..5010).collect()])
+                    .unwrap()
+            },
+            &|| array.schunk.get_slice(start, 40).unwrap(),
+            &|| lazy.get_slice(start, 40).unwrap(),
+        ];
+        for (idx, slice) in slices.iter().enumerate() {
+            // A chunk has 1 MiB and a block 16 KiB.
+            let cost = cost(slice);
+            assert!(cost < 40_000, "{path:?}: slice {idx} read {cost} bytes");
+        }
     }
 }

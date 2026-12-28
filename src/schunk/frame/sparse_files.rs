@@ -7,6 +7,7 @@
 //! chunk.
 
 use super::*;
+use crate::compress::FIRST_READ;
 use crate::per_process::PerProcess;
 use std::collections::{BTreeMap, HashMap};
 
@@ -566,14 +567,20 @@ impl SparseFrame {
     }
 
     fn header_in(&self, chunk: &SparseChunk) -> Result<ChunkHeader, &'static str> {
-        const DAMAGED: &str = "Invalid frame: damaged chunk";
         let mut start = [0; BLOSC_EXTENDED_HEADER_LENGTH];
         let len = chunk.len().min(start.len() as u64) as usize;
         let start = &mut start[..len];
         chunk.read_at(start, 0).map_err(|_| READ_FAILED)?;
+        self.check_header(start, chunk.len())
+    }
+
+    /// `start` are the first bytes of a chunk file with `len` bytes.
+    fn check_header(&self, start: &[u8], len: u64) -> Result<ChunkHeader, &'static str> {
+        const DAMAGED: &str = "Invalid frame: damaged chunk";
+        let start = &start[..start.len().min(BLOSC_EXTENDED_HEADER_LENGTH)];
         let header = read_frame_chunk_header(start).map_err(|_| DAMAGED)?;
         validate_embedded_chunk_header(&header, &self.stored.spec()).map_err(|_| DAMAGED)?;
-        match header.cbytes as u64 > chunk.len() {
+        match header.cbytes as u64 > len {
             true => Err("Invalid frame: sparse chunk size mismatch"),
             false => Ok(header),
         }
@@ -606,24 +613,48 @@ impl ChunkSource for SparseFrame {
     }
 
     fn read(&self, idx: usize) -> Result<ChunkBytes, &'static str> {
+        self.read_blocks(idx, None, &OneByOne)
+            .map(StoredChunk::whole)
+    }
+
+    fn read_blocks(
+        &self,
+        idx: usize,
+        mask_of: Option<&MaskOf<'_>>,
+        reads: &dyn Reads,
+    ) -> Result<StoredChunk<ChunkBytes>, &'static str> {
         let id = self.offset(idx)?;
         if special_type_from_offset(id).is_some() {
-            return self.special_chunk(idx, id).map(ChunkBytes::from);
+            let chunk = self.special_chunk(idx, id)?;
+            return Ok(StoredChunk::Whole(chunk.into()));
         }
+        let (chunksize, blocksize) = (self.stored.chunksize(), self.stored.blocksize());
+        // The file has nothing else, but it can be damaged.
+        let first = match mask_of {
+            None => chunksize as u64 + BLOSC2_MAX_OVERHEAD as u64,
+            Some(_) => (chunksize as u64 / blocksize.max(1) as u64 + 9) * 4,
+        };
+        let first = first.min(1 << if mask_of.is_some() { 16 } else { 31 });
         self.read_file(id, |file| {
-            let header = self.header_in(file)?;
-            if is_empty_repeat_chunk(&header) {
-                return empty_chunk().map(ChunkBytes::from);
-            }
-            let mut chunk = Vec::new();
-            let len = header.cbytes as usize;
-            chunk
-                .try_reserve_exact(len)
+            let read_at = |buf: &mut [u8], pos| file.read_at(buf, pos);
+            let len = first.max(FIRST_READ as u64).min(file.len()) as usize;
+            let mut head = Vec::new();
+            head.try_reserve_exact(len)
                 .map_err(|_| "Failed to allocate frame chunk")?;
-            chunk.resize(len, 0);
-            file.read_at(&mut chunk, 0).map_err(|_| READ_FAILED)?;
-            compress::validate_chunk(&chunk)?;
-            Ok(chunk.into())
+            head.resize(len, 0);
+            reads
+                .read(vec![(0, &mut head)], &read_at)
+                .map_err(|_| READ_FAILED)?;
+            let header = self.check_header(&head, file.len())?;
+            let chunk = compress::read_chunk(head, &header, mask_of, |pieces| {
+                let pieces = pieces.into_iter();
+                let pieces = pieces.map(|(at, buf)| (at as u64, buf)).collect();
+                reads.read(pieces, &read_at).map_err(|_| READ_FAILED)
+            })?;
+            Ok(match chunk {
+                StoredChunk::Whole(chunk) => StoredChunk::Whole(checked_chunk(chunk)?),
+                StoredChunk::Part(part) => StoredChunk::Part(part),
+            })
         })
     }
 

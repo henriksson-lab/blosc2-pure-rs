@@ -153,7 +153,7 @@ fn read_sframe_index_at(
     offset: u64,
 ) -> Result<(Vec<u8>, usize, Option<FileIdentity>), String> {
     let index_path = path.join("chunks.b2frame");
-    let mut file =
+    let file =
         open_frame_file(&index_path).map_err(|e| format!("Failed to read sframe index: {e}"))?;
     let metadata = file
         .metadata()
@@ -168,12 +168,7 @@ fn read_sframe_index_at(
         return Err("Sparse frame index too small".into());
     }
     let mut header = vec![0u8; FRAME_HEADER_MIN_LEN];
-    read_exact_at(
-        &mut file,
-        offset,
-        &mut header,
-        "Failed to read sframe index",
-    )?;
+    read_exact_at(&file, offset, &mut header, "Failed to read sframe index")?;
     let index = header.as_slice();
     if index[0] != MSGPACK_FIXARRAY_14 {
         return Err(format!("Invalid frame marker: 0x{:02X}", index[0]));
@@ -206,7 +201,7 @@ fn read_sframe_index_at(
     full_index[..FRAME_HEADER_MIN_LEN].copy_from_slice(index);
     if frame_size > FRAME_HEADER_MIN_LEN {
         read_exact_at(
-            &mut file,
+            &file,
             offset + FRAME_HEADER_MIN_LEN as u64,
             &mut full_index[FRAME_HEADER_MIN_LEN..],
             "Failed to read sframe index",
@@ -433,9 +428,9 @@ fn contiguous_frame_from_sframe_index(
             continue;
         }
         let chunk_path = sframe_chunk_path_for_id(path, chunk_id)?;
-        let (mut file, file_len) = open_sframe_chunk(&chunk_path)
+        let (file, file_len) = open_sframe_chunk(&chunk_path)
             .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))?;
-        let header = read_chunk_header_at(&mut file, 0, file_len)?;
+        let header = read_chunk_header_at(&file, 0, file_len)?;
         let chunk_cbytes = usize::try_from(header.cbytes)
             .map_err(|_| "Invalid frame: sparse chunk too large".to_string())?;
         if chunk_cbytes as u64 > file_len {
@@ -448,7 +443,7 @@ fn contiguous_frame_from_sframe_index(
             .map_err(|_| "Failed to allocate frame buffer".to_string())?;
         frame.resize(chunk_start + chunk_cbytes, 0);
         read_exact_at(
-            &mut file,
+            &file,
             0,
             &mut frame[chunk_start..],
             "Failed to read sparse frame chunk",
@@ -683,9 +678,9 @@ fn read_lazy_sframe_chunks(
             continue;
         }
         let chunk_path = sframe_chunk_path_for_id(path, chunk_id)?;
-        let (mut file, file_len) = open_sframe_chunk(&chunk_path)
+        let (file, file_len) = open_sframe_chunk(&chunk_path)
             .map_err(|e| format!("Failed to open sparse frame chunk: {e}"))?;
-        let header = read_chunk_header_at(&mut file, 0, file_len)?;
+        let header = read_chunk_header_at(&file, 0, file_len)?;
         validate_embedded_chunk_header(&header, &chunk_spec)?;
         if terminal_empty && header.nbytes != 0 {
             return Err("Invalid frame: terminal empty chunk has nonzero size".into());
