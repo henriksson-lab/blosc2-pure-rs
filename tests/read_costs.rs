@@ -587,3 +587,60 @@ fn a_frame_is_edited_without_reading_it() {
     .1;
     assert!(mb < 40, "{mb} MB");
 }
+
+/// Bytes that this process has read from files.
+#[cfg(target_os = "linux")]
+fn bytes_read() -> u64 {
+    let io = std::fs::read_to_string("/proc/self/io").unwrap();
+    let count = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+    count.unwrap().parse().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn slices_read_only_the_blocks_they_need() {
+    let _alone = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    let mut x = 1u32;
+    let noise = (0..4 << 20).map(|_| {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        (x >> 24) as u8
+    });
+    let data: Vec<u8> = noise.collect();
+    let meta = B2ndMeta::new(
+        vec![4, 1 << 18],
+        vec![1, 1 << 18],
+        vec![1, 1 << 12],
+        "<i4",
+        0,
+    );
+    let array =
+        B2ndArray::from_dense_buffer(meta.unwrap(), &data, cparams(4), DParams::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("array.b2nd");
+    array.schunk.to_file(path.to_str().unwrap()).unwrap();
+
+    let array = B2ndArray::open(&path).unwrap();
+    let lazy = LazySchunk::open_with(&path, 0, StdioParams::default()).unwrap();
+    let start = 4 * ((1 << 18) + 5000);
+    let expected = &data[start..start + 40];
+    let cost = |read: &dyn Fn() -> Vec<u8>| {
+        let before = bytes_read();
+        assert_eq!(read(), expected);
+        bytes_read() - before
+    };
+    let slices: [&dyn Fn() -> Vec<u8>; 4] = [
+        &|| array.get_slice(&[1, 5000], &[2, 5010]).unwrap(),
+        &|| {
+            array
+                .select_orthogonal(&[vec![1], (5000..5010).collect()])
+                .unwrap()
+        },
+        &|| array.schunk.get_slice(start, 40).unwrap(),
+        &|| lazy.get_slice(start, 40).unwrap(),
+    ];
+    for (idx, slice) in slices.iter().enumerate() {
+        // A chunk has 1 MiB and a block 16 KiB.
+        let cost = cost(slice);
+        assert!(cost < 40_000, "slice {idx} read {cost} bytes");
+    }
+}
