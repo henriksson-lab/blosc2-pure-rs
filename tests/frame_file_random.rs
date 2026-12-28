@@ -118,7 +118,7 @@ fn frame_of(chunks: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
     for chunk in chunks {
         schunk.append_chunk(&chunk).unwrap();
     }
-    schunk.to_contiguous_frame()
+    schunk.to_contiguous_frame().unwrap()
 }
 
 fn data_of<S: Storage>(frame: &FrameFile<S>, idx: usize) -> Vec<u8> {
@@ -293,7 +293,7 @@ fn compacting_ends_with_old_readers() {
     chunks.for_each(|chunk| {
         schunk.append_chunk(&chunk).unwrap();
     });
-    let store = Mem::new(schunk.to_contiguous_frame());
+    let store = Mem::new(schunk.to_contiguous_frame().unwrap());
     let mut frame = FrameFile::with_storage(store.fresh(), 0).unwrap();
     let _first = frame.snapshot();
     let mut other = FrameFile::with_storage(store.fresh(), 0).unwrap();

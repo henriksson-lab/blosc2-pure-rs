@@ -928,6 +928,14 @@ impl VersionPin {
 }
 
 impl<S: Storage> Snapshot<S> {
+    /// Whether the chunks of this version are in the file, as far as one can tell now. Then
+    /// also those that were read before belong to it.
+    pub fn is_intact(&self) -> bool {
+        let is_known =
+            || self.shared.is_alone() || self.shared.has_known_version(&*self.store, self.base);
+        is_known() && !self.version.is_lost.load(Ordering::SeqCst)
+    }
+
     fn offset(&self, idx: usize) -> Result<u64, FrameError> {
         match idx < self.nchunks() {
             true => Ok(self.offsets[idx]),
