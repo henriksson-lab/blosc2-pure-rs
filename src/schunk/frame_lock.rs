@@ -155,6 +155,10 @@ fn failed(kind: ErrorKind, path: &Path, what: impl std::fmt::Display) -> io::Err
 /// A lock held in this process, to notice threads that would wait for themselves.
 struct Held {
     file: (u64, u64),
+    /// Else it may still wait for the system.
+    has_it: bool,
+    /// To be done just before the lock is given back, see [`before_release`].
+    left: Vec<Box<dyn FnOnce() + Send>>,
     thread: ThreadId,
     is_exclusive: bool,
     /// Address of the [`FrameLock`].
@@ -264,7 +268,18 @@ impl FrameLock {
         if !state.holders.is_empty() {
             return;
         }
-        lock(&HELD).retain(|held| held.lock != self as *const Self as usize);
+        loop {
+            let mut held = lock(&HELD);
+            let mut own = held.iter_mut().filter(|held| held.lock == self.address());
+            let left = own.next().map(|held| std::mem::take(&mut held.left));
+            let left = left.unwrap_or_default();
+            if left.is_empty() {
+                held.retain(|held| held.lock != self.address());
+                break;
+            }
+            drop(held);
+            left.into_iter().for_each(|left| left());
+        }
         if let Some(file) = &state.file {
             if sys::unlock(file).is_err() {
                 // Closing it does the same.
@@ -272,6 +287,11 @@ impl FrameLock {
             }
         }
         self.is_free.notify_all();
+    }
+
+    /// For [`Held::lock`].
+    fn address(&self) -> usize {
+        self as *const Self as usize
     }
 
     pub(super) fn release(&self) {
@@ -309,9 +329,12 @@ impl FrameLock {
                 Ok(Some(seq))
             });
             if let Ok(Some(seq)) = locked {
+                let mut held = lock(&HELD);
+                let own = held.iter_mut().filter(|held| held.lock == self.address());
+                own.for_each(|held| held.has_it = true);
                 return Ok((file, is_writable, seq));
             }
-            lock(&HELD).retain(|held| held.lock != self as *const Self as usize);
+            lock(&HELD).retain(|held| held.lock != self.address());
             locked.map_err(error)?;
         }
         Err(failed(
@@ -352,9 +375,11 @@ impl FrameLock {
         }
         held.push(Held {
             file,
+            has_it: false,
+            left: Vec::new(),
             thread,
             is_exclusive,
-            lock: self as *const Self as usize,
+            lock: self.address(),
             process,
         });
         Ok(())
@@ -436,6 +461,32 @@ pub(in crate::schunk) fn try_to_keep_writers_out(dir: &Path) -> Option<impl Drop
         Err(std::fs::TryLockError::WouldBlock) => None,
         // Where there are no locks, others have none either.
         Err(std::fs::TryLockError::Error(_)) => Some(Guard(None)),
+    }
+}
+
+/// If this process has the exclusive lock of the sparse frame in `dir`, do `left` before giving
+/// it back, whatever thread that is. It must not take or give back such a lock. Otherwise this
+/// returns `left`.
+pub(in crate::schunk) fn before_release<F: FnOnce() + Send + 'static>(
+    dir: &Path,
+    left: F,
+) -> Result<(), F> {
+    let metadata = std::fs::metadata(dir.join(SUFFIX));
+    // Elsewhere nobody notes who has it.
+    let Some(metadata) = metadata.ok().filter(|_| cfg!(unix)) else {
+        return Err(left);
+    };
+    let id = super::locks::inode_of(&metadata);
+    let mut held = lock(&HELD);
+    let holder = held.iter_mut().find(|held| {
+        held.process == process_id() && held.is_exclusive && held.has_it && held.file == id
+    });
+    match holder {
+        Some(holder) => {
+            holder.left.push(Box::new(left));
+            Ok(())
+        }
+        None => Err(left),
     }
 }
 

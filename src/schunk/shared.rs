@@ -61,6 +61,9 @@ impl Drop for Backing {
         let state = state.unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(mut updates) = state.updates.take() {
             updates.write_at_drop(&state.contents, state.stored.take());
+            // The files of old chunks go as long as the updates have the lock.
+            state.contents = Arc::default();
+            state.fresh = None;
         }
     }
 }
@@ -431,7 +434,10 @@ impl Schunk {
                 schunk.vlmetalayer_encoded,
             ),
         });
-        lock_recovering(&self.backing.state).fresh = Some(fresh.clone());
+        let old = lock_recovering(&self.backing.state)
+            .fresh
+            .replace(fresh.clone());
+        drop(old);
         Ok(Some(fresh))
     }
 
@@ -480,11 +486,17 @@ impl Schunk {
         let (contents, stored) = (fresh.contents.clone(), Some(fresh.stored.clone()));
         let is_shared = !is_same_shape && self.has_siblings();
         let backing = Arc::clone(&self.backing);
+        // Dropping the last version of a replaced directory can wait.
+        let _old;
         let mut state = lock_recovering(&backing.state);
-        state.fresh = None;
+        let old_fresh = state.fresh.take();
         if !is_shared {
-            state.contents = contents;
-            state.stored = stored;
+            let old_contents = std::mem::replace(&mut state.contents, contents);
+            _old = (
+                old_fresh,
+                old_contents,
+                std::mem::replace(&mut state.stored, stored),
+            );
             state.metadata = viewed;
             state.changes += 1;
             state.refreshes += 1;
@@ -573,6 +585,8 @@ impl Schunk {
         stored: Option<Stored>,
     ) {
         let source = stored.as_ref().map(Stored::source);
+        // Dropping the last version of a replaced directory can wait.
+        let _old;
         let mut state = lock_recovering(&self.backing.state);
         if is_new_layout && self.has_siblings() {
             let mut contents = Arc::clone(&state.contents);
@@ -611,7 +625,7 @@ impl Schunk {
             self.seen_changes = state.changes;
         }
         if stored.is_some() {
-            state.stored = stored;
+            _old = std::mem::replace(&mut state.stored, stored);
         }
         if !self.is_view && state.metadata.is_some() {
             // Finding it out takes the lock, too.

@@ -878,6 +878,11 @@ impl Schunk {
     /// If a crash left the old version of a missing directory next to it, as
     /// `.name.old.0`, each attempt to open it takes about 0.2 seconds to fail.
     ///
+    /// The files of chunks that were replaced or removed go when no handle in this process
+    /// needs them any more. If another process has the [`FrameLock`] then, dropping the last
+    /// handle can wait for up to 10 seconds, like a change. If that is not enough, the files
+    /// stay in the directory, where they only take space.
+    ///
     /// Changing a file or a directory without the permission to write to it is an error.
     ///
     /// After an operation that failed, C can leave a frame whose header describes

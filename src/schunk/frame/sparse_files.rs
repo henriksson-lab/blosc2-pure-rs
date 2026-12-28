@@ -9,6 +9,7 @@
 use super::*;
 use crate::compress::FIRST_READ;
 use crate::per_process::PerProcess;
+use crate::schunk::frame_lock::{before_release, try_to_keep_writers_out};
 use std::collections::{BTreeMap, HashMap};
 
 /// The directory of a sparse frame, shared by all its versions in this process.
@@ -16,6 +17,8 @@ use std::collections::{BTreeMap, HashMap};
 struct SparseDir {
     key: (u64, u64),
     created: CreationTime,
+    /// Where it was found.
+    path: PathBuf,
     /// While it is open, no other directory gets its inode. This also is a way to its files
     /// when another directory has its name.
     #[cfg(unix)]
@@ -36,7 +39,7 @@ struct DirState {
     /// `None` as long as it has not.
     saved: Option<HashMap<u64, ChunkBytes>>,
     /// Files that could not be removed because somebody else was changing the frame. The next
-    /// one that removes files tries again.
+    /// one that removes files tries again, or the last one that uses the directory.
     waiting: Vec<OldFile>,
 }
 
@@ -61,6 +64,21 @@ impl Drop for SparseDir {
         let mut dirs = lock_recovering(SPARSE_DIRS.get());
         if dirs.get(&self.key).is_some_and(|d| d.strong_count() == 0) {
             dirs.remove(&self.key);
+        }
+        drop(dirs);
+        let state = self.state.get_mut();
+        let state = state.unwrap_or_else(|poisoned| poisoned.into_inner());
+        let waiting = std::mem::take(&mut state.waiting);
+        if !waiting.is_empty() {
+            let rest = Self {
+                key: self.key,
+                created: self.created,
+                path: std::mem::take(&mut self.path),
+                #[cfg(unix)]
+                open: self.open.take(),
+                state: Mutex::new(std::mem::take(state)),
+            };
+            rest.remove_last(waiting);
         }
     }
 }
@@ -104,6 +122,7 @@ impl SparseDir {
         let dir = Arc::new(Self {
             key,
             created: CreationTime::of(&metadata),
+            path: path.to_path_buf(),
             #[cfg(unix)]
             open,
             state: Mutex::default(),
@@ -121,45 +140,51 @@ impl SparseDir {
         std::fs::metadata(path).is_ok_and(|now| frame_key(&now, path) == self.key && self.is(&now))
     }
 
+    /// Remove these chunk files, and those that waited before.
+    fn remove(&self, files: Vec<OldFile>) {
+        if files.is_empty() {
+            return;
+        }
+        let waiting = std::mem::take(&mut lock_recovering(&self.state).waiting);
+        let files = [files, waiting].concat();
+        // Waiting here could be forever, as the caller can have any other lock.
+        if let Err(Stayed::Locked(files) | Stayed::Unclear(files)) =
+            self.try_to_remove(files, false)
+        {
+            lock_recovering(&self.state).waiting.extend(files);
+        }
+    }
+
     /// Remove chunk files, but never those of another directory that has the name now. C gives
     /// the largest ID to a new chunk again when it was removed, so the present index must not
     /// have the ID, and the file must still be the old one: C writes it before the index.
     /// Files that stay do not matter otherwise.
-    fn remove(&self, path: &Path, mut files: Vec<OldFile>) {
+    ///
+    /// With `is_locked`, the caller knows that nobody else is changing the frame.
+    fn try_to_remove(&self, mut files: Vec<OldFile>, is_locked: bool) -> Result<(), Stayed> {
         let process = std::process::id();
         files.retain(|file| file.process == process);
-        if files.is_empty() {
-            return;
-        }
         let (index, after_others) = {
-            let mut state = lock_recovering(&self.state);
-            if state.saved.is_some() {
-                return;
+            let state = lock_recovering(&self.state);
+            if state.saved.is_some() || files.is_empty() {
+                return Ok(());
             }
-            let waiting = std::mem::take(&mut state.waiting);
-            files.extend(waiting.into_iter().filter(|file| file.process == process));
             (state.index, state.after_others)
         };
-        #[cfg(target_os = "linux")]
-        let own = self.open.as_ref().map(|dir| {
-            use std::os::fd::AsRawFd;
-            PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
-        });
-        #[cfg(target_os = "linux")]
-        let own = own.filter(|own| {
-            std::fs::metadata(own).is_ok_and(|metadata| inode_of(&metadata) == self.key)
-        });
-        #[cfg(not(target_os = "linux"))]
-        let own: Option<PathBuf> = None;
-        if own.is_none() && !self.is_at(path) {
-            return;
+        let own = self.own_path();
+        if own.is_none() && !self.is_at(&self.path) {
+            return Ok(());
         }
-        let dir = own.as_deref().unwrap_or(path);
-        // Waiting here could be forever, as the caller can have any other lock.
-        let guard = super::super::frame_lock::try_to_keep_writers_out(dir);
-        let used = guard.as_ref().and_then(|_| {
+        let dir = own.as_deref().unwrap_or(&self.path);
+        let guard = match is_locked {
+            true => None,
+            false => match try_to_keep_writers_out(dir) {
+                None => return Err(Stayed::Locked(files)),
+                guard => guard,
+            },
+        };
+        let used = index.and_then(|index| {
             let index_path = dir.join("chunks.b2frame");
-            let index = index?;
             // This crate uses no ID again.
             let is_ours = files.iter().all(|file| file.version >= after_others);
             match is_ours && index.is_at(&index_path) {
@@ -168,12 +193,11 @@ impl SparseDir {
             }
         });
         let Some(used) = used else {
-            lock_recovering(&self.state).waiting.extend(files);
-            return;
+            return Err(Stayed::Unclear(files));
         };
         for old in files {
-            if own.is_none() && !self.is_at(path) {
-                return;
+            if own.is_none() && !self.is_at(&self.path) {
+                break;
             }
             let Ok(path) = sframe_chunk_path_for_id(dir, old.id) else {
                 continue;
@@ -183,7 +207,51 @@ impl SparseDir {
                 after_sframe_step("removed");
             }
         }
+        drop(guard);
+        Ok(())
     }
+
+    /// A way to the files of the directory that does not depend on its name.
+    fn own_path(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let own = PathBuf::from(format!("/proc/self/fd/{}", self.open.as_ref()?.as_raw_fd()));
+            let is_own = |metadata| inode_of(&metadata) == self.key;
+            std::fs::metadata(&own).is_ok_and(is_own).then_some(own)
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    /// Nobody uses the directory any more, so the files that still wait have to go now. This
+    /// waits for others like a change does. If this process has the lock itself, maybe this
+    /// very thread, they go just before it gives that back.
+    fn remove_last(self, mut files: Vec<OldFile>) {
+        let dir = Arc::new(self);
+        let place = dir.own_path().unwrap_or_else(|| dir.path.clone());
+        let deadline = Instant::now() + SFRAME_LOCK_TIMEOUT;
+        loop {
+            match dir.try_to_remove(files, false) {
+                Err(Stayed::Locked(locked)) => files = locked,
+                _ => return,
+            }
+            let (own, left) = (dir.clone(), files.clone());
+            let left = move || drop(own.try_to_remove(left, true));
+            if before_release(&place, left).is_ok() || Instant::now() > deadline || !cfg!(unix) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Why chunk files are still there.
+enum Stayed {
+    /// Somebody else is changing the frame.
+    Locked(Vec<OldFile>),
+    /// The index cannot be read.
+    Unclear(Vec<OldFile>),
 }
 
 /// Keeps the chunk files of a version, and of all later ones, as a later one can be the one
@@ -220,7 +288,7 @@ impl Drop for Pin {
         // There can be very many, so this must not call itself for the next one.
         let mut next = take(self);
         while let Some(change) = next {
-            self.dir.remove(&self.path, change.removed);
+            self.dir.remove(change.removed);
             next = Arc::into_inner(change.pin).and_then(|mut pin| take(&mut pin));
         }
     }
@@ -736,6 +804,8 @@ impl ChunkSource for SparseFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     /// Old versions are dropped, and their files removed, while others keep their chunks.
     #[test]
@@ -846,5 +916,95 @@ mod tests {
         schunk.update_buffer(3, &[1; 100]).unwrap();
         assert!(!file.exists());
         assert!(!sframe_chunk_path(&path, 3).exists());
+    }
+
+    fn chunk_files(path: &Path) -> usize {
+        let files = std::fs::read_dir(path).unwrap();
+        let names = files.map(|file| file.unwrap().file_name());
+        names.filter(|name| sframe_chunk_id(name).is_some()).count()
+    }
+
+    /// Somebody has the lock while the last handles are dropped, one of them with an old
+    /// version.
+    #[cfg(unix)]
+    #[test]
+    fn old_chunk_files_go_after_the_last_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        frame_with(0, &path);
+        let open = || {
+            let mut schunk = Schunk::open_with(&path, 0, StdioParams { locking: true }).unwrap();
+            let old = schunk.clone();
+            schunk.update_buffer(4, &[1; 100]).unwrap();
+            assert_eq!(chunk_files(&path), 6);
+            (old, schunk)
+        };
+        // Another thread of this process, which goes on for longer than anybody waits.
+        let handles = open();
+        let lock = FrameLock::new(&path, true).unwrap();
+        std::thread::scope(|scope| {
+            let guard = scope.spawn(|| lock.exclusive().unwrap()).join().unwrap();
+            let start = Instant::now();
+            drop(handles);
+            assert!(start.elapsed() < SFRAME_LOCK_TIMEOUT / 2);
+            assert_eq!(chunk_files(&path), 6);
+            drop(guard);
+        });
+        assert_eq!(chunk_files(&path), 5);
+        // This thread.
+        let handles = open();
+        let guard = lock.exclusive().unwrap();
+        drop(handles);
+        drop(guard);
+        assert_eq!(chunk_files(&path), 5);
+        // Another process, as far as one can tell.
+        let handles = open();
+        let other = std::fs::File::open(path.join(".b2lock")).unwrap();
+        other.lock().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                other.unlock().unwrap();
+            });
+            drop(handles);
+        });
+        assert_eq!(chunk_files(&path), 5);
+        // It never ends.
+        let handles = open();
+        other.lock().unwrap();
+        drop(handles);
+        assert_eq!(chunk_files(&path), 6);
+    }
+
+    #[test]
+    fn old_chunk_files_go_with_a_handle_that_has_updates() {
+        for (locking, has_clone) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("frame");
+            frame_with(0, &path);
+            let mut schunk = Schunk::open_with(&path, 0, StdioParams { locking }).unwrap();
+            let old = has_clone.then(|| schunk.clone());
+            schunk.begin_updates().unwrap();
+            schunk.update_buffer(4, &[1; 100]).unwrap();
+            let dir = SparseDir::known(&path).unwrap();
+            // The file goes before others can have the lock.
+            let has_lock = Rc::new(Cell::new(None));
+            let (seen, lock) = (has_lock.clone(), path.join(".b2lock"));
+            AFTER_SFRAME_STEP.set(Some(Box::new(move |step| {
+                if step == "removed" {
+                    let lock = std::fs::File::open(&lock);
+                    seen.set(Some(lock.is_ok_and(|lock| lock.try_lock_shared().is_err())));
+                }
+            })));
+            drop(schunk);
+            AFTER_SFRAME_STEP.set(None);
+            assert_eq!(has_lock.get(), (!has_clone).then_some(locking));
+            drop(old);
+            // Nothing is left for the last close.
+            assert!(lock_recovering(&dir.state).waiting.is_empty());
+            assert_eq!(chunk_files(&path), 5);
+            let opened = Schunk::open(&path).unwrap();
+            assert_eq!(opened.decompress_chunk(4).unwrap(), [1; 100]);
+        }
     }
 }

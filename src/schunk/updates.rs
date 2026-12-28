@@ -68,8 +68,8 @@ impl Schunk {
     /// since the beginning.
     ///
     /// If writing fails, which any change can find out, all changes that were not written yet
-    /// are undone, and this schunk is as its file. The error is [`Error::UpdatesLost`]. Without locking, that also happens if
-    /// somebody else changes the frame meanwhile.
+    /// are undone, and this schunk is as its file. The error is [`Error::UpdatesLost`]. Without
+    /// locking, that also happens if somebody else changes the frame meanwhile.
     ///
     /// Can be nested, and only the outermost end writes. If locking is on, this keeps the
     /// exclusive lock, and the end must come from the same thread. For schunks in memory there
@@ -96,6 +96,9 @@ impl Schunk {
     ///
     /// Also after an error the updates are ended, and the next change is written at once. Only a
     /// callback that is called during a change cannot end them.
+    ///
+    /// If there is nothing to write, this does not look at what others have changed in the file;
+    /// use [`Self::refresh`] for that.
     pub fn end_updates(&mut self) -> Result<(), Error> {
         // This does not look at the file, which could fail: writing finds out what is there.
         let _claim = self.claim_frame(true)?;
@@ -238,8 +241,9 @@ impl Schunk {
         let mut contents = std::mem::take(&mut state.contents);
         Arc::make_mut(&mut contents).move_to(stored.source());
         state.contents = contents;
-        state.stored = Some(stored.clone());
+        let old = state.stored.replace(stored.clone());
         drop(state);
+        drop(old);
         if let Stored::InPlace(frame) = stored {
             // The old chunks were in use until now.
             frame.trim();
@@ -300,10 +304,12 @@ impl Schunk {
     }
 
     fn go_back_to(&mut self, (contents, metadata): (Arc<Contents>, OwnedMetadata)) {
+        // Dropping it can wait.
+        let _old;
         let mut state = lock_recovering(&self.backing.state);
         self.nbytes = contents.totals().nbytes;
         self.cbytes = contents.totals().cbytes;
-        state.contents = contents;
+        _old = std::mem::replace(&mut state.contents, contents);
         state.changes += 1;
         // The array takes over the metalayers if this is a view.
         state.refreshes += 1;
