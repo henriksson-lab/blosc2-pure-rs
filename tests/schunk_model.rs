@@ -644,7 +644,7 @@ fn damaged_except(vl: bool, keep: &[usize]) -> (Schunk, Vec<*const u8>) {
             chunk.truncate(3);
         }
     }
-    let places = schunk.chunks().map(|chunk| chunk.as_ptr()).collect();
+    let places = schunk.chunks.iter().map(|chunk| chunk.as_ptr()).collect();
     (schunk, places)
 }
 
