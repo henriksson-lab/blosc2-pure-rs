@@ -149,7 +149,7 @@ impl Schunk {
         self.replace_one_chunk(idx, chunk)
     }
 
-    fn checked_index(&self, nchunk: i64, end: i64) -> Result<usize, Error> {
+    pub(super) fn checked_index(&self, nchunk: i64, end: i64) -> Result<usize, Error> {
         match (0..end).contains(&nchunk) {
             true => Ok(nchunk as usize),
             false => Err(Error::OutOfRange("Chunk index out of range")),

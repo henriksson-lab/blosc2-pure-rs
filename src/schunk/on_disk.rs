@@ -1,6 +1,7 @@
 //! What callers can ask about the file of an attached frame, and frames in their buffers.
 
 use super::*;
+use std::ops::Range;
 
 /// Chunks of the index to look at for the end of a chunk, as in C-Blosc2.
 const END_LOOKAHEAD: usize = 64;
@@ -8,13 +9,13 @@ const NO_FRAME_FILE: Error =
     Error::NotAllowed("Only contiguous frames on disk have their chunks in one file");
 
 impl Schunk {
-    /// Place and length of a chunk in the file of an attached contiguous frame, for example
+    /// Where a chunk is in the file of an attached contiguous frame, for example
     /// to have the system read it ahead. The chunk itself is not read.
     ///
-    /// The length goes to the next chunk. This is the compressed size if the chunks were
-    /// written in order, otherwise it can be more. It is 0 for chunks that are only a mark
-    /// in the index, such as zeros.
-    pub fn chunk_range(&self, nchunk: usize) -> Result<(u64, u64), Error> {
+    /// The range ends at the next chunk. This is the compressed size if the chunks were
+    /// written in order, otherwise it can be more. It is empty for chunks that are only a
+    /// mark in the index, such as zeros.
+    pub fn chunk_range(&self, nchunk: i64) -> Result<Range<u64>, Error> {
         let frame = self.attached_frame.as_ref();
         let stored = frame.and_then(|frame| match frame.storage {
             FrameStorage::Contiguous => Some((frame.offset, self.stored_frame()?)),
@@ -22,13 +23,12 @@ impl Schunk {
         });
         let (frame_offset, stored) = stored.ok_or(NO_FRAME_FILE)?;
         let offsets = stored.offsets();
-        let &start = offsets
-            .get(nchunk)
-            .ok_or(Error::OutOfRange("Chunk index out of range"))?;
+        let nchunk = self.checked_index(nchunk, offsets.len() as i64)?;
+        let start = offsets[nchunk];
         let is_stored = |&offset: &u64| offset >> 63 == 0;
         let data = frame_offset + stored.header_len() as u64;
         if !is_stored(&start) {
-            return Ok((data, 0));
+            return Ok(data..data);
         }
         let data_end = stored.data_cbytes();
         if start + BLOSC_EXTENDED_HEADER_LENGTH as u64 > data_end {
@@ -41,7 +41,7 @@ impl Schunk {
         if self.chunksize > 0 {
             nbytes = nbytes.min((self.chunksize + BLOSC2_MAX_OVERHEAD) as u64);
         }
-        Ok((data + start, nbytes))
+        Ok(data + start..data + start + nbytes)
     }
 
     /// Wait until everything that was written to an attached frame is on the disk, and
@@ -187,11 +187,10 @@ pub fn blosc2_schunk_get_chunk_range(
     offset: &mut i64,
     nbytes: &mut i64,
 ) -> i32 {
-    let range = usize::try_from(nchunk).ok().map(|n| schunk.chunk_range(n));
-    let Some(Ok((start, len))) = range else {
+    let Ok(range) = schunk.chunk_range(nchunk) else {
         return BLOSC2_ERROR_INVALID_PARAM;
     };
-    (*offset, *nbytes) = (start as i64, len as i64);
+    (*offset, *nbytes) = (range.start as i64, (range.end - range.start) as i64);
     BLOSC2_ERROR_SUCCESS
 }
 
