@@ -5001,6 +5001,9 @@ impl Schunk {
         cparams: Option<CParams>,
     ) -> Result<usize, &'static str> {
         validate_vlmetalayer_name(name)?;
+        if content.len() > BLOSC2_MAX_BUFFERSIZE as usize {
+            return Err("VL-metalayer content too large");
+        }
         if self.vlmetalayers.iter().any(|layer| layer.name == name) {
             return Err("VL-metalayer already exists");
         }
@@ -5043,6 +5046,9 @@ impl Schunk {
         cparams: Option<CParams>,
     ) -> Result<usize, &'static str> {
         validate_vlmetalayer_name(name)?;
+        if content.len() > BLOSC2_MAX_BUFFERSIZE as usize {
+            return Err("VL-metalayer content too large");
+        }
         let pos = self
             .vlmetalayers
             .iter()
@@ -8231,6 +8237,7 @@ fn metalayer_error_code(err: &str) -> i32 {
         "Metalayer does not exist" | "VL-metalayer does not exist" => BLOSC2_ERROR_NOT_FOUND,
         "Metalayer name too large"
         | "VL-metalayer name too large"
+        | "VL-metalayer content too large"
         | "Metalayer name contains embedded NUL"
         | "VL-metalayer name contains embedded NUL"
         | "Metalayer already exists"

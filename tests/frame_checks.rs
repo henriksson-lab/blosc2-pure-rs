@@ -95,6 +95,40 @@ fn damaged_headers_and_trailers() {
     assert_refused(&bad[..86], "short buffer");
     assert_refused(&frame[..86], "short buffer with right magic");
 
+    for len in [
+        0,
+        86,
+        111,
+        frame.len() as u64 + 1,
+        1 << 40,
+        i64::MAX as u64,
+        u64::MAX,
+    ] {
+        let mut bad = frame.clone();
+        bad[FRAME_LEN..FRAME_LEN + 8].copy_from_slice(&len.to_be_bytes());
+        assert_refused(&bad, &format!("frame of {len} bytes"));
+    }
+    // The same for a frame somewhere in a file.
+    let path = temp_path("offset");
+    std::fs::write(&path, [&[7; 50][..], &frame].concat()).unwrap();
+    let lazy = Schunk::open_lazy_frame_at(&path, 50).unwrap();
+    assert_eq!(lazy.decompress_all().unwrap(), numbers(0));
+    for offset in [
+        -1,
+        i64::MIN,
+        49,
+        51,
+        50 + frame.len() as i64,
+        1 << 40,
+        i64::MAX,
+    ] {
+        assert!(blosc2_schunk_open_offset_c(&path, offset).1.is_none());
+        assert!(blosc2_schunk_open_lazy_offset_c(&path, offset).1.is_none());
+    }
+    std::fs::write(&path, [&[7; 50][..], &frame[..frame.len() - 1]].concat()).unwrap();
+    assert!(Schunk::open_lazy_frame_at(&path, 50).is_err());
+    std::fs::remove_file(&path).unwrap();
+
     let trailer_len = frame.len() - TRAILER_LEN;
     for len in [
         u32::MAX,
@@ -232,8 +266,18 @@ fn metalayers_of_wrong_or_no_size() {
     assert!(blosc2_vlmeta_add_c(&mut schunk, "bad", &[1, 2], 3, None) < 0);
     assert!(schunk.metalayers.is_empty() && schunk.vlmetalayers.is_empty());
     assert!(blosc2_meta_add_c(&mut schunk, "empty", &[], 0) >= 0);
+    assert!(blosc2_vlmeta_add_c(&mut schunk, "empty", &[], 0, None) >= 0);
+    // This only takes address space, as it is refused before it is read.
+    let large = vec![0; BLOSC2_MAX_BUFFERSIZE as usize + 1];
+    for cparams in [None, Some(CParams::default())] {
+        let rc = blosc2_vlmeta_add(&mut schunk, "large", &large, cparams.clone());
+        assert_eq!(rc, BLOSC2_ERROR_INVALID_PARAM);
+        let rc = blosc2_vlmeta_update(&mut schunk, "empty", &large, cparams);
+        assert_eq!(rc, BLOSC2_ERROR_INVALID_PARAM);
+    }
     let opened = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
     assert_eq!(opened.metalayer("empty"), Some(&[][..]));
+    assert_eq!(opened.vlmetalayer("empty"), Some(&[][..]));
 }
 
 /// C opens a frame without looking at its later chunks. Reading them must be an error.
