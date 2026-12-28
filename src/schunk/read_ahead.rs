@@ -11,6 +11,7 @@
 //! frame after its lock was given back or its handle was dropped.
 
 use super::*;
+use crate::per_process::PerProcess;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::AtomicI64;
@@ -47,7 +48,7 @@ static SETTINGS: Settings = Settings {
 };
 
 /// Read-ahead threads of all slices.
-static THREADS: AtomicUsize = AtomicUsize::new(0);
+static THREADS: PerProcess<AtomicUsize> = PerProcess::new(|| AtomicUsize::new(0));
 
 fn nthreads_of_env() -> i64 {
     let value = std::env::var("BLOSC_PREFETCH").ok();
@@ -199,7 +200,10 @@ struct Ahead<T, F> {
 }
 
 /// Stands for one running thread.
-struct Permit<'a>(&'a AtomicUsize);
+struct Permit<'a> {
+    idle: &'a AtomicUsize,
+    all: &'static AtomicUsize,
+}
 
 impl<'a> Permit<'a> {
     fn new(idle: &'a AtomicUsize) -> Option<Self> {
@@ -207,18 +211,19 @@ impl<'a> Permit<'a> {
         let more = |n| (n < BLOSC2_PREFETCH_MAX_NTHREADS as usize).then_some(n + 1);
         let order = Ordering::Relaxed;
         idle.fetch_update(order, order, less).ok()?;
-        if THREADS.fetch_update(order, order, more).is_err() {
+        let all = THREADS.get();
+        if all.fetch_update(order, order, more).is_err() {
             idle.fetch_add(1, order);
             return None;
         }
-        Some(Self(idle))
+        Some(Self { idle, all })
     }
 }
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        THREADS.fetch_sub(1, Ordering::Relaxed);
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.all.fetch_sub(1, Ordering::Relaxed);
+        self.idle.fetch_add(1, Ordering::Relaxed);
     }
 }
 
