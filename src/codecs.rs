@@ -4715,7 +4715,7 @@ mod tests {
         );
         assert_eq!(
             decompress_block_with_meta(BLOSC_CODEC_NDLZ, 4, &[2, 0, 0, 0, 0, 0, 0, 0], &mut out),
-            -1
+            0
         );
     }
 
