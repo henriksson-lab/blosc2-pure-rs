@@ -2746,6 +2746,97 @@ fn plugin_filter_typesize(
     }
 }
 
+/// The bytes that the SHUFFLE in a slot groups: its meta, or else the typesize.
+fn shuffle_size(meta: u8, typesize: usize) -> usize {
+    if meta == 0 {
+        typesize
+    } else {
+        usize::from(meta)
+    }
+}
+
+/// Whether a filter of the pipeline leaves the block as it is in both directions.
+fn is_identity(filter: u8, meta: u8, typesize: usize) -> bool {
+    filter == BLOSC_NOFILTER || filter == BLOSC_SHUFFLE && shuffle_size(meta, typesize) == 1
+}
+
+/// The size of the elements if [`shuffle_bytedelta`] can do the filters in `slot` and the
+/// one after it. In all other cases they run one by one, and give their own errors.
+fn fused_shuffle_size(
+    filters: &[u8; BLOSC2_MAX_FILTERS],
+    filters_meta: &[u8; BLOSC2_MAX_FILTERS],
+    slot: usize,
+    typesize: usize,
+    in_schunk: bool,
+    schunk_typesize: Option<usize>,
+) -> Option<usize> {
+    if !cfg!(feature = "plugin-bytedelta")
+        || filters[slot] != BLOSC_SHUFFLE
+        || filters.get(slot + 1) != Some(&BLOSC_FILTER_BYTEDELTA)
+    {
+        return None;
+    }
+    let size = shuffle_size(filters_meta[slot], typesize);
+    let delta_size = match filters_meta[slot + 1] {
+        // ByteDelta fails without a schunk.
+        0 if !in_schunk => return None,
+        0 => schunk_typesize.unwrap_or(typesize),
+        meta => usize::from(meta),
+    };
+    (size == delta_size && matches!(size, 2 | 4 | 8)).then_some(size)
+}
+
+/// A pipeline that one function undoes from one buffer to another, so that the block can be
+/// decoded straight to its place. A single SHUFFLE is one too, but has its own path.
+#[derive(Clone, Copy)]
+pub(crate) enum SinglePass {
+    ShuffleByteDelta(usize),
+    Bitshuffle(usize),
+}
+
+impl SinglePass {
+    pub(crate) fn new(
+        filters: &[u8; BLOSC2_MAX_FILTERS],
+        filters_meta: &[u8; BLOSC2_MAX_FILTERS],
+        typesize: usize,
+        in_schunk: bool,
+        schunk_typesize: Option<usize>,
+    ) -> Option<Self> {
+        let is_active = |&i: &usize| !is_identity(filters[i], filters_meta[i], typesize);
+        let mut active = (0..BLOSC2_MAX_FILTERS).filter(is_active);
+        let (first, second, third) = (active.next()?, active.next(), active.next());
+        if second.is_none() {
+            return (filters[first] == BLOSC_BITSHUFFLE && (1..=256).contains(&typesize))
+                .then_some(Self::Bitshuffle(typesize));
+        }
+        if third.is_some() {
+            return None;
+        }
+        // The second one is then the ByteDelta in the next slot.
+        fused_shuffle_size(
+            filters,
+            filters_meta,
+            first,
+            typesize,
+            in_schunk,
+            schunk_typesize,
+        )
+        .map(Self::ShuffleByteDelta)
+    }
+
+    /// Undo the filters. `src` and `dest` have the same length.
+    pub(crate) fn undo(self, src: &[u8], dest: &mut [u8], format_version: u8) {
+        match self {
+            Self::ShuffleByteDelta(size) => {
+                unshuffle_bytedelta(size, src, dest);
+            }
+            Self::Bitshuffle(typesize) => {
+                bitunshuffle_with_format_version(typesize, src, dest, format_version);
+            }
+        }
+    }
+}
+
 /// Forward pipeline that also knows the uncapped typesize of the owning schunk.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_filter_pipeline_for_compression_with_schunk_typesize(
@@ -2783,10 +2874,11 @@ pub(crate) fn apply_filter_pipeline_for_compression_with_schunk_typesize(
     // Match C's apply_filter_pipeline_for_compression: first active filter writes to dest (buf1),
     // then the destination cycles through the temporary buffer.
     let mut current = 0u8;
+    let mut done_before = false;
 
     for i in 0..BLOSC2_MAX_FILTERS {
         let filter = filters[i];
-        if filter == BLOSC_NOFILTER {
+        if std::mem::take(&mut done_before) || is_identity(filter, filters_meta[i], typesize) {
             continue;
         }
 
@@ -2803,13 +2895,23 @@ pub(crate) fn apply_filter_pipeline_for_compression_with_schunk_typesize(
             _ => unreachable!("filter pipeline cannot read and write the same buffer"),
         };
 
+        if let Some(size) = fused_shuffle_size(
+            filters,
+            filters_meta,
+            i,
+            typesize,
+            base_context.chunk.schunk != 0,
+            schunk_typesize,
+        ) {
+            shuffle_bytedelta(size, inp, out);
+            done_before = true;
+            current = out_buf;
+            continue;
+        }
+
         match filter {
             BLOSC_SHUFFLE => {
-                let ts = if filters_meta[i] == 0 {
-                    typesize
-                } else {
-                    filters_meta[i] as usize
-                };
+                let ts = shuffle_size(filters_meta[i], typesize);
                 let Ok(ts_i32) = i32::try_from(ts) else {
                     return 0;
                 };
@@ -3024,11 +3126,12 @@ pub(crate) fn apply_filter_pipeline_for_decompression_with_schunk_typesize(
     });
     let mut current = current_buf as u8;
     let mut pipeline_failed = false;
+    let mut done_before = false;
 
     // Filters applied in reverse order
     for i in (0..BLOSC2_MAX_FILTERS).rev() {
         let filter = filters[i];
-        if filter == BLOSC_NOFILTER {
+        if std::mem::take(&mut done_before) || is_identity(filter, filters_meta[i], typesize) {
             continue;
         }
 
@@ -3038,13 +3141,26 @@ pub(crate) fn apply_filter_pipeline_for_decompression_with_schunk_typesize(
             (&buf2[..bsize], &mut buf1[..bsize])
         };
 
+        let fused_size = i.checked_sub(1).and_then(|slot| {
+            fused_shuffle_size(
+                filters,
+                filters_meta,
+                slot,
+                typesize,
+                base_context.chunk.schunk != 0,
+                schunk_typesize,
+            )
+        });
+        if let Some(size) = fused_size {
+            unshuffle_bytedelta(size, inp, out);
+            done_before = true;
+            current = if current == 1 { 2 } else { 1 };
+            continue;
+        }
+
         match filter {
             BLOSC_SHUFFLE => {
-                let ts = if filters_meta[i] == 0 {
-                    typesize
-                } else {
-                    filters_meta[i] as usize
-                };
+                let ts = shuffle_size(filters_meta[i], typesize);
                 let Ok(ts_i32) = i32::try_from(ts) else {
                     return 0;
                 };
@@ -6261,6 +6377,64 @@ mod tests {
             assert!(!shuffle_bytedelta(typesize, &[0; 64], &mut dest));
             assert!(!unshuffle_bytedelta(typesize, &[0; 64], &mut dest));
             assert_eq!(dest, [1; 64]);
+        }
+    }
+
+    #[test]
+    fn test_only_matching_shuffle_and_bytedelta_are_fused() {
+        let size = |shuffle_meta, delta_meta, typesize, in_schunk, schunk_typesize| {
+            let filters = [0, BLOSC_SHUFFLE, BLOSC_FILTER_BYTEDELTA, 0, 0, 0];
+            let meta = [0, shuffle_meta, delta_meta, 0, 0, 0];
+            fused_shuffle_size(&filters, &meta, 1, typesize, in_schunk, schunk_typesize)
+        };
+        if cfg!(feature = "plugin-bytedelta") {
+            assert_eq!(size(0, 4, 4, false, None), Some(4));
+            assert_eq!(size(0, 0, 8, true, None), Some(8));
+            assert_eq!(size(2, 2, 24, false, None), Some(2));
+            // The typesize of the chunk is capped, that of the schunk is not.
+            assert_eq!(size(2, 0, 1, true, Some(300)), None);
+        } else {
+            assert_eq!(size(0, 4, 4, false, None), None);
+        }
+        assert_eq!(size(0, 0, 8, false, None), None);
+        assert_eq!(size(4, 8, 8, false, None), None);
+        assert_eq!(size(3, 3, 8, false, None), None);
+
+        for filters in [
+            [0, BLOSC_SHUFFLE, 0, BLOSC_FILTER_BYTEDELTA, 0, 0],
+            [0, BLOSC_SHUFFLE, BLOSC_FILTER_BYTEDELTA_BUGGY, 0, 0, 0],
+            [0, 0, 0, 0, 0, BLOSC_SHUFFLE],
+        ] {
+            for slot in 0..BLOSC2_MAX_FILTERS {
+                assert_eq!(
+                    fused_shuffle_size(&filters, &[4; 6], slot, 4, true, None),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_shuffle_of_single_bytes_is_skipped() {
+        let src = mixed_bytes(100);
+        let filters = [BLOSC_SHUFFLE, 0, BLOSC_BITSHUFFLE, BLOSC_SHUFFLE, 0, 0];
+        for (typesize, meta) in [(1, [0; 6]), (4, [1, 0, 0, 1, 0, 0])] {
+            let (mut buf1, mut buf2) = (vec![0; 100], vec![0; 100]);
+            let forward = apply_filter_pipeline_for_compression;
+            let out = forward(
+                &src, &mut buf1, &mut buf2, &filters, &meta, typesize, 0, None,
+            );
+            assert_eq!(out, 1);
+            let mut expected = vec![0; 100];
+            bitshuffle(typesize, &src, &mut expected);
+            assert_eq!(buf1, expected);
+            let backward = apply_filter_pipeline_for_decompression;
+            let version = BLOSC2_VERSION_FORMAT;
+            let out = backward(
+                &mut buf1, &mut buf2, 100, &filters, &meta, version, typesize, 0, None, 1,
+            );
+            assert_eq!(out, 2);
+            assert_eq!(buf2, src);
         }
     }
 

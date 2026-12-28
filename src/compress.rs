@@ -5739,6 +5739,20 @@ fn decompress_block_into(
         return Ok(());
     }
 
+    let schunk_typesize = schunk_filter_typesize(dparams.schunk, dparams.typesize);
+    if dparams.postfilter.is_none() {
+        if let Some(pass) = filters::SinglePass::new(
+            &header.filters,
+            &header.filters_meta,
+            typesize,
+            dparams.schunk != 0,
+            schunk_typesize,
+        ) {
+            pass.undo(&scratch1[..bsize], dest, header.version);
+            return Ok(());
+        }
+    }
+
     if let Some(shuffle_typesize) = single_shuffle {
         filters::unshuffle(shuffle_typesize, &scratch1[..bsize], dest);
         if dparams.postfilter.is_some() {
@@ -5776,7 +5790,7 @@ fn decompress_block_into(
             b2nd_metalayer: dparams.b2nd_metalayer.as_deref(),
             user_data: dparams.postfilter_user_data,
         }),
-        schunk_filter_typesize(dparams.schunk, dparams.typesize),
+        schunk_typesize,
     );
 
     let input = match result_buf {
