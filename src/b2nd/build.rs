@@ -589,7 +589,7 @@ mod tests {
             &|a| a.resize(vec![50, 60]),
             &|a| a.schunk.set_slice(77, &fresh[..1300]),
             &|a| {
-                let view = a.clone();
+                let view = a.view_with_meta(a.meta.clone())?;
                 a.concatenate_in_place(&view, 0)
             },
         ];
@@ -604,7 +604,16 @@ mod tests {
                 let path = dir.path().join(format!("{nth}-{nbytes}"));
                 start.schunk.write_contiguous_frame_path(&path).unwrap();
                 let mut changed = B2ndArray::open(&path).unwrap();
+                let view = changed.expand_dims_view(&[true, false, false]).unwrap();
                 in_parts(nbytes, || change(&mut changed)).unwrap();
+                if changed.shape() == start.shape() {
+                    // A view of the same shape sees all parts.
+                    assert!(
+                        view.to_dense_buffer() == expected.to_dense_buffer(),
+                        "{nth}"
+                    );
+                }
+                drop(view);
                 for array in [changed, B2ndArray::open(&path).unwrap()] {
                     assert_eq!(array.shape(), expected.shape());
                     assert!(
