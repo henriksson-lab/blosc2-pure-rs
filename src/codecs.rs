@@ -7,6 +7,7 @@
 //! The actual BloscLZ implementation lives in the [`blosclz`] sub-module;
 //! the other codecs are delegated to their respective Rust crates.
 
+pub(crate) mod blizz;
 pub mod blosclz;
 
 #[cfg(all(test, feature = "plugin-zfp"))]
@@ -502,6 +503,7 @@ fn builtin_complib_info(complib: u8) -> Option<(&'static str, &'static str)> {
         BLOSC_LZ4_LIB => Some((BLOSC_LZ4_LIBNAME, "1.10.0")),
         BLOSC_ZLIB_LIB => Some((BLOSC_ZLIB_LIBNAME, "2.0.7")),
         BLOSC_ZSTD_LIB => Some((BLOSC_ZSTD_LIBNAME, "1.5.7")),
+        BLOSC_BLIZZ_LIB => Some((BLOSC_BLIZZ_LIBNAME, BLIZZ_VERSION_STRING)),
         _ => None,
     }
 }
@@ -1233,6 +1235,15 @@ pub fn codec_supports_dict(compcode: u8) -> bool {
     matches!(compcode, BLOSC_LZ4 | BLOSC_LZ4HC | BLOSC_ZSTD)
 }
 
+/// The typesize for Blizz, which depends on it in both directions. Without a context, and for
+/// typesizes that no chunk header can hold, items are single bytes.
+fn blizz_typesize(typesize: Option<i32>) -> usize {
+    match typesize {
+        Some(typesize @ 1..=255) => typesize as usize,
+        _ => 1,
+    }
+}
+
 /// Compress a single block using the codec identified by `compcode`.
 ///
 /// `clevel` is the Blosc compression level (0–9); it is mapped to each
@@ -1274,6 +1285,11 @@ pub fn compress_block_with_context(
         BLOSC_LZ4HC => lz4hc_compress(clevel, src, dest),
         BLOSC_ZLIB => zlib_compress(src, dest, clevel),
         BLOSC_ZSTD => zstd_compress(src, dest, clevel),
+        BLOSC_BLIZZ => {
+            let cparams = context.as_ref().and_then(|context| context.cparams);
+            let typesize = blizz_typesize(cparams.map(|cparams| cparams.typesize));
+            blizz::compress(clevel, typesize, src, dest)
+        }
         #[cfg(feature = "plugin-ndlz")]
         BLOSC_CODEC_NDLZ => compress_ndlz_plugin_block(meta, src, dest, context.as_ref()),
         #[cfg(feature = "plugin-zfp")]
@@ -1383,6 +1399,11 @@ pub fn decompress_block_with_context(
         BLOSC_LZ4 | BLOSC_LZ4HC => lz4_decompress(src, dest),
         BLOSC_ZLIB => zlib_decompress(src, dest),
         BLOSC_ZSTD => zstd_decompress(src, dest),
+        BLOSC_BLIZZ => {
+            let dparams = context.as_ref().and_then(|context| context.dparams);
+            let typesize = blizz_typesize(dparams.map(|dparams| dparams.typesize));
+            blizz::decompress(typesize, src, dest)
+        }
         #[cfg(feature = "plugin-ndlz")]
         BLOSC_CODEC_NDLZ => decompress_ndlz_plugin_block(meta, src, dest),
         #[cfg(feature = "plugin-zfp")]
