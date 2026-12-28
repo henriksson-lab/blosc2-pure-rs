@@ -133,6 +133,10 @@ name = "blosclz_byte_equal"
 required-features = ["_ffi"]
 
 [[test]]
+name = "frame_file_c"
+required-features = ["_ffi"]
+
+[[test]]
 name = "lz4_byte_equal"
 required-features = ["_ffi"]
 
