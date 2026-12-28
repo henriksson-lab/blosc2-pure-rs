@@ -8748,62 +8748,65 @@ fn decompress_chunk_into_with_header(
         // are done with one, because blocks and cores differ in speed.
         let next_block = AtomicUsize::new(0);
         let output_addr = output.as_mut_ptr() as usize;
-        let first_err = std::sync::Mutex::new(None::<&'static str>);
+        // Of the first bad block, as with one thread: when a block is bad, the blocks before it
+        // have been taken already, and each thread finishes the one it has.
+        let first_err = std::sync::Mutex::new(None::<(usize, &'static str)>);
 
         pool.in_place_scope(|scope| {
             for worker_idx in 0..threads as usize {
                 let next_block = &next_block;
                 let first_err = &first_err;
                 scope.spawn(move |_| {
-                    let run =
-                        |scratch1: &mut [u8], scratch2: &mut [u8]| -> Result<(), &'static str> {
-                            let mut decompress_one = |block_idx: usize| {
-                                let block_start = block_idx * blocksize;
-                                let block_end = (block_start + blocksize).min(nbytes);
-                                let bsize = block_end - block_start;
-                                let is_leftover = block_idx == nblocks - 1 && bsize < blocksize;
-                                // SAFETY: `output` has `nbytes` bytes, stays borrowed
-                                // until the scope ends and is not used inside it. Blocks
-                                // do not overlap, and each goes to one job only, as the
-                                // values of the counter differ. The bytes can be
-                                // uninitialized only with a built-in codec and no
-                                // postfilter, and those write the block before reading it.
-                                let block_out = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (output_addr as *mut u8).add(block_start),
-                                        bsize,
-                                    )
-                                };
-                                decompress_block_into(
-                                    chunk,
-                                    block_idx,
-                                    block_start,
-                                    block_out,
-                                    blocksize,
-                                    is_leftover,
-                                    header,
-                                    None,
-                                    dict,
-                                    dparams,
-                                    scratch1,
-                                    scratch2,
-                                    worker_idx as i32,
-                                    layout.block_limits[block_idx],
+                    let run = |scratch1: &mut [u8],
+                               scratch2: &mut [u8]|
+                     -> Result<(), (usize, &'static str)> {
+                        let mut decompress_one = |block_idx: usize| {
+                            let block_start = block_idx * blocksize;
+                            let block_end = (block_start + blocksize).min(nbytes);
+                            let bsize = block_end - block_start;
+                            let is_leftover = block_idx == nblocks - 1 && bsize < blocksize;
+                            // SAFETY: `output` has `nbytes` bytes, stays borrowed
+                            // until the scope ends and is not used inside it. Blocks
+                            // do not overlap, and each goes to one job only, as the
+                            // values of the counter differ. The bytes can be
+                            // uninitialized only with a built-in codec and no
+                            // postfilter, and those write the block before reading it.
+                            let block_out = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (output_addr as *mut u8).add(block_start),
+                                    bsize,
                                 )
                             };
-
-                            loop {
-                                let block_idx = next_block.fetch_add(1, Ordering::Relaxed);
-                                if block_idx >= nblocks {
-                                    break;
-                                }
-                                if block_is_masked(maskout, block_idx) {
-                                    continue;
-                                }
-                                decompress_one(block_idx)?;
-                            }
-                            Ok(())
+                            decompress_block_into(
+                                chunk,
+                                block_idx,
+                                block_start,
+                                block_out,
+                                blocksize,
+                                is_leftover,
+                                header,
+                                None,
+                                dict,
+                                dparams,
+                                scratch1,
+                                scratch2,
+                                worker_idx as i32,
+                                layout.block_limits[block_idx],
+                            )
                         };
+
+                        loop {
+                            let block_idx = next_block.fetch_add(1, Ordering::Relaxed);
+                            if block_idx >= nblocks {
+                                break;
+                            }
+                            if block_is_masked(maskout, block_idx) {
+                                continue;
+                            }
+                            decompress_one(block_idx).map_err(|err| (block_idx, err))?;
+                        }
+                        Ok(())
+                    };
                     let result = if decode_to_dest {
                         let mut scratch1 = [];
                         let mut scratch2 = [];
@@ -8813,17 +8816,17 @@ fn decompress_chunk_into_with_header(
                     };
 
                     if let Err(err) = result {
-                        let mut slot = first_err.lock().unwrap();
-                        if slot.is_none() {
-                            *slot = Some(err);
+                        next_block.store(nblocks, Ordering::Relaxed);
+                        let mut first = first_err.lock().unwrap();
+                        if first.is_none_or(|(block_idx, _)| err.0 < block_idx) {
+                            *first = Some(err);
                         }
                     }
                 });
             }
         });
 
-        let err = *first_err.lock().unwrap();
-        if let Some(err) = err {
+        if let Some((_, err)) = first_err.into_inner().unwrap() {
             return Err(err);
         }
     } else {
@@ -14482,6 +14485,35 @@ pub(crate) mod tests {
             compress(&data, &cparams),
             Err("Execution of prefilter function failed")
         );
+    }
+
+    #[test]
+    fn test_parallel_decompression_reports_the_first_bad_block() {
+        let data: Vec<u8> = (0..400_000u32).map(|i| (i / 9) as u8).collect();
+        let cparams = CParams {
+            typesize: 1,
+            blocksize: 4096,
+            splitmode: BLOSC_NEVER_SPLIT,
+            filters: [0; BLOSC2_MAX_FILTERS],
+            ..Default::default()
+        };
+        let mut chunk = compress(&data, &cparams).unwrap();
+        let start_of_block = |chunk: &[u8], block: usize| {
+            let entry = BLOSC_EXTENDED_HEADER_LENGTH + 4 * block;
+            i32::from_le_bytes(chunk[entry..entry + 4].try_into().unwrap()) as usize
+        };
+        // The codec needs some time to fail for the first block; the size of the second one
+        // is wrong already.
+        let (first, second) = (start_of_block(&chunk, 0), start_of_block(&chunk, 1));
+        chunk[first + 4..first + 40].fill(0xff);
+        chunk[second..second + 4].copy_from_slice(&(-300i32).to_le_bytes());
+        let expected = decompress(&chunk).unwrap_err();
+        chunk[first..first + 4].copy_from_slice(&(-300i32).to_le_bytes());
+        assert_ne!(decompress(&chunk).unwrap_err(), expected);
+        chunk[first..first + 4].copy_from_slice(&((second - first - 4) as i32).to_le_bytes());
+        for _ in 0..500 {
+            assert_eq!(decompress_chunk_with_threads(&chunk, 8), Err(expected));
+        }
     }
 
     #[test]
