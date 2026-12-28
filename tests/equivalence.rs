@@ -1,4 +1,5 @@
 #![cfg(all(feature = "_ffi", feature = "cli"))]
+use std::ffi::CString;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -10,40 +11,58 @@ use blosc2_pure_rs::{
     BLOSC_SHUFFLE, BLOSC_ZSTD,
 };
 
+mod common;
+use common::ffi;
+
 const RUST_BIN: &str = env!("CARGO_BIN_EXE_blosc2");
 
-fn c_ref_compress_candidates() -> [&'static str; 2] {
-    // Built from c-blosc2/examples/compress_file.c or its local 1-thread helper variant.
-    ["compress_file_ref", "c_compress_1t"]
+/// Compress a file with the settings of C's `examples/compress_file.c`.
+fn c_compress_file(input: &Path, output: &Path) {
+    let _b = common::Blosc2::new();
+    let data = fs::read(input).unwrap();
+    let urlpath = CString::new(output.to_str().unwrap()).unwrap();
+    unsafe {
+        let mut cparams = ffi::blosc2_get_blosc2_cparams_defaults();
+        cparams.typesize = 1;
+        cparams.clevel = 9;
+        cparams.nthreads = 4;
+        let mut dparams = ffi::blosc2_get_blosc2_dparams_defaults();
+        dparams.nthreads = 4;
+        let mut storage: ffi::blosc2_storage = std::mem::zeroed();
+        storage.contiguous = true;
+        storage.urlpath = urlpath.as_ptr().cast_mut();
+        storage.cparams = &mut cparams;
+        storage.dparams = &mut dparams;
+        let schunk = ffi::blosc2_schunk_new(&mut storage);
+        assert!(!schunk.is_null(), "C cannot make a frame");
+        for chunk in data.chunks(1_000_000) {
+            let len = chunk.len() as i32;
+            let rc = ffi::blosc2_schunk_append_buffer(schunk, chunk.as_ptr().cast(), len);
+            assert!(rc > 0, "C cannot append: {rc}");
+        }
+        ffi::blosc2_schunk_free(schunk);
+    }
 }
 
-fn c_ref_decompress_candidates() -> [&'static str; 2] {
-    ["decompress_file_ref", "c_decompress_1t"]
-}
-
-fn project_root() -> &'static str {
-    env!("CARGO_MANIFEST_DIR")
-}
-
-fn c_helper_path(candidates: &[&str], role: &str) -> String {
-    candidates
-        .into_iter()
-        .map(|candidate| format!("{}/{}", project_root(), candidate))
-        .find(|candidate| Path::new(candidate).exists())
-        .unwrap_or_else(|| {
-            panic!(
-                "C {role} helper not found; expected one of: {}",
-                candidates.join(", ")
-            )
-        })
-}
-
-fn c_compress_path() -> String {
-    c_helper_path(&c_ref_compress_candidates(), "compress")
-}
-
-fn c_decompress_path() -> String {
-    c_helper_path(&c_ref_decompress_candidates(), "decompress")
+/// Decompress a file as C's `examples/decompress_file.c` does.
+fn c_decompress_file(input: &Path, output: &Path) {
+    let _b = common::Blosc2::new();
+    let urlpath = CString::new(input.to_str().unwrap()).unwrap();
+    let mut data = Vec::new();
+    unsafe {
+        let schunk = ffi::blosc2_schunk_open(urlpath.as_ptr());
+        assert!(!schunk.is_null(), "C cannot open the frame");
+        let chunksize = (*schunk).chunksize;
+        let mut chunk = vec![0u8; chunksize as usize];
+        for idx in 0..(*schunk).nchunks {
+            let dest = chunk.as_mut_ptr().cast();
+            let len = ffi::blosc2_schunk_decompress_chunk(schunk, idx, dest, chunksize);
+            assert!(len >= 0, "C cannot decompress chunk {idx}: {len}");
+            data.extend_from_slice(&chunk[..len as usize]);
+        }
+        ffi::blosc2_schunk_free(schunk);
+    }
+    fs::write(output, data).unwrap();
 }
 
 /// Create test data with repeating patterns (compressible).
@@ -368,9 +387,6 @@ fn i32_bytes(values: &[i32]) -> Vec<u8> {
 
 /// Test: C compress → Rust decompress (cross-compatibility)
 fn c_compress_rust_decompress(data: &[u8]) {
-    let c_compress = c_compress_path();
-    let c_decompress = c_decompress_path();
-
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input.bin");
     let c_compressed = dir.path().join("c_output.b2frame");
@@ -380,11 +396,7 @@ fn c_compress_rust_decompress(data: &[u8]) {
     fs::write(&input, data).unwrap();
 
     // C compress
-    let status = Command::new(&c_compress)
-        .args([input.to_str().unwrap(), c_compressed.to_str().unwrap()])
-        .status()
-        .expect("Failed to run C compress");
-    assert!(status.success(), "C compress failed");
+    c_compress_file(&input, &c_compressed);
 
     // Rust decompress what C compressed
     let status = Command::new(RUST_BIN)
@@ -401,11 +413,7 @@ fn c_compress_rust_decompress(data: &[u8]) {
     );
 
     // C decompress for reference
-    let status = Command::new(&c_decompress)
-        .args([c_compressed.to_str().unwrap(), c_restored.to_str().unwrap()])
-        .status()
-        .expect("Failed to run C decompress");
-    assert!(status.success(), "C decompress failed");
+    c_decompress_file(&c_compressed, &c_restored);
 
     let original = data;
     let rust_data = fs::read(&rust_restored).unwrap();
@@ -437,8 +445,6 @@ fn rust_compress_c_decompress_with_params(
     filter_meta: Option<u8>,
     splitmode: Option<&str>,
 ) {
-    let c_decompress = c_decompress_path();
-
     let dir = tempfile::tempdir().unwrap();
     let rust_compressed = dir.path().join("rust_output.b2frame");
     let rust_restored = dir.path().join("rust_restored.bin");
@@ -457,17 +463,7 @@ fn rust_compress_c_decompress_with_params(
     rust_decompress(&rust_compressed, &rust_restored);
 
     // C decompress what Rust compressed
-    let status = Command::new(&c_decompress)
-        .args([
-            rust_compressed.to_str().unwrap(),
-            c_restored.to_str().unwrap(),
-        ])
-        .status()
-        .expect("Failed to run C decompress");
-    assert!(
-        status.success(),
-        "C decompress of Rust-compressed data failed"
-    );
+    c_decompress_file(&rust_compressed, &c_restored);
 
     let rust_data = fs::read(&rust_restored).unwrap();
     let c_data = fs::read(&c_restored).unwrap();
@@ -494,8 +490,6 @@ fn rust_compress_c_decompress_with_params(
 }
 
 fn rust_default_cli_c_decompress(data: &[u8]) {
-    let c_decompress = c_decompress_path();
-
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input.bin");
     let rust_compressed = dir.path().join("rust_default_output.b2frame");
@@ -516,17 +510,7 @@ fn rust_default_cli_c_decompress(data: &[u8]) {
 
     rust_decompress(&rust_compressed, &rust_restored);
 
-    let status = Command::new(&c_decompress)
-        .args([
-            rust_compressed.to_str().unwrap(),
-            c_restored.to_str().unwrap(),
-        ])
-        .status()
-        .expect("Failed to run C decompress");
-    assert!(
-        status.success(),
-        "C decompress of Rust default CLI-compressed data failed"
-    );
+    c_decompress_file(&rust_compressed, &c_restored);
 
     let rust_data = fs::read(&rust_restored).unwrap();
     let c_data = fs::read(&c_restored).unwrap();

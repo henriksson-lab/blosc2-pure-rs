@@ -1,5 +1,5 @@
 use std::ffi::{c_void, CStr};
-use std::sync::{Mutex, MutexGuard, Once};
+use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 pub mod ffi {
     #![allow(non_upper_case_globals)]
@@ -29,9 +29,11 @@ pub struct Blosc2 {
 
 impl Blosc2 {
     pub fn new() -> Self {
+        // A test that failed leaves the lock poisoned. The settings are reset below, so the
+        // other tests can go on.
         let lock = blosc2_test_lock()
             .lock()
-            .expect("Blosc2 test mutex poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         blosc2_init_once().call_once(|| unsafe {
             ffi::blosc2_set_threads_callback(
                 c_blosc2_test_threads_callback(),
