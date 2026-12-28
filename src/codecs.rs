@@ -4315,6 +4315,117 @@ mod tests {
         assert_eq!(describe_zfp_block(None, 4, 256).err(), Some(Unsupported));
     }
 
+    /// From test_zfp_compress_output_len.c, test_zfp_word_alignment.c and
+    /// test_zfp_rate_getitem_cells.c of C-Blosc2.
+    #[cfg(feature = "plugin-zfp")]
+    #[test]
+    fn zfp_output_that_just_fits_and_tiny_streams() {
+        use crate::compress::{compress, get_items_with_dparams, CParams, DParams};
+
+        let meta = B2ndMeta::new(vec![16, 16], vec![16, 16], vec![16, 16], "<f4", 0)
+            .unwrap()
+            .serialize()
+            .unwrap();
+        let ramp: Vec<u8> = (0..256u16)
+            .flat_map(|i| (f32::from(i) * 0.3 + 1.0).to_ne_bytes())
+            .collect();
+        for (compcode, compcode_meta) in [
+            (BLOSC_CODEC_ZFP_FIXED_ACCURACY, (-2i8) as u8),
+            (BLOSC_CODEC_ZFP_FIXED_PRECISION, 10),
+            (BLOSC_CODEC_ZFP_FIXED_RATE, 25),
+        ] {
+            let params = CParams {
+                compcode,
+                compcode_meta,
+                typesize: 4,
+                blocksize: 1024,
+                splitmode: BLOSC_NEVER_SPLIT,
+                filters: [0; BLOSC2_MAX_FILTERS],
+                b2nd_metalayer: Some(meta.clone()),
+                ..Default::default()
+            };
+            let cparams = CodecCParamsContext {
+                compcode,
+                compcode_meta,
+                clevel: 5,
+                use_dict: 0,
+                typesize: 4,
+                blocksize: 1024,
+                splitmode: BLOSC_NEVER_SPLIT,
+                filters: [0; BLOSC2_MAX_FILTERS],
+                filters_meta: [0; BLOSC2_MAX_FILTERS],
+                nthreads: 1,
+                nchunk: 0,
+                user_data: 0,
+                instr_codec: false,
+                codec_params: 0,
+            };
+            let encode = |input: &[u8], dest: &mut [u8]| {
+                let context = CodecCallbackContext {
+                    compcode,
+                    complib: None,
+                    meta: compcode_meta,
+                    clevel: 5,
+                    cparams: Some(&cparams),
+                    dparams: None,
+                    chunk: zfp_test_chunk_context(),
+                    b2nd_metalayer: Some(&meta),
+                    user_data: 0,
+                };
+                compress_block_with_context(compcode, 5, compcode_meta, input, dest, Some(context))
+            };
+            let mut dest = vec![0xCD; 1024];
+            let len = encode(&ramp, &mut dest);
+            assert!(len > 8 && len < 1024, "codec {compcode}: {len}");
+            let len = len as usize;
+            assert_eq!(encode(&ramp, &mut vec![0; len]), len as i32);
+            let mut tight = vec![0xCD; len - 1];
+            assert_eq!(encode(&ramp, &mut tight), 0);
+            assert!(tight.iter().all(|&byte| byte == 0xCD));
+            assert_eq!(encode(&ramp, &mut []), 0);
+
+            // Parts of a block, also across cells and rows of cells.
+            let dparams = DParams {
+                b2nd_metalayer: Some(meta.clone()),
+                ..Default::default()
+            };
+            let chunk = compress(&ramp, &params).unwrap();
+            let all = get_items_with_dparams(&chunk, 0, 256, &dparams).unwrap();
+            for start in 0..256 {
+                for count in [1, 3, 4, 5, 16, 100, 256] {
+                    if start + count <= 256 {
+                        let items = get_items_with_dparams(&chunk, start, count, &dparams);
+                        assert_eq!(items.unwrap(), all[start * 4..(start + count) * 4]);
+                    }
+                }
+            }
+        }
+
+        // Cells of zeros take one bit each: 16 cells give fewer than 8 bytes.
+        let cparams = CParams {
+            compcode: BLOSC_CODEC_ZFP_FIXED_ACCURACY,
+            typesize: 4,
+            blocksize: 1024,
+            splitmode: BLOSC_NEVER_SPLIT,
+            filters: [0; BLOSC2_MAX_FILTERS],
+            b2nd_metalayer: Some(meta.clone()),
+            ..Default::default()
+        };
+        let tiny: Vec<u8> = (0..256u16)
+            .flat_map(|i| (f32::from(i % 2) * 1e-6).to_ne_bytes())
+            .collect();
+        let chunk = compress(&tiny, &cparams).unwrap();
+        let header = crate::header::ChunkHeader::read(&chunk).unwrap();
+        assert!(!header.memcpyed() && header.special_type() == 0);
+        assert!(chunk.len() < 32 + 4 + 4 + 8 + 1, "{}", chunk.len());
+        let dparams = DParams {
+            b2nd_metalayer: Some(meta),
+            ..Default::default()
+        };
+        let zeros = get_items_with_dparams(&chunk, 0, 256, &dparams).unwrap();
+        assert_eq!(zeros, [0; 1024]);
+    }
+
     #[cfg(feature = "plugin-zfp")]
     #[test]
     fn zfp_streams_that_are_too_short_are_refused() {
