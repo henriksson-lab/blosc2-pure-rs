@@ -1309,7 +1309,6 @@ fn public_constant_matrix() -> &'static [(&'static str, i64)] {
             "BLOSC2_CHUNK_BLOSC2_FLAGS",
             BLOSC2_CHUNK_BLOSC2_FLAGS as i64,
         ),
-        ("BLOSC2_MAX_DIM", BLOSC2_MAX_DIM as i64),
         ("B2ND_METALAYER_VERSION", B2ND_METALAYER_VERSION as i64),
         ("B2ND_MAX_DIM", B2ND_MAX_DIM as i64),
         ("B2ND_MAX_METALAYERS", B2ND_MAX_METALAYERS as i64),

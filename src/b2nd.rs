@@ -169,6 +169,7 @@ fn b2nd_create_ctx_impl_c(
     storage: B2ndStorage,
 ) -> Result<B2ndContext, &'static str> {
     let typesize = b2nd_cparams_typesize(&cparams)?;
+    b2nd_validate_ctx_shapes(&meta)?;
     b2nd_validate_ctx_plugin_codecs(&cparams)?;
     if meta.dtype.is_empty() {
         meta.dtype = format!("|S{typesize}");
@@ -205,6 +206,7 @@ fn b2nd_create_ctx_parts_impl_c(
             .unwrap_or_else(|| format!("|S{typesize}")),
         dtype_format,
     };
+    b2nd_validate_ctx_shapes(&meta)?;
     cparams.blocksize = b2nd_c_context_blocksize(&meta.blockshape, typesize)?;
     Ok(B2ndContext {
         meta,
@@ -213,6 +215,27 @@ fn b2nd_create_ctx_parts_impl_c(
         metalayers,
         storage: Some(storage),
     })
+}
+
+/// The checks of C for a context. A dimension without chunks is allowed here even if
+/// there are items, as a slice taken with the context has a shape of its own.
+fn b2nd_validate_ctx_shapes(meta: &B2ndMeta) -> Result<(), &'static str> {
+    let ndim = meta.shape.len();
+    if ndim > B2ND_MAX_DIM {
+        return Err("Invalid B2ND ndim");
+    }
+    if meta.chunkshape.len() != ndim || meta.blockshape.len() != ndim {
+        return Err("B2ND shape ranks differ");
+    }
+    if meta.shape.iter().any(|&dim| dim < 0) {
+        return Err("Invalid B2ND shape");
+    }
+    for (&chunk, &block) in meta.chunkshape.iter().zip(&meta.blockshape) {
+        if chunk < 0 || block < 0 || (block == 0 && chunk != 0) {
+            return Err("Invalid B2ND chunk or block shape");
+        }
+    }
+    Ok(())
 }
 
 fn b2nd_c_context_blocksize(blockshape: &[i32], typesize: usize) -> Result<i32, &'static str> {
@@ -363,15 +386,15 @@ pub fn b2nd_deserialize_meta(data: &[u8]) -> Result<B2ndMeta, &'static str> {
     B2ndMeta::deserialize(data)
 }
 
-/// C-style metadata deserializer for [`B2ndMeta::deserialize`].
+/// C-style metadata deserializer for [`B2ndMeta::deserialize`]. This also is C's
+/// `b2nd_deserialize_meta_inline`, which only exists for plugins that do not link the library.
 pub fn b2nd_deserialize_meta_c(data: &[u8]) -> (i32, Option<B2ndMeta>) {
     match B2ndMeta::deserialize_c(data) {
         Ok(decoded) => match i32::try_from(decoded.consumed) {
             Ok(consumed) => (consumed, Some(decoded.meta)),
             Err(_) => (BLOSC2_ERROR_INVALID_PARAM, None),
         },
-        Err("Invalid B2ND ndim") => (BLOSC2_ERROR_FAILURE, None),
-        Err(_) => (BLOSC2_ERROR_INVALID_PARAM, None),
+        Err(_) => (BLOSC2_ERROR_FAILURE, None),
     }
 }
 
@@ -1401,18 +1424,15 @@ pub fn b2nd_get_slice_nchunks(
     array: &B2ndArray,
     start: &[i64],
     stop: &[i64],
-) -> (i32, Option<Vec<i64>>) {
+) -> (i64, Option<Vec<i64>>) {
     slice_nchunks_to_c(array.get_slice_nchunks(start, stop))
 }
 
-fn slice_nchunks_to_c(result: Result<Vec<i64>, &'static str>) -> (i32, Option<Vec<i64>>) {
+fn slice_nchunks_to_c(result: Result<Vec<i64>, &'static str>) -> (i64, Option<Vec<i64>>) {
     match result {
         Ok(chunks) if chunks.is_empty() => (0, None),
-        Ok(chunks) => (
-            i32::try_from(chunks.len()).unwrap_or(BLOSC2_ERROR_INVALID_PARAM),
-            Some(chunks),
-        ),
-        Err(_) => (BLOSC2_ERROR_INVALID_PARAM, None),
+        Ok(chunks) => (chunks.len() as i64, Some(chunks)),
+        Err(_) => (i64::from(BLOSC2_ERROR_INVALID_PARAM), None),
     }
 }
 
@@ -1422,7 +1442,7 @@ pub(crate) fn b2nd_schunk_get_slice_nchunks(
     schunk: &Schunk,
     start: &[i64],
     stop: &[i64],
-) -> (i32, Option<Vec<i64>>) {
+) -> (i64, Option<Vec<i64>>) {
     slice_nchunks_to_c(
         meta_of_schunk(schunk).and_then(|meta| slice_nchunks(&meta, schunk, start, stop)),
     )
@@ -2329,7 +2349,8 @@ impl B2ndMeta {
                 if self.chunkshape[dim] < 0 || self.blockshape[dim] < 0 {
                     return Err("Invalid B2ND chunk or block shape");
                 }
-                if (self.chunkshape[dim] == 0) != (self.blockshape[dim] == 0) {
+                // C allows an empty dimension to have no chunks, but not chunks without blocks.
+                if self.chunkshape[dim] != 0 && self.blockshape[dim] == 0 {
                     return Err("Invalid B2ND chunk or block shape");
                 }
             } else if self.chunkshape[dim] <= 0 || self.blockshape[dim] <= 0 {
@@ -5317,7 +5338,7 @@ fn extchunkshape(meta: &B2ndMeta) -> Result<Vec<i32>, &'static str> {
         .iter()
         .zip(&meta.blockshape)
         .map(|(&chunk, &block)| {
-            if chunk == 0 && block == 0 {
+            if chunk == 0 && block >= 0 {
                 return Ok(0);
             }
             if chunk <= 0 || block <= 0 {
@@ -5347,7 +5368,7 @@ fn blocks_in_chunk(extchunkshape: &[i32], blockshape: &[i32]) -> Result<Vec<usiz
         .iter()
         .zip(blockshape)
         .map(|(&extchunk, &block)| {
-            if extchunk == 0 && block == 0 {
+            if extchunk == 0 && block >= 0 {
                 return Ok(0);
             }
             if extchunk <= 0 || block <= 0 || extchunk % block != 0 {
@@ -9005,7 +9026,27 @@ mod tests {
         );
 
         assert!(B2ndMeta::new(vec![20, 1], vec![7, 0], vec![3, 0], "<u2", 0).is_err());
-        assert!(B2ndMeta::new(vec![20, 0], vec![7, 0], vec![3, 1], "<u2", 0).is_err());
+        assert!(B2ndMeta::new(vec![20, 0], vec![7, 1], vec![3, 0], "<u2", 0).is_err());
+        // Damaged metadata, on which C divided by zero before 3.1.
+        assert!(B2ndMeta::new(vec![20, 0], vec![7, 5], vec![0, 5], "<u2", 0).is_err());
+        let no_chunks = B2ndMeta::new(vec![20, 0], vec![7, 0], vec![3, 4], "<u2", 0).unwrap();
+        let cparams = CParams {
+            typesize: 2,
+            ..Default::default()
+        };
+        let array =
+            B2ndArray::zeros(no_chunks.clone(), cparams.clone(), DParams::default()).unwrap();
+        let mut array = B2ndArray::from_contiguous_frame(&array.to_contiguous_frame()).unwrap();
+        assert_eq!(array.meta, no_chunks);
+        assert_eq!(array.to_dense_buffer(), Ok(vec![]));
+        assert_eq!(array.get_slice(&[1, 0], &[5, 0]), Ok(vec![]));
+        assert_eq!(array.select_orthogonal(&[vec![0, 1], vec![]]), Ok(vec![]));
+        assert_eq!(array.set_slice(&[1, 0], &[5, 0], &[]), Ok(()));
+        assert_eq!(array.copy_array().unwrap().meta, no_chunks);
+        array.resize(vec![30, 0]).unwrap();
+        assert!(array.resize(vec![30, 1]).is_err());
+        assert!(array.append_dense_buffer(1, &[0; 60]).is_err());
+        assert_eq!(array.meta.shape, [30, 0]);
 
         let cparams = CParams {
             compcode: BLOSC_LZ4,
@@ -9515,12 +9556,8 @@ mod tests {
             DParams::default(),
             Vec::new(),
         );
-        assert_eq!(invalid_parts_ctx_rc, BLOSC2_ERROR_SUCCESS);
-        let invalid_parts_ctx = invalid_parts_ctx.unwrap();
-        assert_eq!(invalid_parts_ctx.meta.blockshape, vec![-2]);
-        assert_eq!(invalid_parts_ctx.meta.dtype_format, -1);
-        assert_eq!(invalid_parts_ctx.cparams.blocksize, -2);
-        assert_eq!(b2nd_zeros_ctx_c(&invalid_parts_ctx).0, BLOSC2_ERROR_FAILURE);
+        assert_eq!(invalid_parts_ctx_rc, BLOSC2_ERROR_INVALID_PARAM);
+        assert!(invalid_parts_ctx.is_none());
         let (invalid_storage_ctx_rc, invalid_storage_ctx) = b2nd_create_ctx_parts_with_storage_c(
             vec![2],
             vec![2],
@@ -9546,11 +9583,8 @@ mod tests {
             DParams::default(),
             Vec::new(),
         );
-        assert_eq!(invalid_meta_ctx_rc, BLOSC2_ERROR_SUCCESS);
-        let invalid_meta_ctx = invalid_meta_ctx.unwrap();
-        assert_eq!(invalid_meta_ctx.meta.dtype, "|S1");
-        assert_eq!(invalid_meta_ctx.meta.dtype_format, -1);
-        assert_eq!(invalid_meta_ctx.cparams.blocksize, -1);
+        assert_eq!(invalid_meta_ctx_rc, BLOSC2_ERROR_INVALID_PARAM);
+        assert!(invalid_meta_ctx.is_none());
         let (ctx_zeros_rc, ctx_zeros) = b2nd_zeros_ctx_c(&ctx);
         assert_eq!(ctx_zeros_rc, BLOSC2_ERROR_SUCCESS);
         assert_eq!(

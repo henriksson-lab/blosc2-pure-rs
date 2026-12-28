@@ -7410,56 +7410,60 @@ pub fn blosc2_schunk_frame_len(schunk: &Schunk) -> i64 {
         .unwrap_or(i64::from(BLOSC2_ERROR_2GB_LIMIT))
 }
 
-fn schunk_c_slice_nchunks(schunk: &Schunk, start: usize, stop: usize) -> (i32, Option<Vec<i64>>) {
+fn schunk_c_slice_nchunks(schunk: &Schunk, start: usize, stop: usize) -> (i64, Option<Vec<i64>>) {
     if schunk.nchunks() == 0 {
         return (0, None);
     }
     if stop < start {
-        return (BLOSC2_ERROR_INVALID_PARAM, None);
+        return (i64::from(BLOSC2_ERROR_INVALID_PARAM), None);
     }
     if schunk.variable_chunks {
-        return (BLOSC2_ERROR_INVALID_PARAM, None);
+        return (i64::from(BLOSC2_ERROR_INVALID_PARAM), None);
     }
     let typesize = match usize::try_from(schunk.cparams.typesize) {
         Ok(typesize) if typesize > 0 => typesize,
-        _ => return (BLOSC2_ERROR_INVALID_PARAM, None),
+        _ => return (i64::from(BLOSC2_ERROR_INVALID_PARAM), None),
     };
     if schunk.chunksize == 0 {
-        return (BLOSC2_ERROR_INVALID_PARAM, None);
+        return (i64::from(BLOSC2_ERROR_INVALID_PARAM), None);
     }
 
     let byte_start = match start.checked_mul(typesize) {
         Some(byte_start) => byte_start,
-        None => return (BLOSC2_ERROR_INVALID_PARAM, None),
+        None => return (i64::from(BLOSC2_ERROR_INVALID_PARAM), None),
     };
     let byte_stop = match stop.checked_mul(typesize) {
         Some(byte_stop) => byte_stop,
-        None => return (BLOSC2_ERROR_INVALID_PARAM, None),
+        None => return (i64::from(BLOSC2_ERROR_INVALID_PARAM), None),
     };
     let nchunk_start = byte_start / schunk.chunksize;
     let mut nchunk_stop = byte_stop / schunk.chunksize;
     if !byte_stop.is_multiple_of(schunk.chunksize) {
         nchunk_stop = match nchunk_stop.checked_add(1) {
             Some(nchunk_stop) => nchunk_stop,
-            None => return (BLOSC2_ERROR_2GB_LIMIT, None),
+            None => return (i64::from(BLOSC2_ERROR_2GB_LIMIT), None),
         };
     }
     let nchunks = match nchunk_stop.checked_sub(nchunk_start) {
         Some(nchunks) => nchunks,
-        None => return (BLOSC2_ERROR_2GB_LIMIT, None),
+        None => return (i64::from(BLOSC2_ERROR_2GB_LIMIT), None),
     };
-    if nchunks > i32::MAX as usize {
-        return (BLOSC2_ERROR_2GB_LIMIT, None);
+    // Like C, count on after the last chunk, but not without a limit.
+    if nchunks > i32::MAX as usize && nchunks as i64 > schunk.nchunks() {
+        return (i64::from(BLOSC2_ERROR_2GB_LIMIT), None);
     }
-    let mut chunks = Vec::with_capacity(nchunks);
+    let mut chunks = Vec::new();
+    if chunks.try_reserve_exact(nchunks).is_err() {
+        return (i64::from(BLOSC2_ERROR_MEMORY_ALLOC), None);
+    }
     for idx in nchunk_start..nchunk_stop {
         let idx = match i64::try_from(idx) {
             Ok(idx) => idx,
-            Err(_) => return (BLOSC2_ERROR_2GB_LIMIT, None),
+            Err(_) => return (i64::from(BLOSC2_ERROR_2GB_LIMIT), None),
         };
         chunks.push(idx);
     }
-    (nchunks as i32, Some(chunks))
+    (nchunks as i64, Some(chunks))
 }
 
 /// C-name adapter for [`Schunk::get_slice_nchunks`].
@@ -7467,7 +7471,7 @@ pub fn blosc2_schunk_get_slice_nchunks(
     schunk: &Schunk,
     start: usize,
     stop: usize,
-) -> (i32, Option<Vec<i64>>) {
+) -> (i64, Option<Vec<i64>>) {
     schunk_c_slice_nchunks(schunk, start, stop)
 }
 
@@ -7476,10 +7480,10 @@ pub fn blosc2_schunk_get_slice_nchunks_c(
     schunk: &Schunk,
     start: i64,
     stop: i64,
-) -> (i32, Option<Vec<i64>>) {
+) -> (i64, Option<Vec<i64>>) {
     let (start, stop) = match schunk_checked_slice_bounds(start, stop) {
         Ok(bounds) => bounds,
-        Err(code) => return (code, None),
+        Err(code) => return (i64::from(code), None),
     };
     blosc2_schunk_get_slice_nchunks(schunk, start, stop)
 }
@@ -7493,17 +7497,17 @@ pub fn blosc2_get_slice_nchunks(
     schunk: &Schunk,
     start: &[i64],
     stop: &[i64],
-) -> (i32, Option<Vec<i64>>) {
+) -> (i64, Option<Vec<i64>>) {
     if schunk_has_b2nd_slice_dispatch_metalayer(schunk) {
         return crate::b2nd::b2nd_schunk_get_slice_nchunks(schunk, start, stop);
     }
 
     let (Some(&start), Some(&stop)) = (start.first(), stop.first()) else {
-        return (BLOSC2_ERROR_INVALID_PARAM, None);
+        return (i64::from(BLOSC2_ERROR_INVALID_PARAM), None);
     };
     let (start, stop) = match schunk_checked_slice_bounds(start, stop) {
         Ok(bounds) => bounds,
-        Err(code) => return (code, None),
+        Err(code) => return (i64::from(code), None),
     };
     schunk_c_slice_nchunks(schunk, start, stop)
 }
@@ -13616,7 +13620,7 @@ mod tests {
         );
         assert_eq!(
             blosc2_schunk_get_slice_nchunks_c(&schunk, -1, 3),
-            (BLOSC2_ERROR_INVALID_PARAM, None)
+            (i64::from(BLOSC2_ERROR_INVALID_PARAM), None)
         );
         assert_eq!(
             slice_dest,
@@ -13920,7 +13924,7 @@ mod tests {
         assert_eq!(offsets.unwrap().len(), restored.nchunks() as usize);
 
         let (nchunks, chunks) = blosc2_get_slice_nchunks(&restored, &[1], &[11]);
-        assert_eq!(nchunks, chunks.as_ref().unwrap().len() as i32);
+        assert_eq!(nchunks, chunks.as_ref().unwrap().len() as i64);
         assert_eq!(chunks.unwrap(), vec![0, 1]);
 
         let dir = tempfile::tempdir().unwrap();
@@ -14670,15 +14674,15 @@ mod tests {
         );
         assert_eq!(
             blosc2_schunk_get_slice_nchunks(&schunk, 2, 8),
-            (BLOSC2_ERROR_INVALID_PARAM, None)
+            (i64::from(BLOSC2_ERROR_INVALID_PARAM), None)
         );
         assert_eq!(
             blosc2_schunk_get_slice_nchunks(&schunk, 4, 4),
-            (BLOSC2_ERROR_INVALID_PARAM, None)
+            (i64::from(BLOSC2_ERROR_INVALID_PARAM), None)
         );
         assert_eq!(
             blosc2_schunk_get_slice_nchunks(&schunk, 3, 3),
-            (BLOSC2_ERROR_INVALID_PARAM, None)
+            (i64::from(BLOSC2_ERROR_INVALID_PARAM), None)
         );
         assert!(blosc2_schunk_get_slice_nchunks(&schunk, 8, 2).0 < 0);
         let empty = Schunk::new(CParams::default(), DParams::default());
@@ -14833,14 +14837,14 @@ mod tests {
 
         let expected = array.get_slice_nchunks(&[1, 2], &[4, 6]).unwrap();
         let (nchunks, chunks) = blosc2_get_slice_nchunks(&array.schunk, &[1, 2], &[4, 6]);
-        assert_eq!(nchunks, expected.len() as i32);
+        assert_eq!(nchunks, expected.len() as i64);
         assert_eq!(chunks.unwrap(), expected);
 
         let mut legacy = array.schunk.clone();
         let b2nd_meta = legacy.remove_metalayer("b2nd").unwrap();
         legacy.add_metalayer("caterva", &b2nd_meta).unwrap();
         let (legacy_nchunks, legacy_chunks) = blosc2_get_slice_nchunks(&legacy, &[1, 2], &[4, 6]);
-        assert_eq!(legacy_nchunks, expected.len() as i32);
+        assert_eq!(legacy_nchunks, expected.len() as i64);
         assert_eq!(legacy_chunks.unwrap(), expected);
 
         assert_eq!(

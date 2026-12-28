@@ -445,9 +445,6 @@ pub const BLOSC2_CHUNK_BLOSC2_FLAGS2: usize = 0x1E;
 /// Chunk header offset: primary Blosc2 flags byte.
 pub const BLOSC2_CHUNK_BLOSC2_FLAGS: usize = 0x1F;
 
-/// Maximum number of dimensions supported by Blosc2 core helpers.
-pub const BLOSC2_MAX_DIM: usize = 8;
-
 /// Typical L1 data cache size, used as a hint when tuning block sizes.
 pub const L1_CACHE: usize = 32 * 1024;
 /// Typical L2 cache size, used as a hint when tuning block sizes.
