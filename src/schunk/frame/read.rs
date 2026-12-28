@@ -69,6 +69,19 @@ pub(in crate::schunk) fn is_empty_repeat_chunk(ch: &ChunkHeader) -> bool {
     ch.is_extended() && ch.special_type() == BLOSC2_SPECIAL_VALUE && ch.nbytes == 0
 }
 
+/// What is used in its place, as nobody can decompress it.
+pub(in crate::schunk) fn empty_chunk() -> Result<Vec<u8>, &'static str> {
+    let cparams = Default::default();
+    compress::special_chunk_with_cparams_no_env(BLOSC2_SPECIAL_ZERO, 0, &cparams, None)
+}
+
+pub(in crate::schunk) fn usable_header(header: ChunkHeader) -> Result<ChunkHeader, &'static str> {
+    match is_empty_repeat_chunk(&header) {
+        true => ChunkHeader::read(&empty_chunk()?),
+        false => Ok(header),
+    }
+}
+
 /// Check that this build can decode a chunk with a valid header. The lazy reader
 /// leaves this to the decompression, so that the other chunks can be read.
 fn validate_chunk_codec_support(ch: &ChunkHeader) -> Result<(), String> {
@@ -993,7 +1006,10 @@ mod tests {
         std::fs::write(&path, &frame).unwrap();
         let eager = Schunk::open(path.to_str().unwrap()).unwrap();
         let lazy = Schunk::open_lazy_frame(&path).unwrap();
-        assert_eq!((eager.nbytes, lazy.nbytes), (87, 87));
+        // Opening does not look at the chunks, so this is what the file says, as in C.
+        assert_eq!((eager.nbytes, lazy.nbytes), (127, 87));
+        assert_eq!(eager.get_slice(80, 7).unwrap(), &expected[80..]);
+        assert!(eager.get_slice(80, 8).is_err());
         assert_eq!(eager.decompress_all().unwrap(), expected);
         assert_eq!(lazy.decompress_all().unwrap(), expected);
 

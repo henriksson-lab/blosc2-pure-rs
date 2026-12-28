@@ -108,6 +108,13 @@ fn check_with_c(path: &Path, chunks: &[Vec<u8>]) {
 
 /// The frame on disk has these chunks, and no other files.
 fn check(path: &Path, chunks: &[Vec<u8>]) {
+    let names = check_chunks(path, chunks);
+    assert!(files(path).into_keys().eq(names));
+}
+
+/// The frame on disk has these chunks. Returns its files. There can be others that older
+/// handles use.
+fn check_chunks(path: &Path, chunks: &[Vec<u8>]) -> Vec<String> {
     let opened = open(path);
     assert!(chunks_of(&opened) == chunks);
     let lazy = Schunk::open_lazy_frame(path).unwrap();
@@ -123,9 +130,11 @@ fn check(path: &Path, chunks: &[Vec<u8>]) {
     }
     names.push("chunks.b2frame".into());
     names.sort();
-    assert!(files(path).into_keys().eq(names));
+    let found = files(path);
+    assert!(names.iter().all(|name| found.contains_key(name)));
     #[cfg(feature = "_ffi")]
     check_with_c(path, chunks);
+    names
 }
 
 /// A lazy schunk that was opened earlier gives the old data or says why not.
@@ -428,6 +437,7 @@ fn random_changes_agree_in_memory_on_disk_and_with_c() {
         let mut chunks = create(&path, 1 + rng.below(8) as u32);
         let mut memory = schunk_of(&chunks);
         let mut handles = vec![open(&path)];
+        let mut old_chunks = Vec::new();
         let mut opened: Vec<(LazySchunk, Vec<Vec<u8>>)> = Vec::new();
         for step in 0..30 {
             if rng.below(4) == 0 {
@@ -437,6 +447,7 @@ fn random_changes_agree_in_memory_on_disk_and_with_c() {
                 // Another handle goes on, while the old one is still there.
                 handles.insert(0, open(&path));
                 handles.truncate(2);
+                old_chunks = chunks.clone();
             }
             if rng.below(3) == 0 {
                 opened.push((Schunk::open_lazy_frame(&path).unwrap(), chunks.clone()));
@@ -485,11 +496,20 @@ fn random_changes_agree_in_memory_on_disk_and_with_c() {
             chunks = chunks_of(&memory);
             assert!(chunks_of(&handles[0]) == chunks, "seed {seed} step {step}");
             assert_eq!(handles[0].nbytes, memory.nbytes, "seed {seed} step {step}");
-            check(&path, &chunks);
+            match handles.get(1) {
+                None => check(&path, &chunks),
+                Some(old) => {
+                    check_chunks(&path, &chunks);
+                    assert!(chunks_of(old) == old_chunks, "seed {seed} step {step}");
+                }
+            }
             for (lazy, old) in &opened {
                 check_old(lazy, old);
             }
         }
+        // Now nobody uses the old files any more.
+        handles.truncate(1);
+        check(&path, &chunks);
     }
     if cfg!(unix) {
         assert!(in_place > 10 * rewritten, "{in_place} {rewritten}");
@@ -872,4 +892,155 @@ fn updates_of_a_few_bits_are_saved() {
         }
         assert!(chunks_of(&open(&path)) == chunks, "{step}: bits {bits:?}");
     }
+}
+
+/// Chunks stay in their files, and these stay as long as a handle needs them.
+#[test]
+fn old_handles_keep_their_chunks() {
+    let _others = OTHER_WRITES.read().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = Rng(9);
+    for round in 0..20 {
+        let path = dir.path().join(format!("frame{round}"));
+        let mut chunks = create(&path, 6);
+        let mut writer = open(&path);
+        let mut old = Vec::new();
+        for step in 0..12 {
+            old.push((open(&path), chunks.clone()));
+            let new = data(100 + step, CHUNK);
+            let idx = rng.below(chunks.len());
+            match rng.below(3) {
+                0 => {
+                    writer.update_chunk(idx as i64, &new).unwrap();
+                    chunks[idx] = new;
+                }
+                1 if chunks.len() > 1 => {
+                    writer.delete_chunk(idx as i64).unwrap();
+                    chunks.remove(idx);
+                }
+                _ => {
+                    writer.insert_buffer(idx as i64, &new).unwrap();
+                    chunks.insert(idx, new);
+                }
+            }
+        }
+        while !old.is_empty() {
+            for (schunk, chunks) in &old {
+                assert!(chunks_of(schunk) == *chunks);
+            }
+            old.remove(rng.below(old.len()));
+        }
+        check(&path, &chunks);
+        assert!(chunks_of(&writer) == chunks);
+    }
+}
+
+/// Also when this process puts another directory in the place of theirs.
+#[test]
+fn old_handles_of_a_replaced_directory_keep_their_chunks() {
+    let _others = OTHER_WRITES.read().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let mut chunks = create(&path, 5);
+    let first = (open(&path), chunks.clone());
+    let mut old = open(&path);
+    chunks[4] = data(50, CHUNK);
+    old.update_chunk(4, &chunks[4]).unwrap();
+    let new: Vec<_> = (0..3).map(|idx| data(200 + idx, CHUNK)).collect();
+    schunk_of(&new).write_sparse_frame_dir(&path).unwrap();
+    check(&path, &new);
+    assert!(chunks_of(&first.0) == first.1);
+    assert!(chunks_of(&old) == chunks);
+    // A change goes on from what is there now.
+    old.append_buffer(&chunks[4]).unwrap();
+    let new = [&new[..], &chunks[4..]].concat();
+    assert!(chunks_of(&old) == new);
+    check(&path, &new);
+    assert!(chunks_of(&first.0) == first.1);
+}
+
+/// C gives a new chunk the largest ID again if the chunk that had it was removed.
+#[test]
+fn a_file_name_used_again_by_others_gives_no_wrong_chunk() {
+    let _others = OTHER_WRITES.read().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let [path, other] = ["frame", "other"].map(|name| dir.path().join(name));
+    let chunks = create(&path, 4);
+    // Files as old as the index could be newer ones.
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(9);
+    for id in 0..4 {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(path.join(format!("{id:08X}.chunk")))
+            .unwrap();
+        file.set_modified(earlier).unwrap();
+    }
+    let mut schunk = open(&path);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let mut now = chunks.clone();
+    now[3] = data(77, CHUNK);
+    schunk_of(&now).write_sparse_frame_dir(&other).unwrap();
+    for name in ["00000003.chunk", "chunks.b2frame"] {
+        std::fs::rename(other.join(name), path.join(name)).unwrap();
+    }
+    for (idx, chunk) in chunks[..3].iter().enumerate() {
+        assert!(schunk.decompress_chunk(idx as i64).unwrap() == *chunk);
+    }
+    let err = schunk.decompress_chunk(3).unwrap_err();
+    assert!(err.contains("changed the frame"), "{err}");
+    assert!(schunk.refresh().unwrap());
+    assert!(chunks_of(&schunk) == now);
+}
+
+/// Nothing writes all of a large frame again.
+#[test]
+#[cfg(unix)]
+fn large_frames_are_only_changed_in_place() {
+    const LARGE: usize = 1 << 20;
+    let _others = OTHER_WRITES.write().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let raw = |id: u8| {
+        let mut chunk = vec![id; LARGE];
+        chunk[0] = 0;
+        chunk
+    };
+    let cparams = CParams {
+        clevel: 0,
+        ..CParams::default()
+    };
+    let mut schunk = Schunk::new(cparams, DParams::default());
+    for id in 1..71 {
+        schunk.append_buffer(&raw(id)).unwrap();
+    }
+    schunk.write_sparse_frame_dir(&path).unwrap();
+    let mut schunk = open(&path);
+    let directory = inode(&path);
+    let changes: [fn(&mut Schunk, &[u8]); 6] = [
+        |schunk, new| _ = schunk.update_chunk(3, new).unwrap(),
+        |schunk, new| _ = schunk.insert_buffer(3, new).unwrap(),
+        |schunk, _| _ = schunk.delete_chunk(70).unwrap(),
+        |schunk, _| _ = schunk.delete_chunk(3).unwrap(),
+        |schunk, new| schunk.set_slice(LARGE + 5, &new[..9]).unwrap(),
+        |schunk, _| {
+            schunk
+                .reorder_chunks(&(0..69).rev().collect::<Vec<_>>())
+                .unwrap()
+        },
+    ];
+    let new = raw(200);
+    for (nth, change) in changes.into_iter().enumerate() {
+        // The index, and the new chunk or another name for an old one.
+        let count = written(&path, || change(&mut schunk, &new));
+        assert!(count <= 2, "change {nth} wrote {count} files");
+        assert_eq!(inode(&path), directory);
+    }
+    assert!(schunk.decompress_chunk(68).unwrap() == raw(1));
+    assert!(schunk.decompress_chunk(0).unwrap() == raw(69));
+    let mut opened = open(&path);
+    assert!(opened.decompress_all().unwrap() == schunk.decompress_all().unwrap());
+    while opened.nchunks() > 0 {
+        opened.delete_chunk(opened.nchunks() - 1).unwrap();
+    }
+    assert_eq!(open(&path).nchunks(), 0);
 }

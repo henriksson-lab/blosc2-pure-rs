@@ -59,7 +59,7 @@ pub(super) struct ReadFrame {
 #[derive(Clone, Debug)]
 pub(super) enum Stored {
     InPlace(ContiguousFrame),
-    Sparse(Arc<StoredFrame>),
+    Sparse(Arc<frame::SparseFrame>),
 }
 
 impl Stored {
@@ -67,24 +67,22 @@ impl Stored {
     pub(super) fn offsets(&self) -> &[u64] {
         match self {
             Self::InPlace(frame) => frame.snapshot.chunk_offsets(),
-            Self::Sparse(stored) => &stored.offsets,
+            Self::Sparse(frame) => &frame.stored.offsets,
         }
     }
 
-    /// Whether a sparse frame still has this index file.
-    pub(super) fn is_index_of(&self, frame: &AttachedFrame) -> bool {
-        let Self::Sparse(stored) = self else {
-            return false;
-        };
-        let now = std::fs::metadata(frame.path.join("chunks.b2frame"));
-        let now = now.ok().and_then(|now| FileIdentity::of(&now));
-        now.is_some() && now == stored.index
+    /// Where its chunks are read from.
+    pub(super) fn source(&self) -> Arc<dyn ChunkSource> {
+        match self {
+            Self::InPlace(frame) => frame.source(),
+            Self::Sparse(frame) => frame.clone(),
+        }
     }
 
     pub(super) fn header_len(&self) -> usize {
         match self {
             Self::InPlace(frame) => frame.snapshot.header().len(),
-            Self::Sparse(stored) => stored.header.len(),
+            Self::Sparse(frame) => frame.stored.header.len(),
         }
     }
 
@@ -92,7 +90,7 @@ impl Stored {
     pub(super) fn frame_len(&self) -> u64 {
         match self {
             Self::InPlace(frame) => frame.snapshot.frame_len(),
-            Self::Sparse(stored) => stored.frame_len(),
+            Self::Sparse(frame) => frame.stored.frame_len(),
         }
     }
 
@@ -100,7 +98,7 @@ impl Stored {
     pub(super) fn data_cbytes(&self) -> u64 {
         match self {
             Self::InPlace(frame) => frame.snapshot.cbytes(),
-            Self::Sparse(stored) => stored.data_cbytes,
+            Self::Sparse(frame) => frame.stored.data_cbytes,
         }
     }
 }
@@ -172,45 +170,59 @@ impl ContiguousFrame {
     pub(super) fn trim(&self) {
         self.store.trim();
     }
+}
 
-    /// What is known about all chunks without reading them. Only the headers of the first
-    /// and last ones are looked at.
-    fn totals(&self) -> Totals {
-        let snapshot = &self.snapshot;
-        let nchunks = snapshot.nchunks();
-        let Some(last) = nchunks.checked_sub(1) else {
-            return Totals::default();
-        };
-        let nbytes = snapshot.nbytes();
-        let is_stored = |idx: usize| snapshot.chunk_offsets()[idx] >> 63 == 0;
-        let header = |idx: usize| self.source.read_header(idx).ok();
-        let last_header = match is_stored(last) {
-            true => header(last),
-            false => None,
-        };
-        let last_stored = last_header.map(|header| header.nbytes.max(0) as usize);
-        let chunksize = snapshot.chunksize();
-        let left = nbytes - last as i64 * chunksize as i64;
-        let left = usize::try_from(left).unwrap_or(0);
-        let (regular_nbytes, last_nbytes) = match (chunksize, last_stored) {
-            // C can move the smaller chunk away from the end.
-            (1.., Some(found)) if found != left => (0, found),
-            (1.., _) if nchunks == 1 => (left, left),
-            (1.., _) => (chunksize, left),
-            (0, Some(found)) if nchunks == 1 => (found, found),
-            (0, found) => (0, found.unwrap_or(0)),
-        };
-        // C also sets the flag if only the sizes of the chunks differ.
-        let has_flag = snapshot.header()[25] & FRAME_VL_BLOCKS != 0;
-        Totals {
-            nchunks,
-            nbytes,
-            cbytes: snapshot.cbytes() as i64,
-            regular_nbytes,
-            last_nbytes,
-            vlblocks: has_flag && is_stored(0) && header(0).is_none_or(|header| header.vl_blocks()),
+/// What is known about all chunks of a frame without reading them. Only the headers of the
+/// first and last ones are looked at. Damaged ones are for whoever reads them, so the only
+/// error is that somebody else changed the frame meanwhile.
+fn totals_of(frame: &Stored) -> Result<Totals, &'static str> {
+    let source = frame.source();
+    let offsets = frame.offsets();
+    let nchunks = source.len();
+    let Some(last) = nchunks.checked_sub(1) else {
+        return Ok(Totals::default());
+    };
+    let (frame_header, nbytes, chunksize) = match frame {
+        Stored::InPlace(frame) => {
+            let snapshot = &frame.snapshot;
+            (snapshot.header(), snapshot.nbytes(), snapshot.chunksize())
         }
-    }
+        Stored::Sparse(frame) => {
+            let stored = &frame.stored;
+            (&stored.header[..], stored.nbytes(), stored.chunksize())
+        }
+    };
+    let is_stored = |idx: usize| offsets[idx] >> 63 == 0;
+    let header = |idx: usize| match source.read_header(idx) {
+        Err(FRAME_CHANGED) => Err(FRAME_CHANGED),
+        header => Ok(header.ok()),
+    };
+    let last_header = match is_stored(last) {
+        true => header(last)?,
+        false => None,
+    };
+    let last_stored = last_header.map(|header| header.nbytes.max(0) as usize);
+    let left = nbytes - last as i64 * chunksize as i64;
+    let left = usize::try_from(left).unwrap_or(0);
+    let (regular_nbytes, last_nbytes) = match (chunksize, last_stored) {
+        // C can move the smaller chunk away from the end.
+        (1.., Some(found)) if found != left => (0, found),
+        (1.., _) if nchunks == 1 => (left, left),
+        (1.., _) => (chunksize, left),
+        (0, Some(found)) if nchunks == 1 => (found, found),
+        (0, found) => (0, found.unwrap_or(0)),
+    };
+    // C also sets the flag if only the sizes of the chunks differ.
+    let has_flag = frame_header[25] & FRAME_VL_BLOCKS != 0;
+    let vlblocks = has_flag && is_stored(0) && header(0)?.is_none_or(|header| header.vl_blocks());
+    Ok(Totals {
+        nchunks,
+        nbytes,
+        cbytes: frame.data_cbytes() as i64,
+        regular_nbytes,
+        last_nbytes,
+        vlblocks,
+    })
 }
 
 /// How a frame is laid out, and a sparse one as it was last written or read. Changes use
@@ -229,9 +241,6 @@ pub(super) struct StoredFrame {
     /// Size of all chunks.
     pub(super) data_cbytes: u64,
     pub(super) is_sparse: bool,
-    /// The frame was only read so far. The first append then looks for missing chunk
-    /// files, later ones do not. Other changes always do.
-    pub(super) is_only_read: bool,
 }
 
 impl StoredFrame {
@@ -246,8 +255,36 @@ impl StoredFrame {
 
     /// See [`FrameInfo::special_typesize`].
     pub(super) fn special_typesize(&self) -> usize {
-        let number_at = |at: usize| i32::from_be_bytes(self.header[at..at + 4].try_into().unwrap());
-        frame::special_offset_typesize(number_at(48), number_at(58))
+        frame::special_offset_typesize(self.number_at(48), self.number_at(58))
+    }
+
+    /// The offsets that are places, or IDs of chunks.
+    pub(super) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        let offsets = self.offsets.iter().copied();
+        offsets.filter(|&offset| frame::special_type_from_offset(offset).is_none())
+    }
+
+    pub(super) fn nbytes(&self) -> i64 {
+        i64::from_be_bytes(self.header[30..38].try_into().unwrap())
+    }
+
+    /// 0 for chunks of different sizes.
+    pub(super) fn chunksize(&self) -> usize {
+        self.number_at(58).max(0) as usize
+    }
+
+    pub(super) fn blocksize(&self) -> i32 {
+        self.number_at(53)
+    }
+
+    pub(super) fn spec(&self) -> frame::FrameChunkSpec {
+        frame::FrameChunkSpec {
+            typesize: self.number_at(48),
+        }
+    }
+
+    fn number_at(&self, at: usize) -> i32 {
+        i32::from_be_bytes(self.header[at..at + 4].try_into().unwrap())
     }
 }
 
@@ -274,6 +311,10 @@ pub(super) fn store_frame(
                 _ => None,
             };
             let stored = frame::store_sframe(frame, old, change)?;
+            // The caller has the exclusive lock already.
+            if let Some(guard) = frame.lock.as_ref().and_then(|lock| lock.shared().ok()) {
+                stored.has_looked(&guard);
+            }
             Ok(Stored::Sparse(Arc::new(stored)))
         }
     });
@@ -827,28 +868,48 @@ impl Schunk {
     pub(super) fn from_contiguous_file(frame: &ContiguousFrame) -> Result<Self, String> {
         let snapshot = &frame.snapshot;
         frame.check_offsets()?;
-        let mut schunk = frame::schunk_from_header(snapshot.header(), snapshot.trailer())?;
-        let totals = frame.totals();
-        // C leaves a wrong total when it replaces chunks by others of another size. This
-        // version does not, and marks frames that it edited in place.
-        let is_by_c = snapshot.chunksize() == 0 && !snapshot.has_free_list();
-        let by_headers = match is_by_c {
-            true => Contents::stored_by_headers(frame.source(), totals),
-            false => None,
-        };
-        if is_by_c && by_headers.is_none() {
-            // Damaged chunks are errors once they are used. But without sizes no version of
-            // the format has marks for chunks in the index.
-            let marks = snapshot.chunk_offsets().iter().enumerate();
-            marks
-                .filter(|(_, &offset)| offset >> 63 != 0)
-                .try_for_each(|(idx, _)| frame.source().read_header(idx).map(|_| ()))?;
+        let schunk = frame::schunk_from_header(snapshot.header(), snapshot.trailer())?;
+        schunk.with_stored_frame(Stored::InPlace(frame.clone()))
+    }
+
+    /// The same for a sparse frame.
+    pub(super) fn from_sparse_dir(frame: &AttachedFrame) -> Result<Self, String> {
+        let guard = frame.lock.as_ref().map(FrameLock::shared).transpose();
+        let guard = guard.map_err(|_| frame_lock::LOCK_FAILED)?;
+        let mut tries = 1..=3;
+        loop {
+            let (stored, schunk) = frame::SparseFrame::open(&frame.path, frame.offset)?;
+            if let Some(guard) = &guard {
+                stored.has_looked(guard);
+            }
+            let result = schunk.with_stored_frame(Stored::Sparse(Arc::new(stored)));
+            // Without locks, somebody else can take chunks away that this looks at.
+            match result {
+                Err(err) if err == FRAME_CHANGED && tries.next().is_some() => {}
+                result => return result,
+            }
         }
-        let contents = by_headers.unwrap_or_else(|| Contents::stored(frame.source(), totals));
-        schunk.set_totals(contents.totals());
-        let stored = Stored::InPlace(frame.clone());
-        schunk.backing = Backing::new(Arc::new(contents), Some(stored));
-        Ok(schunk)
+    }
+
+    /// Add the chunks to what the metadata of a frame say. They stay where they are, and
+    /// damaged ones are errors once they are used.
+    fn with_stored_frame(mut self, stored: Stored) -> Result<Self, String> {
+        let source = stored.source();
+        let has_chunksize = match &stored {
+            Stored::InPlace(frame) => frame.snapshot.chunksize() > 0,
+            Stored::Sparse(frame) => frame.stored.chunksize() > 0,
+        };
+        if !has_chunksize {
+            // Without a size no version of the format has marks for chunks in the index.
+            let marks = (0..source.len()).filter(|&idx| stored.offsets()[idx] >> 63 != 0);
+            for idx in marks {
+                source.read_header(idx)?;
+            }
+        }
+        let contents = Contents::stored(source, totals_of(&stored)?);
+        self.set_totals(contents.totals());
+        self.backing = Backing::new(Arc::new(contents), Some(stored));
+        Ok(self)
     }
 
     /// Open a b2frame file starting at `offset` bytes into `path`.
@@ -858,14 +919,6 @@ impl Schunk {
     /// written back as described for [`Self::open`].
     pub fn open_frame_at(path: impl AsRef<Path>, offset: u64) -> Result<Self, String> {
         Self::open_with(path, offset, StdioParams::default())
-    }
-
-    /// Everything but the attached path.
-    pub(super) fn from_sparse_dir(frame: &AttachedFrame) -> Result<Self, String> {
-        let (mut schunk, stored) = frame::read_stored_sframe_at(&frame.path, frame.offset)?;
-        schunk.read_from = None;
-        schunk.set_stored_frame(Stored::Sparse(Arc::new(stored)));
-        Ok(schunk)
     }
 
     /// Open a contiguous frame from any reader/seek source at `offset`.

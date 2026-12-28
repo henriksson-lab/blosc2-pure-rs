@@ -1578,7 +1578,7 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(sframe_filling(&path, true), Ok((3, vec![2])));
+            assert_eq!(sframe_filling(&path, HowToRead::Lazy), Ok((3, vec![2])));
         }
     }
 
@@ -1629,7 +1629,7 @@ mod tests {
                     check("permissions of the directory");
                 } else {
                     std::fs::copy(&path, &other).unwrap();
-                    assert!(sframe_filling(&other, true).is_ok());
+                    assert!(sframe_filling(&other, HowToRead::Lazy).is_ok());
                     check("copy");
                 }
                 let moved = dir.path().join("moved");

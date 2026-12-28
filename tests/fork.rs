@@ -1,7 +1,8 @@
 //! A forked child has none of the threads of its parent.
 #![cfg(unix)]
 
-use blosc2_pure_rs::compress::{compress, decompress_chunk_with_threads, CParams};
+use blosc2_pure_rs::compress::{compress, decompress_chunk_with_threads, CParams, DParams};
+use blosc2_pure_rs::schunk::Schunk;
 
 extern "C" {
     fn fork() -> i32;
@@ -48,4 +49,41 @@ fn child_can_use_threads_after_its_parent_did() {
     });
     // The parent still has its threads.
     assert!(works());
+}
+
+/// Both have the handles that keep chunk files, but only the parent may remove them.
+#[test]
+fn child_does_not_remove_chunk_files_of_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let data = |version: u8| -> Vec<u8> { (0..400).map(|i| (i % 7) as u8 * version).collect() };
+    let mut schunk = Schunk::new(CParams::default(), DParams::default());
+    for version in 1..4 {
+        schunk.append_buffer(&data(version)).unwrap();
+    }
+    schunk.write_sparse_frame_dir(&path).unwrap();
+    // Files as old as the index could be newer ones, after a change by another process.
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(9);
+    for id in 0..3 {
+        let file = path.join(format!("{id:08X}.chunk"));
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(earlier).unwrap();
+    }
+    let open = || Schunk::open(path.to_str().unwrap()).unwrap();
+    let mut old = Some(open());
+    let mut writer = open();
+    writer.update_chunk(1, &data(9)).unwrap();
+    let files = || std::fs::read_dir(&path).unwrap().count();
+    assert_eq!(files(), 5);
+    assert_child(|| {
+        drop(old.take());
+        // This one can change the frame, too.
+        writer.update_chunk(0, &data(8)).unwrap();
+        writer.decompress_chunk(0) == Ok(data(8)) && writer.decompress_chunk(1) == Ok(data(9))
+    });
+    assert_eq!(old.as_ref().unwrap().decompress_chunk(1).unwrap(), data(2));
+    drop(old);
+    assert!(!path.join("00000001.chunk").exists());
+    assert!(writer.refresh().unwrap());
+    assert_eq!(writer.decompress_chunk(0).unwrap(), data(8));
 }

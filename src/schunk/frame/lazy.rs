@@ -976,10 +976,7 @@ mod tests {
             std::fs::write(&file, content).unwrap();
 
             let opened = Schunk::open(path.to_str().unwrap());
-            match sparse {
-                true => assert!(opened.is_err(), "{what}"),
-                false => assert!(opened.unwrap().decompress_chunk(8).is_err(), "{what}"),
-            }
+            assert!(opened.unwrap().decompress_chunk(8).is_err(), "{what}");
             let lazy = Schunk::open_lazy_frame(&path).unwrap();
             for (idx, chunk) in chunks.iter().enumerate().filter(|(idx, _)| *idx != 8) {
                 assert_eq!(&lazy.decompress_chunk(idx as i64).unwrap(), chunk);

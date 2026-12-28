@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::b2nd::{array_meta, B2ndMeta};
+use crate::per_process::PerProcess;
 
 /// Chunks of an array and its views, and the frame that all of them write to.
 ///
@@ -93,10 +94,10 @@ impl WriterTurns {
     /// between the time when one of them reads its present version and writes the new one.
     /// Other names of the file have turns of their own; those writers may get an error.
     pub(super) fn of_file(path: &Path) -> Arc<Self> {
-        static TURNS: Mutex<std::collections::BTreeMap<PathBuf, Weak<WriterTurns>>> =
-            Mutex::new(std::collections::BTreeMap::new());
+        type AllTurns = std::collections::BTreeMap<PathBuf, Weak<WriterTurns>>;
+        static TURNS: PerProcess<Mutex<AllTurns>> = PerProcess::new(Mutex::default);
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let mut all = lock_recovering(&TURNS);
+        let mut all = lock_recovering(TURNS.get());
         if let Some(turns) = all.get(&path).and_then(Weak::upgrade) {
             return turns;
         }
@@ -203,10 +204,6 @@ impl Schunk {
     /// The attached frame as it was last written or read.
     pub(super) fn stored_frame(&self) -> Option<Stored> {
         lock_recovering(&self.backing.state).stored.clone()
-    }
-
-    pub(super) fn set_stored_frame(&self, stored: Stored) {
-        lock_recovering(&self.backing.state).stored = Some(stored);
     }
 
     /// Metadata of the frame for changes through a view.
@@ -356,11 +353,16 @@ impl Schunk {
                 }
                 Self::from_contiguous_file(&now)
             }
-            known => {
-                if known.is_index_of(frame) {
+            Stored::Sparse(known) => {
+                let guard = self.lock_frame(false)?;
+                if known.is_present(&frame.path, guard.as_ref()) {
                     return Ok(None);
                 }
-                if let Some(fresh) = fresh.filter(|fresh| fresh.stored.is_index_of(frame)) {
+                let is_now = |fresh: &Arc<Fresh>| match &fresh.stored {
+                    Stored::Sparse(fresh) => fresh.is_present(&frame.path, guard.as_ref()),
+                    Stored::InPlace(_) => false,
+                };
+                if let Some(fresh) = fresh.filter(is_now) {
                     return Ok(Some(fresh));
                 }
                 Self::from_sparse_dir(frame)
@@ -492,10 +494,7 @@ impl Schunk {
         is_new_layout: bool,
         stored: Option<Stored>,
     ) {
-        let source = match &stored {
-            Some(Stored::InPlace(frame)) => Some(frame.source()),
-            _ => None,
-        };
+        let source = stored.as_ref().map(Stored::source);
         let mut state = lock_recovering(&self.backing.state);
         if is_new_layout && self.has_siblings() {
             let mut contents = Arc::clone(&state.contents);

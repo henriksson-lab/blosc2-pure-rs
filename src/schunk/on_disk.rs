@@ -251,8 +251,9 @@ mod tests {
         assert!(!ids.is_empty() && ids.len() <= 2 && ids[0] > 11, "{ids:?}");
 
         // Another directory takes its place, with other files of the same names.
-        let content = Schunk::open_sparse_frame(&path).unwrap();
-        std::fs::rename(&path, dir.path().join("old")).unwrap();
+        let old = dir.path().join("old");
+        std::fs::rename(&path, &old).unwrap();
+        let content = Schunk::open_sparse_frame(&old).unwrap();
         content.write_sparse_frame_dir(&path).unwrap();
         assert_eq!(synced(&schunk).len(), 11);
     }

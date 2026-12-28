@@ -1,0 +1,638 @@
+//! Chunks of an attached sparse frame, which stay in their files.
+//!
+//! A [`SparseFrame`] is one version of the frame: its index, and nothing else. Chunk files
+//! are never overwritten, see [`change_sframe`]. A change removes the files that it replaced
+//! once no older version in this process needs them any more, whatever handles use them.
+//! Another process does not know who reads here. Then reading gives an error, never another
+//! chunk.
+
+use super::*;
+use crate::per_process::PerProcess;
+use std::collections::{BTreeMap, HashMap};
+
+/// The directory of a sparse frame, shared by all its versions in this process.
+#[derive(Debug)]
+struct SparseDir {
+    key: (u64, u64),
+    created: CreationTime,
+    /// While it is open, no other directory gets its inode. This also is a way to its files
+    /// when another directory has its name.
+    #[cfg(unix)]
+    open: Option<std::fs::File>,
+    state: Mutex<DirState>,
+}
+
+#[derive(Debug, Default)]
+struct DirState {
+    /// The version that was written or opened last.
+    latest: Weak<Pin>,
+    /// Index file of that version.
+    index: Option<FileIdentity>,
+    versions: u64,
+    /// The first version after the last change by somebody else.
+    after_others: u64,
+    /// Chunks of older versions, after this process has put another directory in place.
+    /// `None` as long as it has not.
+    saved: Option<HashMap<u64, ChunkBytes>>,
+}
+
+/// The directories in use, by [`frame_key`].
+static SPARSE_DIRS: PerProcess<Mutex<BTreeMap<(u64, u64), Weak<SparseDir>>>> =
+    PerProcess::new(Mutex::default);
+
+impl Drop for SparseDir {
+    fn drop(&mut self) {
+        let mut dirs = lock_recovering(SPARSE_DIRS.get());
+        if dirs.get(&self.key).is_some_and(|d| d.strong_count() == 0) {
+            dirs.remove(&self.key);
+        }
+    }
+}
+
+/// `path` without links, and as it is also after a change of the working directory.
+fn fixed_sframe_path(path: &Path) -> PathBuf {
+    let path = resolve_sframe_dir(path);
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+impl SparseDir {
+    /// The one at `path`, if this process uses it already.
+    fn known(path: &Path) -> Option<Arc<Self>> {
+        let metadata = std::fs::metadata(path).ok()?;
+        let key = frame_key(&metadata, path);
+        let known = lock_recovering(SPARSE_DIRS.get()).get(&key)?.upgrade()?;
+        known.is(&metadata).then_some(known)
+    }
+
+    fn of(path: &Path) -> std::io::Result<Arc<Self>> {
+        #[cfg(unix)]
+        let open = std::fs::File::open(path).ok();
+        #[cfg(unix)]
+        let metadata = open
+            .as_ref()
+            .map_or_else(|| std::fs::metadata(path), |dir| dir.metadata())?;
+        #[cfg(not(unix))]
+        let metadata = std::fs::metadata(path)?;
+        let key = frame_key(&metadata, path);
+        let mut dirs = lock_recovering(SPARSE_DIRS.get());
+        let known = dirs.get(&key).and_then(Weak::upgrade);
+        if let Some(known) = known {
+            if known.is(&metadata) {
+                return Ok(known);
+            }
+            // Dropping it takes the lock.
+            drop(dirs);
+            drop(known);
+            dirs = lock_recovering(SPARSE_DIRS.get());
+        }
+        let dir = Arc::new(Self {
+            key,
+            created: CreationTime::of(&metadata),
+            #[cfg(unix)]
+            open,
+            state: Mutex::default(),
+        });
+        dirs.insert(key, Arc::downgrade(&dir));
+        Ok(dir)
+    }
+
+    /// Whether `metadata`, which are of the same inode or path, are those of this one.
+    fn is(&self, metadata: &std::fs::Metadata) -> bool {
+        CreationTime::of(metadata) == self.created && lock_recovering(&self.state).saved.is_none()
+    }
+
+    fn is_at(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|now| frame_key(&now, path) == self.key && self.is(&now))
+    }
+
+    /// Remove chunk files, but never those of another directory that has the name now.
+    fn remove(&self, path: &Path, ids: &[u64]) {
+        if ids.is_empty() || lock_recovering(&self.state).saved.is_some() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        let own = self.open.as_ref().map(|dir| {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        });
+        #[cfg(target_os = "linux")]
+        let own = own.filter(|own| {
+            std::fs::metadata(own).is_ok_and(|metadata| inode_of(&metadata) == self.key)
+        });
+        #[cfg(not(target_os = "linux"))]
+        let own: Option<PathBuf> = None;
+        for &id in ids {
+            if own.is_none() && !self.is_at(path) {
+                return;
+            }
+            // Files that stay do not matter.
+            if let Ok(file) = sframe_chunk_path_for_id(own.as_deref().unwrap_or(path), id) {
+                let _ = std::fs::remove_file(file);
+                after_sframe_step("removed");
+            }
+        }
+    }
+}
+
+/// Keeps the chunk files of a version, and of all later ones, as a later one can be the one
+/// that still has a file.
+#[derive(Debug)]
+pub(super) struct Pin {
+    dir: Arc<SparseDir>,
+    path: PathBuf,
+    /// Number of the version.
+    version: u64,
+    /// What the next version does not have, to be removed when nobody uses this one or an
+    /// earlier one any more.
+    next: Mutex<Option<Next>>,
+}
+
+#[derive(Debug)]
+struct Next {
+    /// The one that made the change. After a fork, both have this, and only this one may
+    /// remove files.
+    process: u32,
+    removed: Vec<u64>,
+    pin: Arc<Pin>,
+}
+
+impl Next {
+    fn new(removed: Vec<u64>, pin: Arc<Pin>) -> Option<Self> {
+        Some(Self {
+            process: std::process::id(),
+            removed,
+            pin,
+        })
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let take = |pin: &mut Self| {
+            let next = pin.next.get_mut();
+            next.unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+        };
+        // There can be very many, so this must not call itself for the next one.
+        let mut next = take(self);
+        while let Some(change) = next {
+            if change.process == std::process::id() {
+                self.dir.remove(&self.path, &change.removed);
+            }
+            next = Arc::into_inner(change.pin).and_then(|mut pin| take(&mut pin));
+        }
+    }
+}
+
+impl Pin {
+    /// For a version that was just read. The caller keeps this process from changing the
+    /// frame meanwhile.
+    pub(super) fn of_read(path: &Path, index: Option<FileIdentity>) -> Result<Arc<Self>, String> {
+        let path = &fixed_sframe_path(path);
+        let dir =
+            SparseDir::of(path).map_err(|err| format!("Failed to read sframe directory: {err}"))?;
+        // Dropping it can take the lock.
+        let latest;
+        let mut state = lock_recovering(&dir.state);
+        latest = state.latest.upgrade();
+        if let Some(latest) = &latest {
+            if index.is_some() && state.index == index {
+                return Ok(latest.clone());
+            }
+        }
+        let is_present = index.is_some_and(|index| index.is_at(&path.join("chunks.b2frame")));
+        if !is_present {
+            // Somebody else was faster, so this version is outdated already.
+            return Ok(Arc::new(Self {
+                dir: dir.clone(),
+                path: path.to_path_buf(),
+                version: 0,
+                next: Mutex::default(),
+            }));
+        }
+        Ok(Self::add(
+            &dir,
+            &mut state,
+            latest.as_deref(),
+            path,
+            index,
+            true,
+        ))
+    }
+
+    /// For the version after this one.
+    fn next(&self, removed: Vec<u64>, index: FileIdentity) -> Arc<Self> {
+        // Dropping it can take the lock.
+        let latest;
+        let mut state = lock_recovering(&self.dir.state);
+        latest = state.latest.upgrade();
+        let other = latest.as_deref().filter(|l| !std::ptr::eq(*l, self));
+        let (path, index) = (&self.path, Some(index));
+        let next = Self::add(&self.dir, &mut state, other, path, index, other.is_some());
+        drop(state);
+        *lock_recovering(&self.next) = Next::new(removed, next.clone());
+        next
+    }
+
+    fn add(
+        dir: &Arc<SparseDir>,
+        state: &mut DirState,
+        latest: Option<&Self>,
+        path: &Path,
+        index: Option<FileIdentity>,
+        is_after_others: bool,
+    ) -> Arc<Self> {
+        state.versions += 1;
+        let pin = Arc::new(Self {
+            dir: dir.clone(),
+            path: path.to_path_buf(),
+            version: state.versions,
+            next: Mutex::default(),
+        });
+        if let Some(latest) = latest {
+            *lock_recovering(&latest.next) = Next::new(Vec::new(), pin.clone());
+        }
+        if is_after_others {
+            state.after_others = pin.version;
+        }
+        state.latest = Arc::downgrade(&pin);
+        state.index = index;
+        pin
+    }
+}
+
+/// This process has moved the directory with the frame at `path` to `backup`, and is about to
+/// remove it. Its versions keep the chunks if these are not too large together. Otherwise
+/// reading them is an error from now on.
+pub(super) fn save_sframe_chunks(dir: Option<OldSparseDir>, backup: &Path) {
+    let Some(OldSparseDir(dir)) = dir else {
+        return;
+    };
+    let read = || -> std::io::Result<HashMap<u64, ChunkBytes>> {
+        let mut files = Vec::new();
+        let mut size = 0;
+        for entry in std::fs::read_dir(backup)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if let (Some(id), true) = (sframe_chunk_id(&entry.file_name()), metadata.is_file()) {
+                size += metadata.len();
+                files.push((id, entry.path()));
+            }
+            if size > frame_file::REWRITE_LIMIT {
+                return Ok(HashMap::new());
+            }
+        }
+        let chunks = files.into_iter();
+        chunks
+            .map(|(id, path)| Ok((id, ChunkBytes::from(std::fs::read(path)?))))
+            .collect()
+    };
+    let saved = read().unwrap_or_default();
+    lock_recovering(&dir.state).saved = Some(saved);
+}
+
+/// A directory that versions of a frame still use.
+pub(super) struct OldSparseDir(Arc<SparseDir>);
+
+impl OldSparseDir {
+    pub(super) fn at(path: &Path) -> Option<Self> {
+        let dir = SparseDir::known(path)?;
+        let is_used = lock_recovering(&dir.state).latest.strong_count() > 0;
+        is_used.then_some(Self(dir))
+    }
+}
+
+/// A chunk of a [`SparseFrame`], to read parts of it.
+pub(in crate::schunk) enum SparseChunk {
+    File { file: std::fs::File, len: u64 },
+    Saved(ChunkBytes),
+}
+
+impl SparseChunk {
+    pub(in crate::schunk) fn len(&self) -> u64 {
+        match self {
+            Self::File { len, .. } => *len,
+            Self::Saved(chunk) => chunk.len() as u64,
+        }
+    }
+
+    pub(in crate::schunk) fn read_at(&self, buf: &mut [u8], pos: u64) -> std::io::Result<()> {
+        match self {
+            Self::File { file, .. } => frame_file::read_file_at(file, buf, pos),
+            Self::Saved(chunk) => {
+                let start = usize::try_from(pos).ok();
+                let part = start.and_then(|start| chunk.get(start..)?.get(..buf.len()));
+                buf.copy_from_slice(part.ok_or(std::io::ErrorKind::UnexpectedEof)?);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// One version of an attached sparse frame.
+#[derive(Debug)]
+pub(in crate::schunk) struct SparseFrame {
+    pub(in crate::schunk) stored: StoredFrame,
+    /// Where the directory is, without links.
+    pub(super) path: PathBuf,
+    /// Where the frame starts in the index file.
+    offset: u64,
+    /// Several chunks can have the same file. Only other writers do that.
+    pub(super) has_shared_files: bool,
+    pin: Arc<Pin>,
+    /// The index has another content, though its file seems to be the same.
+    is_outdated: AtomicBool,
+    /// What [`FrameLockGuard::seq`] was when this was last known to be the present version,
+    /// or [`NO_SEQ`].
+    seq: AtomicU64,
+}
+
+const NO_SEQ: u64 = u64::MAX;
+
+const READ_FAILED: &str = "Failed to read a chunk of the frame";
+
+impl SparseFrame {
+    fn new(stored: StoredFrame, path: PathBuf, offset: u64, pin: Arc<Pin>) -> Self {
+        let mut ids: Vec<u64> = stored.ids().collect();
+        let is_rising = ids.windows(2).all(|pair| pair[0] < pair[1]);
+        let has_shared_files = !is_rising && {
+            ids.sort();
+            ids.windows(2).any(|pair| pair[0] == pair[1])
+        };
+        Self {
+            stored,
+            path,
+            offset,
+            has_shared_files,
+            pin,
+            is_outdated: AtomicBool::new(false),
+            seq: AtomicU64::new(NO_SEQ),
+        }
+    }
+
+    /// Read the index of the frame at `offset` in the index file. Returns also a schunk with
+    /// its metadata.
+    pub(in crate::schunk) fn open(path: &Path, offset: u64) -> Result<(Self, Schunk), String> {
+        // This can call codecs of the user, so it must not be done under the lock.
+        let decode = |bytes: &[u8], header_size: usize, offsets_end: usize| {
+            // The kind of frame is checked already.
+            let mut as_contiguous = bytes[..header_size].to_vec();
+            as_contiguous[26] = 0;
+            schunk_from_header(&as_contiguous, &bytes[offsets_end..])
+        };
+        let read = |index: SframeIndex<Schunk>, _: &FrameVersion| {
+            after_sframe_step("read index");
+            // It would only give errors for the chunks that are gone.
+            if !has_sframe_chunks(path, offset, &index) {
+                return Err(FRAME_REWRITTEN.into());
+            }
+            Self::of_index(path, offset, index)
+        };
+        read_sframe_at(path, offset, decode, read)
+    }
+
+    fn of_index(
+        path: &Path,
+        offset: u64,
+        index: SframeIndex<Schunk>,
+    ) -> Result<(Self, Schunk), String> {
+        let (header, tail) = index.bytes.split_at(index.header_size);
+        let cbytes = i64::from_be_bytes(header[39..47].try_into().unwrap());
+        // Else there is more in the index file than this frame.
+        let file = index
+            .file
+            .filter(|file| offset == 0 && file.len == index.bytes.len() as u64);
+        let mut stored = StoredFrame {
+            file: file.filter(|_| !index.offsets.is_empty()),
+            index: index.file,
+            header: header.to_vec(),
+            tail: tail.to_vec(),
+            data_cbytes: cbytes as u64,
+            is_sparse: true,
+            offsets: index.offsets,
+        };
+        // C can add empty chunks at the end, which nobody sees after the first one.
+        let empties =
+            terminal_empty_offset_index(stored.offsets.len(), stored.nbytes(), stored.chunksize())?;
+        if let Some(first) = empties {
+            let is_one = first + 1 == stored.offsets.len()
+                && special_type_from_offset(stored.offsets[first]).is_none();
+            stored.offsets.truncate(first + usize::from(is_one));
+        }
+        // The pin can have another name, from before the directory was moved.
+        let path = fixed_sframe_path(path);
+        Ok((Self::new(stored, path, offset, index.pin), index.decoded))
+    }
+
+    /// What a change of this version made, without the chunk files `removed`. The caller
+    /// keeps others in this process from reading the index file meanwhile.
+    pub(super) fn next(&self, stored: StoredFrame, removed: Vec<u64>, file: FileIdentity) -> Self {
+        Self {
+            stored: StoredFrame {
+                file: Some(file),
+                index: Some(file),
+                ..stored
+            },
+            path: self.path.clone(),
+            offset: self.offset,
+            has_shared_files: self.has_shared_files,
+            pin: self.pin.next(removed, file),
+            is_outdated: AtomicBool::new(false),
+            seq: AtomicU64::new(NO_SEQ),
+        }
+    }
+
+    /// Whether the frame at `path` still has this index file.
+    pub(in crate::schunk) fn is_at(&self, path: &Path) -> bool {
+        let now = std::fs::metadata(path.join("chunks.b2frame"));
+        let now = now.ok().and_then(|now| FileIdentity::of(&now));
+        now.is_some() && now == self.stored.index && !self.is_outdated.load(Ordering::SeqCst)
+    }
+
+    /// Whether the frame at `path` still is this version, while `guard` keeps others from
+    /// changing it.
+    pub(in crate::schunk) fn is_present(
+        &self,
+        path: &Path,
+        guard: Option<&FrameLockGuard>,
+    ) -> bool {
+        if !self.is_at(path) {
+            return false;
+        }
+        let Some(guard) = guard else {
+            return true;
+        };
+        if guard.is_current(self.seq.load(Ordering::SeqCst)) {
+            return true;
+        }
+        // C writes the index in place, and two changes shortly after each other can leave it
+        // with the same size and time.
+        let is_same = self.is_in(&path.join("chunks.b2frame"));
+        if is_same {
+            self.has_looked(guard);
+        }
+        is_same
+    }
+
+    /// Call this after reading or writing this version under `guard`.
+    pub(in crate::schunk) fn has_looked(&self, guard: &FrameLockGuard) {
+        self.seq.store(guard.seq(), Ordering::SeqCst);
+    }
+
+    /// Whether the index file has the bytes of this version.
+    pub(super) fn is_in(&self, index: &Path) -> bool {
+        let is_there = |index: Vec<u8>| {
+            let start = usize::try_from(self.offset).ok();
+            let frame = start.and_then(|start| index.get(start..));
+            let tail = frame.and_then(|frame| frame.strip_prefix(self.stored.header.as_slice()));
+            tail.is_some_and(|tail| tail.starts_with(&self.stored.tail))
+        };
+        std::fs::read(index).is_ok_and(is_there)
+    }
+
+    /// Next time, the index is read again.
+    pub(super) fn set_outdated(&self) {
+        self.is_outdated.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a chunk file that was read is the one of this version. `modified` is when it
+    /// was written.
+    fn is_own(&self, modified: std::io::Result<std::time::SystemTime>) -> bool {
+        let index = std::fs::metadata(self.path.join("chunks.b2frame"));
+        let Some(own) = self.stored.index else {
+            return false;
+        };
+        let now = index.ok().and_then(|index| FileIdentity::of(&index));
+        if now.is_some_and(|now| now.is_same_file(&own)) {
+            return true;
+        }
+        {
+            let state = lock_recovering(&self.pin.dir.state);
+            let is_latest = match (now, state.index) {
+                (Some(now), Some(latest)) => now.is_same_file(&latest),
+                _ => false,
+            };
+            if is_latest && state.saved.is_none() && self.pin.version >= state.after_others {
+                return true;
+            }
+        }
+        // Somebody else changed the frame. C uses the largest ID again when it was removed,
+        // but such a file is not older than this index. Times are not exact, so the same
+        // one does not tell.
+        self.pin.dir.is_at(&self.path) && modified.is_ok_and(|time| time < own.modified())
+    }
+
+    fn saved(&self, id: u64) -> Option<Option<ChunkBytes>> {
+        let state = lock_recovering(&self.pin.dir.state);
+        state.saved.as_ref().map(|saved| saved.get(&id).cloned())
+    }
+
+    /// Read from the file with this chunk ID. `read` may be called more than once.
+    pub(in crate::schunk) fn read_file<T>(
+        &self,
+        id: u64,
+        read: impl Fn(&SparseChunk) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let path = sframe_chunk_path_for_id(&self.path, id).map_err(|_| READ_FAILED)?;
+        let mut lock = None;
+        loop {
+            match self.saved(id) {
+                Some(Some(chunk)) => return read(&SparseChunk::Saved(chunk)),
+                Some(None) => return Err(FRAME_CHANGED),
+                None => {}
+            }
+            let result = open_sframe_chunk(&path).map(|(file, len)| {
+                let modified = file.metadata().and_then(|metadata| metadata.modified());
+                (read(&SparseChunk::File { file, len }), modified)
+            });
+            let (result, modified) = match result {
+                Ok((result, modified)) => (result, modified),
+                Err(err) => {
+                    let what = match self.is_at(&self.path) {
+                        true => READ_FAILED,
+                        false => FRAME_CHANGED,
+                    };
+                    (Err(what), Err(err))
+                }
+            };
+            if modified.is_ok() && self.is_own(modified) {
+                return result;
+            }
+            if lock.is_some() {
+                return Err(result.err().unwrap_or(FRAME_CHANGED));
+            }
+            // This process may be replacing the directory just now.
+            lock = Some(lock_sframe_for_reading(sframe_slot(&self.path)));
+        }
+    }
+
+    fn header_in(&self, chunk: &SparseChunk) -> Result<ChunkHeader, &'static str> {
+        const DAMAGED: &str = "Invalid frame: damaged chunk";
+        let mut start = [0; BLOSC_EXTENDED_HEADER_LENGTH];
+        let len = chunk.len().min(start.len() as u64) as usize;
+        let start = &mut start[..len];
+        chunk.read_at(start, 0).map_err(|_| READ_FAILED)?;
+        let header = read_frame_chunk_header(start).map_err(|_| DAMAGED)?;
+        validate_embedded_chunk_header(&header, &self.stored.spec()).map_err(|_| DAMAGED)?;
+        match header.cbytes as u64 > chunk.len() {
+            true => Err("Invalid frame: sparse chunk size mismatch"),
+            false => Ok(header),
+        }
+    }
+
+    /// The chunk that a mark in the index stands for.
+    fn special_chunk(&self, idx: usize, mark: u64) -> Result<Vec<u8>, &'static str> {
+        let stored = &self.stored;
+        special_chunk_from_offset(
+            mark,
+            idx,
+            stored.offsets.len(),
+            stored.nbytes(),
+            stored.chunksize(),
+            stored.blocksize(),
+            &stored.spec(),
+        )
+        .map_err(|_| "Invalid frame: special chunk without a size")
+    }
+
+    fn offset(&self, idx: usize) -> Result<u64, &'static str> {
+        let offset = self.stored.offsets.get(idx);
+        offset.copied().ok_or("Chunk index out of range")
+    }
+}
+
+impl ChunkSource for SparseFrame {
+    fn len(&self) -> usize {
+        self.stored.offsets.len()
+    }
+
+    fn read(&self, idx: usize) -> Result<ChunkBytes, &'static str> {
+        let id = self.offset(idx)?;
+        if special_type_from_offset(id).is_some() {
+            return self.special_chunk(idx, id).map(ChunkBytes::from);
+        }
+        self.read_file(id, |file| {
+            let header = self.header_in(file)?;
+            if is_empty_repeat_chunk(&header) {
+                return empty_chunk().map(ChunkBytes::from);
+            }
+            let mut chunk = Vec::new();
+            let len = header.cbytes as usize;
+            chunk
+                .try_reserve_exact(len)
+                .map_err(|_| "Failed to allocate frame chunk")?;
+            chunk.resize(len, 0);
+            file.read_at(&mut chunk, 0).map_err(|_| READ_FAILED)?;
+            compress::validate_chunk(&chunk)?;
+            Ok(chunk.into())
+        })
+    }
+
+    fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str> {
+        let id = self.offset(idx)?;
+        if special_type_from_offset(id).is_some() {
+            return ChunkHeader::read(&self.special_chunk(idx, id)?);
+        }
+        let header = self.read_file(id, |file| self.header_in(file))?;
+        usable_header(header)
+    }
+}

@@ -82,7 +82,6 @@ impl<'a> FrameParts<'a> {
             offsets,
             data_cbytes,
             is_sparse,
-            is_only_read: false,
         })
     }
 
@@ -688,7 +687,9 @@ mod tests {
             files.push("chunks.b2frame".to_string());
             files.sort_unstable();
             files.dedup();
-            assert_eq!(files.len(), values.len() + 1, "change {idx}");
+            // The other chunks go on sharing.
+            let new = values.iter().filter(|&&value| value == 8).count();
+            assert_eq!(files.len(), 1 + 1 + new, "change {idx}");
             let mut found: Vec<String> = std::fs::read_dir(&sparse_path)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap())

@@ -208,15 +208,29 @@ pub(super) fn with_chunk_hook<T>(
     (result, calls.get())
 }
 
-/// What all chunks of a frame are filled with, read eagerly or lazily.
 #[cfg(unix)]
-pub(super) fn sframe_filling(path: &Path, lazy: bool) -> Result<(usize, Vec<u8>), String> {
-    let (nchunks, data) = match lazy {
-        true => {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum HowToRead {
+    /// All chunks at once.
+    InMemory,
+    /// Chunks stay in their files.
+    Open,
+    Lazy,
+}
+
+/// What all chunks of a sparse frame are filled with.
+#[cfg(unix)]
+pub(super) fn sframe_filling(path: &Path, how: HowToRead) -> Result<(usize, Vec<u8>), String> {
+    let (nchunks, data) = match how {
+        HowToRead::InMemory => {
+            let schunk = frame::read_sframe_dir(path)?;
+            (schunk.nchunks(), schunk.decompress_all()?)
+        }
+        HowToRead::Lazy => {
             let schunk = Schunk::open_lazy_frame(path)?;
             (schunk.nchunks(), schunk.decompress_all()?)
         }
-        false => {
+        HowToRead::Open => {
             let schunk = Schunk::open(path.to_str().unwrap())?;
             (schunk.nchunks(), schunk.decompress_all()?)
         }

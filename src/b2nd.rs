@@ -9312,7 +9312,11 @@ mod tests {
                 std::fs::remove_file(&path).unwrap();
             }
             assert!(nested.set_slice(&[0, 0], &[1, 1], &[5]).is_err());
-            assert_eq!(nested.to_dense_buffer().unwrap(), expected);
+            // An open file can still be read, but the chunks of a sparse frame are gone.
+            match sparse {
+                true => assert!(nested.to_dense_buffer().is_err()),
+                false => assert_eq!(nested.to_dense_buffer().unwrap(), expected),
+            }
         }
     }
 

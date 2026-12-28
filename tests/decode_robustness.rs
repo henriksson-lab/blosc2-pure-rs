@@ -522,12 +522,18 @@ fn fifos_in_place_of_frame_files_are_refused() {
         replace_by_fifo(&path.join(file));
         for open in opens {
             let path = path.clone();
-            assert!(soon(move || open(&path)), "{file}");
+            let refused = soon(move || open(&path));
+            // Opening does not need to look at all chunks.
+            assert!(refused || file != "chunks.b2frame");
         }
         let is_index = file == "chunks.b2frame";
+        if !is_index {
+            let opened = Schunk::open(path.to_str().unwrap()).unwrap();
+            assert!(soon(move || opened.decompress_chunk(1)).is_err());
+        }
         let read = soon(move || lazy.decompress_chunk(1));
         assert_eq!(read.is_ok(), is_index);
-        // Without the chunk file the whole frame is written anew.
+        // The other chunks do not matter for a new one.
         let appended = soon(move || attached.append_buffer(&ramp(1000)));
         assert_eq!(appended.is_err(), is_index);
     }

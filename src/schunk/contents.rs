@@ -147,8 +147,8 @@ impl Contents {
         Ok(contents)
     }
 
-    /// All chunks of a frame. The totals must be right, except that `regular_nbytes` is 0
-    /// as well if the sizes are not known.
+    /// All chunks of a frame. `regular_nbytes` is 0 as well if the sizes are not known, and
+    /// then the sums can be wrong, as C leaves them so.
     pub(super) fn stored(source: Arc<dyn ChunkSource>, totals: Totals) -> Self {
         let mut sizes = BTreeMap::new();
         if totals.nchunks > 0 {
@@ -162,38 +162,6 @@ impl Contents {
             sizes: (totals.nchunks <= 1 || totals.regular_nbytes > 0).then_some(sizes),
             ends: OnceLock::new(),
         }
-    }
-
-    /// [`Self::stored`] after finding all sizes, for chunks that may differ. The headers
-    /// also tell the right totals. Only possible if all of them can be read.
-    pub(super) fn stored_by_headers(source: Arc<dyn ChunkSource>, totals: Totals) -> Option<Self> {
-        let unknown = Totals {
-            regular_nbytes: 0,
-            ..totals
-        };
-        let mut contents = Self::stored(source, unknown);
-        contents.sizes = None;
-        let mut sizes = BTreeMap::new();
-        let mut start = 0;
-        for &end in contents.ends().ok()? {
-            *sizes.entry((end - start) as usize).or_insert(0) += 1;
-            start = end;
-        }
-        contents.totals.nbytes = i64::try_from(start).ok()?;
-        let last = contents.len().checked_sub(1);
-        contents.totals.last_nbytes = last
-            .map_or(Ok(0), |last| contents.chunk_nbytes(last))
-            .ok()?;
-        let left = sizes_after(&sizes, &BTreeMap::new());
-        contents.totals.regular_nbytes = match left {
-            [Some((size, _)), None, _] => size,
-            left => regular_nbytes(left, contents.totals.last_nbytes),
-        };
-        if contents.totals.regular_nbytes > 0 {
-            contents.ends = OnceLock::new();
-        }
-        contents.sizes = Some(sizes);
-        Some(contents)
     }
 
     pub(super) fn len(&self) -> usize {
@@ -330,6 +298,10 @@ impl Contents {
             mut cbytes,
             ..
         } = self.totals;
+        // C can leave a wrong one in a frame when the sizes of chunks change.
+        if let Some(&end) = self.ends.get().and_then(|ends| ends.last()) {
+            nbytes = i64::try_from(end).map_err(|_| "Schunk nbytes overflow")?;
+        }
         let mut sizes = BTreeMap::new();
         // Without any old chunk that stays, the kind can change, and all sizes are known.
         let stays = self.len() > edit.replaced.len() + edit.deleted.len();

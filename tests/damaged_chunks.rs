@@ -124,7 +124,10 @@ fn chunk_files_of_another_length() {
 
     for len in [0, 1, 15, 31, 32, chunk.len() - 1] {
         std::fs::write(&chunk_file, &chunk[..len]).unwrap();
-        assert!(Schunk::open(path.to_str().unwrap()).is_err(), "{len}");
+        let schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+        assert!(schunk.decompress_chunk(1).is_err(), "{len}");
+        assert!(schunk.decompress_all().is_err(), "{len}");
+        assert_eq!(schunk.decompress_chunk(0).unwrap(), numbers(0));
         if let Ok(lazy) = Schunk::open_lazy_frame(&path) {
             assert!(lazy.lazy_chunk(1).is_err(), "{len}");
             assert!(lazy.decompress_chunk(1).is_err(), "{len}");

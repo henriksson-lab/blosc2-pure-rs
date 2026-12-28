@@ -371,15 +371,17 @@ similar calls switch after every 64 MB of chunks, so each part is atomic but not
 begin/end updates (M6): the index is written once at the end, or earlier when freed space reaches 1/16 of the frame, at least 1 GB.
 
 ### Sparse directories
-The scheme of `372328d` stays: new files with new IDs, index replaced by rename, old files removed last. What changes:
+The scheme of `372328d` stays: new files with new IDs, index replaced by rename, old files removed last. Since step 9:
 
-- No fingerprints: the `ChunkEdit` says what changed. No reading of chunks, except the sizes of replaced ones (file length).
-- No listing of the directory (`kept` in `publish_sframe_change`). A missing chunk file gives an error when it is read, as in C.
-- The largest ID is found once from the offsets and then kept.
-- Rule "the largest ID is never used again": when a delete would free it, the code now moves the smallest chunk to a new ID, for which it must know all sizes. Instead give any
-  remaining chunk a new name by a hard link, and remove the old name after the switch. Copy it if links are not possible.
-- Checking that the index is as we left it stays (identity, then header and index bytes).
-- IDs end at 2^32. Then an error that asks for a full rewrite.
+- `SparseFrame` (`frame/sparse_files.rs`) is one version: the index only. A change does not read other chunks, and takes the sizes of replaced ones from their files.
+- The directory is not listed. A missing chunk file gives an error when it is read, as in C.
+- Each version in this process holds a `Pin`. Files are removed when no older version is left that has them. On Linux this works through the open directory, so never
+  in another one that got its name.
+- "The largest ID is never used again": when a delete would free it, any remaining chunk gets a new name by a hard link, or a copy, and the old name goes with the switch.
+- When this process puts a new directory in place, older versions keep up to 64 MB of chunks in memory. With more, reading them is an error.
+- After a change by another process, a chunk file only counts if it is older than our index, because C uses the largest ID again. Else there is an error.
+- With locking on, the number in the lock file tells whether to compare the index. C writes it in place, and two changes shortly after each other can leave the same size and time.
+- Over 64 MB the directory is never written again, except when all chunks are new or IDs near 2^32 are used up. Without locks on the file system it is changed in place then.
 
 ### Order of steps, each with all tests green
 1. **Split `schunk.rs`** (22,079 lines) into modules: chunks, frame format, contiguous file, sparse directory, lazy reading, C-style functions, tests. Only moves.
@@ -397,7 +399,7 @@ The scheme of `372328d` stays: new files with new IDs, index replaced by rename,
 9. **Sparse directories** the same way.
 10. **Merge `LazySchunk`**, pins, `compact()`, and cost tests at 1 MB, 1 GB and 1 TB.
 
-Steps 1 to 8 are done.
+Steps 1 to 9 are done.
 
 Steps 1-5 change no files on disk. After 7 the writing goal is reached, after 8 the memory goal.
 
@@ -445,8 +447,10 @@ and reads up to 32 headers. The last run was with a load of about 20.
 | 1 million | 4,900 | 13,800 | 13,700 | 17,000 | 16,800 | 15,400 | 5 |
 | 1 million, sizes may differ | 2,490,000 | 14,000 | 14,200 | 17,500 | 19,300 | 17,900 | 6 |
 
-- If chunks may have different sizes and C, or a plain copy, wrote the frame, opening reads the header of each chunk (last row): C leaves a wrong
-  total size behind, and there is no other way to notice. After the first edit by this version it is not needed any more.
+- If chunks may have different sizes and C, or a plain copy, wrote the frame, step 8 read the header of each chunk when opening (last row). Since step 9 this waits for
+  the first use that needs the sizes, such as a slice. Until then `nbytes` is the total in the header, which C can leave too large.
+- Sparse directory of 10,000 chunks, step 8 and 9 (median): update 5,700 and 180, insert 6,000 and 310, delete 6,700 and 190, append 150 and 160,
+  get_slice 0.3 and 13 (from the file instead of memory).
 - 1 TB with 1 million chunks of 1 MB at uneven places (test `a_schunk_of_1_tb_is_edited_with_little_memory`): opening 2.5 ms and 19 MB of memory, updates,
   insertions, appends and deletes 25-60 ms and at most 74 MB, reading a slice 0.03 ms.
 

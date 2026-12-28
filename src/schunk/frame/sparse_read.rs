@@ -5,14 +5,15 @@ use super::*;
 /// Parsed index file of a sparse frame.
 pub(super) struct SframeIndex<T> {
     /// Header, offsets chunk and trailer.
-    bytes: Vec<u8>,
-    header_size: usize,
-    offsets: Vec<u64>,
-    offsets_end: usize,
+    pub(super) bytes: Vec<u8>,
+    pub(super) header_size: usize,
+    pub(super) offsets: Vec<u64>,
+    pub(super) offsets_end: usize,
+    pub(super) pin: Arc<Pin>,
     /// The file that it was read from.
-    file: Option<FileIdentity>,
+    pub(super) file: Option<FileIdentity>,
     /// What the caller decoded from it.
-    decoded: T,
+    pub(super) decoded: T,
 }
 
 /// The directory of a sparse frame, as it is while its files are being read.
@@ -85,7 +86,7 @@ const SFRAME_READ_TRIES: usize = 3;
 /// read again. A change in place replaces the index file and may remove chunk files,
 /// but does not change any, so what could be read is right. Starting again for that
 /// might never end; it is only done if a file is missing.
-fn read_sframe_at<T, U>(
+pub(super) fn read_sframe_at<T, U>(
     path: &Path,
     offset: u64,
     decode: impl Fn(&[u8], usize, usize) -> Result<T, String>,
@@ -107,9 +108,11 @@ fn read_sframe_at<T, U>(
             }
         };
         let index = read_sframe_index_at(path, offset);
+        // From here on this process keeps the chunk files.
+        let index = index.and_then(|index| Ok((Pin::of_read(path, index.2)?, index)));
         drop(lock);
-        let file = index.as_ref().ok().and_then(|(_, _, file)| *file);
-        let result = index.and_then(|(bytes, header_size, file)| {
+        let file = index.as_ref().ok().and_then(|(_, index)| index.2);
+        let result = index.and_then(|(pin, (bytes, header_size, file))| {
             let (offsets, offsets_end) = parse_sframe_offsets(&bytes, header_size)?;
             let index = SframeIndex {
                 decoded: decode(&bytes, header_size, offsets_end)?,
@@ -118,6 +121,7 @@ fn read_sframe_at<T, U>(
                 offsets,
                 offsets_end,
                 file,
+                pin,
             };
             let _lock = lock_sframe_for_reading(slot);
             if !dir.is_at(path) {
@@ -507,19 +511,6 @@ pub fn read_sframe_dir(path: &Path) -> Result<Schunk, String> {
 }
 
 pub fn read_sframe_dir_at(path: &Path, offset: u64) -> Result<Schunk, String> {
-    let (mut schunk, stored) = read_stored_sframe_at(path, offset)?;
-    schunk.read_from = Some(Arc::new(ReadFrame {
-        frame_len: Some(stored.frame_len()),
-        offsets: stored.offsets,
-    }));
-    Ok(schunk)
-}
-
-/// Read a sparse frame, and what the first change has to know about it.
-pub(in crate::schunk) fn read_stored_sframe_at(
-    path: &Path,
-    offset: u64,
-) -> Result<(Schunk, StoredFrame), String> {
     let read_chunks = |index: SframeIndex<()>, _: &FrameVersion| {
         after_sframe_step("read index");
         let frame = contiguous_frame_from_sframe_index(
@@ -535,51 +526,14 @@ pub(in crate::schunk) fn read_stored_sframe_at(
     let mut schunk = read_frame(&frame)?;
     drop(frame);
     schunk.storage = FrameStorage::Sparse;
-    // Else there is more in the index file than this frame.
-    let file = index
-        .file
-        .filter(|file| offset == 0 && file.len == index.bytes.len() as u64);
-    let data_cbytes = stored_sframe_cbytes(&schunk, &index);
-    let (header, tail) = index.bytes.split_at(index.header_size);
-    let stored = StoredFrame {
-        file: file.filter(|_| cfg!(unix) && data_cbytes.is_some()),
-        index: index.file,
-        header: header.to_vec(),
-        tail: tail.to_vec(),
-        data_cbytes: data_cbytes.unwrap_or(0),
-        is_sparse: true,
-        is_only_read: true,
-        // Without the empty chunks at the end that were left out.
-        offsets: {
-            let mut offsets = index.offsets;
-            offsets.truncate(schunk.nchunks() as usize);
-            offsets
-        },
-    };
-    Ok((schunk, stored))
-}
-
-/// Size of the chunk files of a sparse frame that was just read into `schunk`. `None` if
-/// it has to be rewritten at the first change, because C or somebody else gave several
-/// chunks the same file, or it holds no data.
-fn stored_sframe_cbytes(schunk: &Schunk, index: &SframeIndex<()>) -> Option<u64> {
-    let contents = schunk.last_contents();
-    if index.offsets.len() != contents.len() || contents.totals().nbytes == 0 {
-        return None;
-    }
-    let mut used = std::collections::HashSet::with_capacity(index.offsets.len());
-    let mut data_cbytes = 0u64;
-    for (idx, &offset) in index.offsets.iter().enumerate() {
-        let chunk = &contents.chunk(idx).ok()?;
-        if special_type_from_offset(offset).is_none() {
-            // C cannot read a special chunk from a file, so that one is replaced too.
-            if !used.insert(offset) || materialized_nbytes(chunk).is_some() {
-                return None;
-            }
-            data_cbytes += chunk.len() as u64;
-        }
-    }
-    Some(data_cbytes)
+    let mut offsets = index.offsets;
+    // Without the empty chunks at the end that were left out.
+    offsets.truncate(schunk.nchunks() as usize);
+    schunk.read_from = Some(Arc::new(ReadFrame {
+        frame_len: Some(index.bytes.len() as u64),
+        offsets,
+    }));
+    Ok(schunk)
 }
 
 /// Read a sparse frame directory lazily.
@@ -822,13 +776,20 @@ mod tests {
         let path = dir.path().join("short-chunk");
         schunk.write_sparse_frame_dir(&path).unwrap();
         let chunk_path = path.join("00000000.chunk");
-        let mut chunk = std::fs::read(&chunk_path).unwrap();
-        chunk[12..16].copy_from_slice(&i32::MAX.to_le_bytes());
-        std::fs::write(&chunk_path, chunk).unwrap();
-        assert_eq!(
-            Schunk::open_sparse_frame(&path).err(),
-            Some("Invalid frame: sparse chunk size mismatch".to_string())
-        );
+        let chunk = std::fs::read(&chunk_path).unwrap();
+        let expected = "Invalid frame: sparse chunk size mismatch";
+        let mut too_long = chunk.clone();
+        too_long[12..16].copy_from_slice(&i32::MAX.to_le_bytes());
+        for (chunk, when_used) in [
+            (&chunk[..chunk.len() - 1], expected),
+            (&too_long, "Invalid frame: damaged chunk"),
+        ] {
+            std::fs::write(&chunk_path, chunk).unwrap();
+            assert_eq!(read_sframe_dir(&path).err().unwrap(), expected);
+            // Other chunks could still be used.
+            let opened = Schunk::open_sparse_frame(&path).unwrap();
+            assert_eq!(opened.decompress_chunk(0).unwrap_err(), when_used);
+        }
     }
 
     #[test]
@@ -902,12 +863,13 @@ mod tests {
         opened.delete_chunk(2).unwrap();
         opened.reorder_chunks(&[1, 0]).unwrap();
 
-        // The update gave all chunks a file of their own, numbered from zero.
+        // Other files are left alone, also those that nobody uses.
         assert!(path.join("00000000.chunk").is_file());
-        assert!(!path.join("00000001.chunk").exists());
         assert!(path.join("00000002.chunk").is_file());
+        // The last chunk that used this one was deleted.
+        assert!(!path.join("00000001.chunk").exists());
         let index = std::fs::read(path.join("chunks.b2frame")).unwrap();
-        assert_eq!(frame_offsets_from_bytes(&index, 0), vec![2, 0]);
+        assert_eq!(frame_offsets_from_bytes(&index, 0), vec![4, 3]);
         let expected = [middle.as_slice(), left.as_slice()].concat();
         assert_eq!(
             Schunk::open_sparse_frame(&path)
@@ -1135,8 +1097,14 @@ mod tests {
         std::fs::write(&index_path, index).unwrap();
 
         assert_eq!(
-            Schunk::open_sparse_frame(&path).err(),
+            read_sframe_dir(&path).err(),
             Some("Invalid frame: chunk cbytes total does not match frame".to_string())
+        );
+        // Opening does not look at the chunks, for which the total does not matter.
+        let opened = Schunk::open_sparse_frame(&path).unwrap();
+        assert_eq!(
+            opened.decompress_all().unwrap(),
+            schunk.decompress_all().unwrap()
         );
         assert_eq!(
             Schunk::open_lazy_sparse_frame(&path).err(),
@@ -1161,7 +1129,9 @@ mod tests {
 
         let eager = Schunk::open_sparse_frame(&path).unwrap();
         let lazy = Schunk::open_lazy_sparse_frame(&path).unwrap();
-        assert_eq!((eager.nbytes, eager.cbytes), (27, schunk.cbytes));
+        // Opening does not look at the chunks, so these are the totals in the file, as in C.
+        let totals = (schunk.nbytes + 100, schunk.cbytes + 50);
+        assert_eq!((eager.nbytes, eager.cbytes), totals);
         assert_eq!((lazy.nbytes, lazy.cbytes), (27, schunk.cbytes));
         assert_eq!(
             eager.decompress_all().unwrap(),
@@ -1250,7 +1220,12 @@ mod tests {
         std::fs::write(&index_path, shared).unwrap();
         let eager = Schunk::open_sparse_frame(&path).unwrap();
         let lazy = Schunk::open_lazy_sparse_frame(&path).unwrap();
-        assert_eq!(lazy.cbytes, eager.cbytes);
+        // The header still counts both files.
+        assert_eq!(
+            (lazy.cbytes, eager.cbytes),
+            (schunk.cbytes / 2, schunk.cbytes)
+        );
+        assert_eq!(eager.decompress_all().unwrap(), data.repeat(2));
         assert_eq!(lazy.decompress_all().unwrap(), data.repeat(2));
     }
 
@@ -1258,38 +1233,44 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sparse_frame_replaced_by_another_process_is_never_mixed() {
-        for (lazy, new_len) in [(false, 4), (false, 1), (true, 4), (true, 1)] {
+        let cases = [HowToRead::InMemory, HowToRead::Open, HowToRead::Lazy];
+        for (how, new_len) in cases.into_iter().flat_map(|how| [(how, 4), (how, 1)]) {
             let dir = tempfile::tempdir().unwrap();
             let paths = ["frame", "new", ".frame.old.0"].map(|name| dir.path().join(name));
             let [path, new, old] = paths.clone();
             write_filled_sframe(&path, 1, 4);
             write_filled_sframe(&new, 2, new_len);
-            // Opening lazily only looks at one chunk.
-            let during_open = usize::from(!lazy);
+            // Else opening only looks at one chunk.
+            let during_open = usize::from(how == HowToRead::InMemory);
             let swap = move |call| {
                 if call == during_open {
                     std::fs::rename(&path, &old).unwrap();
                     std::fs::rename(&new, &path).unwrap();
                 }
             };
-            let (filling, _) = with_chunk_hook(swap, || sframe_filling(&paths[0], lazy));
-            assert_eq!(filling, Ok((new_len, vec![2])), "lazy {lazy}");
+            let (filling, _) = with_chunk_hook(swap, || sframe_filling(&paths[0], how));
+            assert_eq!(filling, Ok((new_len, vec![2])), "{how:?}");
         }
 
         // Too late for opening it again.
-        let dir = tempfile::tempdir().unwrap();
-        let paths = ["frame", "new", ".frame.old.0"].map(|name| dir.path().join(name));
-        let [path, new, old] = paths.clone();
-        write_filled_sframe(&path, 1, 4);
-        write_filled_sframe(&new, 2, 4);
-        let swap = move |call| {
-            if call == 2 {
-                std::fs::rename(&path, &old).unwrap();
-                std::fs::rename(&new, &path).unwrap();
-            }
-        };
-        let (filling, _) = with_chunk_hook(swap, || sframe_filling(&paths[0], true));
-        assert_eq!(filling, Err(FRAME_REWRITTEN.to_string()));
+        for (how, expected) in [
+            (HowToRead::Open, FRAME_CHANGED),
+            (HowToRead::Lazy, FRAME_REWRITTEN),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = ["frame", "new", ".frame.old.0"].map(|name| dir.path().join(name));
+            let [path, new, old] = paths.clone();
+            write_filled_sframe(&path, 1, 4);
+            write_filled_sframe(&new, 2, 4);
+            let swap = move |call| {
+                if call == 2 {
+                    std::fs::rename(&path, &old).unwrap();
+                    std::fs::rename(&new, &path).unwrap();
+                }
+            };
+            let (filling, _) = with_chunk_hook(swap, || sframe_filling(&paths[0], how));
+            assert_eq!(filling, Err(expected.to_string()));
+        }
     }
 
     #[cfg(unix)]
@@ -1297,7 +1278,7 @@ mod tests {
     fn sparse_frame_missing_while_it_is_replaced_is_waited_for() {
         let dir = tempfile::tempdir().unwrap();
         let [path, old] = ["frame", ".frame.old.0"].map(|name| dir.path().join(name));
-        for lazy in [false, true] {
+        for how in [HowToRead::InMemory, HowToRead::Open, HowToRead::Lazy] {
             write_filled_sframe(&path, 1, 3);
             std::fs::rename(&path, &old).unwrap();
             std::thread::scope(|scope| {
@@ -1305,12 +1286,12 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(30));
                     std::fs::rename(&old, &path).unwrap();
                 });
-                assert_eq!(sframe_filling(&path, lazy), Ok((3, vec![1])));
+                assert_eq!(sframe_filling(&path, how), Ok((3, vec![1])));
             });
             // It goes away while its chunks are being read.
             let (from, to) = (path.clone(), old.clone());
             let hide = move |call| {
-                if call == usize::from(!lazy) {
+                if call == usize::from(how == HowToRead::InMemory) {
                     std::fs::rename(&from, &to).unwrap();
                     let (from, to) = (from.clone(), to.clone());
                     std::thread::spawn(move || {
@@ -1319,7 +1300,7 @@ mod tests {
                     });
                 }
             };
-            let (filling, _) = with_chunk_hook(hide, || sframe_filling(&path, lazy));
+            let (filling, _) = with_chunk_hook(hide, || sframe_filling(&path, how));
             assert_eq!(filling, Ok((3, vec![1])));
         }
 
@@ -1338,7 +1319,7 @@ mod tests {
             "{err}"
         );
         std::fs::rename(sframe_chunk_path(&path, 1), dir.path().join("chunk")).unwrap();
-        let (result, calls) = with_chunk_hook(|_| (), || Schunk::open_sparse_frame(&path));
+        let (result, calls) = with_chunk_hook(|_| (), || read_sframe_dir(&path));
         let err = result.err().unwrap();
         assert!(
             err.starts_with("Failed to open sparse frame chunk: No such file"),
@@ -1368,7 +1349,7 @@ mod tests {
         };
         let start = Instant::now();
         // Three chunks are an odd number of swaps, so each try ends with the other one.
-        let (result, _) = with_chunk_hook(swap, || Schunk::open_sparse_frame(&path));
+        let (result, _) = with_chunk_hook(swap, || read_sframe_dir(&path));
         assert_eq!(result.err().unwrap(), "Sparse frame keeps being replaced");
         assert!(start.elapsed() < Duration::from_secs(20));
     }
@@ -1403,7 +1384,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sparse_frame_that_is_changed_in_place_while_it_is_opened_is_read_again() {
-        for lazy in [false, true] {
+        for how in [HowToRead::InMemory, HowToRead::Open, HowToRead::Lazy] {
             let dir = tempfile::tempdir().unwrap();
             let [path, new] = ["frame", "new"].map(|name| dir.path().join(name));
             write_filled_sframe(&path, 1, 3);
@@ -1432,8 +1413,8 @@ mod tests {
                     std::fs::remove_file(target.join(name)).unwrap();
                 }
             };
-            let (filling, _) = with_chunk_hook(change, || sframe_filling(&path, lazy));
-            assert_eq!(filling, Ok((3, vec![2])), "lazy {lazy}");
+            let (filling, _) = with_chunk_hook(change, || sframe_filling(&path, how));
+            assert_eq!(filling, Ok((3, vec![2])), "{how:?}");
         }
     }
 
@@ -1497,7 +1478,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(30));
                 std::fs::rename(&old, &path).unwrap();
             });
-            assert_eq!(sframe_filling(&path, false), Ok((3, vec![1])));
+            assert_eq!(sframe_filling(&path, HowToRead::Open), Ok((3, vec![1])));
         });
         set_mode(dir.path(), 0o755);
     }

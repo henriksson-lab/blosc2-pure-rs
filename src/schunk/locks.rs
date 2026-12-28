@@ -86,12 +86,19 @@ impl FileIdentity {
     /// may have been to another file do not count.
     pub(super) fn is_at(&self, path: &Path) -> bool {
         let now = std::fs::metadata(path).ok().and_then(|m| Self::of(&m));
-        now.is_some_and(|now| {
-            now.file == self.file
-                && now.created == self.created
-                && now.len == self.len
-                && now.modified == self.modified
-        })
+        now.is_some_and(|now| now.is_same_file(self))
+    }
+
+    /// [`Self::is_at`] for a file that was looked at already.
+    pub(super) fn is_same_file(&self, other: &Self) -> bool {
+        self.file == other.file
+            && self.created == other.created
+            && self.len == other.len
+            && self.modified == other.modified
+    }
+
+    pub(super) fn modified(&self) -> std::time::SystemTime {
+        self.modified
     }
 
     fn writes_to(inode: u64) -> &'static AtomicUsize {
@@ -193,7 +200,7 @@ pub(super) const FRAME_REWRITTEN: &str =
     "The frame was rewritten after it was opened, open it again";
 
 /// Device and inode, or a hash of the path where there are no such things.
-fn frame_key(metadata: &std::fs::Metadata, path: &Path) -> (u64, u64) {
+pub(super) fn frame_key(metadata: &std::fs::Metadata, path: &Path) -> (u64, u64) {
     match cfg!(unix) {
         true => inode_of(metadata),
         false => (0, path_hash(path)),

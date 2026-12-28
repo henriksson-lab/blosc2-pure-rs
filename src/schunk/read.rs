@@ -71,7 +71,10 @@ impl ChunkSnapshot<'_> {
         len: usize,
     ) -> Result<LocatedSlice, &'static str> {
         let end = start.checked_add(len).ok_or("Slice range overflow")?;
-        if i64::try_from(end).map_or(true, |end| end > self.contents.totals().nbytes) {
+        let nbytes = self.contents.totals().nbytes;
+        let is_inside = i64::try_from(end).is_ok_and(|end| end <= nbytes);
+        // C can leave a wrong total in a frame with chunks of different sizes.
+        if !is_inside && (self.regular_nbytes().is_some() || start == end) {
             return Err("Slice range out of bounds");
         }
         if let Some(size) = self.regular_nbytes().filter(|_| start < end) {

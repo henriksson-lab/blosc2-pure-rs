@@ -58,6 +58,7 @@ mod store;
 mod version;
 
 pub use plan::{trailer_with, Edit, MetadataEdit};
+pub(super) use storage::read_file_at;
 pub use storage::{DiskFile, FileKey, Replaced, Storage};
 #[cfg(test)]
 pub(super) use store::FAIL_AFTER_FIRST_CHUNK;

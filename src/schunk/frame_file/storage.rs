@@ -176,12 +176,16 @@ impl DiskFile {
 }
 
 #[cfg(unix)]
-pub(super) fn read_file_at(file: &File, buf: &mut [u8], pos: u64) -> io::Result<()> {
+pub(in crate::schunk) fn read_file_at(file: &File, buf: &mut [u8], pos: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, buf, pos)
 }
 
 #[cfg(windows)]
-pub(super) fn read_file_at(file: &File, mut buf: &mut [u8], mut pos: u64) -> io::Result<()> {
+pub(in crate::schunk) fn read_file_at(
+    file: &File,
+    mut buf: &mut [u8],
+    mut pos: u64,
+) -> io::Result<()> {
     while !buf.is_empty() {
         match std::os::windows::fs::FileExt::seek_read(file, buf, pos) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -197,7 +201,7 @@ pub(super) fn read_file_at(file: &File, mut buf: &mut [u8], mut pos: u64) -> io:
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn read_file_at(file: &File, buf: &mut [u8], pos: u64) -> io::Result<()> {
+pub(in crate::schunk) fn read_file_at(file: &File, buf: &mut [u8], pos: u64) -> io::Result<()> {
     use std::io::{Read, Seek};
     let _seek = DiskFile::seek_lock();
     let mut file = file;
