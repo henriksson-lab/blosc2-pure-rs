@@ -996,9 +996,27 @@ impl<S: Storage> Snapshot<S> {
     }
 
     pub fn chunk_header(&self, idx: usize) -> Result<ChunkHeader, FrameError> {
+        match is_stored(self.offset(idx)?) {
+            true => self.read_checked(|| self.header_of(idx)),
+            false => self.header_of(idx),
+        }
+    }
+
+    /// Headers of several chunks. The version is looked at only once.
+    pub(super) fn chunk_headers(
+        &self,
+        chunks: std::ops::Range<usize>,
+    ) -> Result<Vec<ChunkHeader>, FrameError> {
+        self.read_checked(|| {
+            let headers = chunks.clone().map(|idx| self.header_of(idx));
+            headers.collect()
+        })
+    }
+
+    fn header_of(&self, idx: usize) -> Result<ChunkHeader, FrameError> {
         let offset = self.offset(idx)?;
         if is_stored(offset) {
-            return self.read_checked(|| self.version.header_at(&*self.store, self.base, offset));
+            return self.version.header_at(&*self.store, self.base, offset);
         }
         ChunkHeader::read(&self.special_chunk(idx, offset)?)
             .map_err(|_| corrupt("invalid special chunk"))

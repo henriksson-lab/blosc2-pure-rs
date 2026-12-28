@@ -2,6 +2,7 @@
 
 use super::*;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Sums over all chunks, and the size that they share.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,6 +38,9 @@ pub(super) struct TotalsAfter {
     is_all_new: bool,
 }
 
+/// Chunks whose sizes are read from a file in one step.
+const HEADERS_AT_ONCE: usize = 4096;
+
 /// Chunks of a frame in a file, as they were at one time. They stay readable as long as
 /// this exists, or there is an error if somebody else has overwritten them.
 pub(super) trait ChunkSource: Send + Sync + std::fmt::Debug {
@@ -47,6 +51,11 @@ pub(super) trait ChunkSource: Send + Sync + std::fmt::Debug {
 
     /// Header of a chunk, without reading the rest of it.
     fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str>;
+
+    /// The same for many chunks, if there is a faster way.
+    fn read_headers(&self, chunks: Range<usize>) -> Result<Vec<ChunkHeader>, &'static str> {
+        chunks.map(|idx| self.read_header(idx)).collect()
+    }
 }
 
 /// A chunk in memory, or one of a file that is read when it is used.
@@ -264,9 +273,24 @@ impl Contents {
         ends.try_reserve_exact(self.len())
             .map_err(|_| "Failed to allocate chunk positions")?;
         let mut end = 0u64;
-        for idx in 0..self.len() {
-            end += self.chunk_nbytes(idx)? as u64;
+        let mut add = |nbytes: usize| {
+            end += nbytes as u64;
             ends.push(end);
+        };
+        match &self.table {
+            Table::Stored(source) if self.totals.regular_nbytes == 0 => {
+                for start in (0..self.len()).step_by(HEADERS_AT_ONCE) {
+                    let chunks = start..self.len().min(start + HEADERS_AT_ONCE);
+                    for header in source.read_headers(chunks)? {
+                        add(nbytes_in(&header)?);
+                    }
+                }
+            }
+            _ => {
+                for idx in 0..self.len() {
+                    add(self.chunk_nbytes(idx)?);
+                }
+            }
         }
         Ok(self.ends.get_or_init(|| ends))
     }

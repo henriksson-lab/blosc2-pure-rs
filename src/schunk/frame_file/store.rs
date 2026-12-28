@@ -10,6 +10,7 @@ use crate::schunk::frame;
 use crate::schunk::frame_lock::FrameLock;
 use crate::schunk::locks::FRAME_CHANGED;
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -182,6 +183,13 @@ fn empty_chunk() -> Result<Vec<u8>, &'static str> {
     crate::compress::special_chunk_with_cparams_no_env(BLOSC2_SPECIAL_ZERO, 0, &cparams, None)
 }
 
+fn usable_header(header: ChunkHeader) -> Result<ChunkHeader, &'static str> {
+    match frame::is_empty_repeat_chunk(&header) {
+        true => ChunkHeader::read(&empty_chunk()?),
+        false => Ok(header),
+    }
+}
+
 impl ChunkSource for Snapshot<DiskFile> {
     fn len(&self) -> usize {
         self.nchunks()
@@ -198,10 +206,11 @@ impl ChunkSource for Snapshot<DiskFile> {
     }
 
     fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str> {
-        let header = self.chunk_header(idx).map_err(read_error)?;
-        match frame::is_empty_repeat_chunk(&header) {
-            true => ChunkHeader::read(&empty_chunk()?),
-            false => Ok(header),
-        }
+        usable_header(self.chunk_header(idx).map_err(read_error)?)
+    }
+
+    fn read_headers(&self, chunks: Range<usize>) -> Result<Vec<ChunkHeader>, &'static str> {
+        let headers = self.chunk_headers(chunks).map_err(read_error)?;
+        headers.into_iter().map(usable_header).collect()
     }
 }
