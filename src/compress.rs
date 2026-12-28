@@ -4451,6 +4451,8 @@ struct BlockPlacer {
     /// Notified when `starts` or `outcome` changes.
     progress: Condvar,
     blocks_per_run: usize,
+    /// Size of the data of a run.
+    run_bytes: usize,
     /// Address and size of the output, and where it has the table of block offsets.
     output_addr: usize,
     limit: usize,
@@ -4495,6 +4497,18 @@ impl WaitingRun {
 }
 
 impl BlockPlacer {
+    /// Number of runs, from the first one on, that can be placed. As long as the blocks take
+    /// more room than the data, the chunk will probably be stored raw in the end, and it is
+    /// not worth it to write the output twice.
+    fn placeable(&self, placement: &BlockPlacement) -> usize {
+        let known = placement.starts.len();
+        let first = placement.starts.first().copied().unwrap_or(placement.end);
+        if known < placement.runs.len() && placement.end - first >= known * self.run_bytes {
+            return 0;
+        }
+        known
+    }
+
     /// Note a finished run, and place all of this thread that can be. Returns false after an
     /// error. `waiting` is in rising order.
     fn add(
@@ -4542,7 +4556,7 @@ impl BlockPlacer {
             placement = self
                 .progress
                 .wait_while(placement, |placement| {
-                    placement.outcome.is_ok() && placement.starts.len() <= last
+                    placement.outcome.is_ok() && self.placeable(placement) <= last
                 })
                 .unwrap();
             self.place(placement, &mut waiting, finished);
@@ -4565,7 +4579,7 @@ impl BlockPlacer {
         waiting: &mut Vec<WaitingRun>,
         finished: &[u8],
     ) {
-        let known = placement.starts.len();
+        let known = self.placeable(&placement);
         let ready = waiting.partition_point(|run| run.run_idx < known);
         let starts: Vec<usize> = waiting[..ready]
             .iter()
@@ -4986,6 +5000,7 @@ fn compress_chunk_impl(
             }),
             progress: Condvar::new(),
             blocks_per_run,
+            run_bytes: blocks_per_run * blocksize,
             output_addr: output.as_mut_ptr() as usize,
             limit: output_limit.map_or(output.len(), |limit| limit.min(output.len())),
             table_start: header_len,
