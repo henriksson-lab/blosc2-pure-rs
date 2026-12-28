@@ -84,7 +84,8 @@ pub(crate) fn read_environment() {
 /// Without it, a slice reads one chunk after the other. With it, up to `nthreads` threads
 /// read the next chunks while one is decompressed. This helps where one thread cannot use all
 /// that the storage has to give: on network file systems most, and on SSDs. 4 threads are a
-/// good start. It holds for [`Schunk`] and [`crate::b2nd::B2ndArray`] with contiguous and
+/// good start. A single hard disk only gets slower by it, as it has to move between the
+/// chunks. It holds for [`Schunk`] and [`crate::b2nd::B2ndArray`] with contiguous and
 /// sparse frames, for slices, orthogonal selections, single items and all data at once.
 ///
 /// - `nthreads`: threads for each slice that is being read, 0 to switch it off. Slices that
