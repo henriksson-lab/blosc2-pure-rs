@@ -3854,6 +3854,8 @@ impl B2ndArray {
         typesize: usize,
         is_zeroed: bool,
     ) -> Result<(), Error> {
+        // Threads write to `out` at once, so no two items may have the same place.
+        validate_slice_buffershape(&slice.extents_as_i64, buffershape)?;
         self.preflight_chunk_count()?;
         let chunk_grid = chunk_grid(&self.meta)?;
         let ndim = self.meta.ndim();
@@ -3935,6 +3937,27 @@ impl B2ndArray {
             },
             |_, (chunk, part)| {
                 let maskout = part.maskout.as_ref();
+                let dest = SharedBytes::new(out);
+                let sizes = (chunk_nbytes, layout.block_nitems * typesize);
+                let use_block = |nblock: usize, block: &[u8]| {
+                    // SAFETY: each block has other items of the chunk, and each item has its
+                    // own place in a buffer of a valid shape.
+                    unsafe {
+                        copy_block_to_dense(
+                            &self.meta,
+                            &layout,
+                            (nblock, block),
+                            &part.start,
+                            &part.extents,
+                            &dest,
+                            &part.dst_start,
+                            &dst_strides,
+                        )
+                    }
+                };
+                if reader.decode_each_block(part.chunk, &chunk, maskout, sizes, use_block)? {
+                    return Ok(());
+                }
                 let chunk = reader.decode_unless_zero(part.chunk, &chunk, maskout, chunk_nbytes)?;
                 let Some(chunk) = chunk else {
                     if is_zeroed {
@@ -6231,11 +6254,62 @@ fn for_each_row(
     }
 }
 
+/// A buffer in which several threads write different bytes.
+struct SharedBytes<'a> {
+    start: *mut u8,
+    len: usize,
+    borrowed: std::marker::PhantomData<&'a mut [u8]>,
+}
+
+// SAFETY: only `row` gives access to the bytes, and its callers use different ones.
+unsafe impl Sync for SharedBytes<'_> {}
+
+impl<'a> SharedBytes<'a> {
+    fn new(bytes: &'a mut [u8]) -> Self {
+        Self {
+            start: bytes.as_mut_ptr(),
+            len: bytes.len(),
+            borrowed: std::marker::PhantomData,
+        }
+    }
+
+    /// The bytes `at..at + len`. Panics if they are not all in the buffer, like a slice.
+    ///
+    /// # Safety
+    /// As long as the result is used, nobody else may use any of these bytes.
+    #[inline(always)]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn row(&self, at: usize, len: usize) -> &mut [u8] {
+        assert!(at <= self.len && len <= self.len - at);
+        // SAFETY: it is a part of the borrowed buffer, and the caller has it for itself.
+        unsafe { std::slice::from_raw_parts_mut(self.start.add(at), len) }
+    }
+}
+
 /// Copy a box of items. Dimensions that are contiguous in both buffers become one row,
 /// and short rows are copied without a call for each of them, as in C.
 fn copy_box(
     src: Strided<'_, &[u8]>,
     dst: Strided<'_, &mut [u8]>,
+    extents: &[usize],
+    typesize: usize,
+) -> Result<(), Error> {
+    let dst = Strided {
+        data: &SharedBytes::new(dst.data),
+        start: dst.start,
+        strides: dst.strides,
+    };
+    // SAFETY: the buffer is borrowed for this call alone.
+    unsafe { copy_box_to_shared(src, dst, extents, typesize) }
+}
+
+/// [`copy_box`] into a buffer that other threads write to as well.
+///
+/// # Safety
+/// As for [`SharedBytes::row`]: nobody else may use the bytes of the items in the box.
+unsafe fn copy_box_to_shared(
+    src: Strided<'_, &[u8]>,
+    dst: Strided<'_, &SharedBytes<'_>>,
     extents: &[usize],
     typesize: usize,
 ) -> Result<(), Error> {
@@ -6253,7 +6327,12 @@ fn copy_box(
         .data
         .get(src_part)
         .ok_or(Error::Invalid("B2ND source too small"))?;
-    let dst = (dst.data.get_mut(dst_part)).ok_or(Error::TooSmall("B2ND destination too small"))?;
+    if dst_part.end > dst.data.len {
+        return Err(Error::TooSmall("B2ND destination too small"));
+    }
+    // SAFETY: rows are parts of the box, which the caller has for itself, and each is used
+    // up before the next one.
+    let dst_row = |to: usize, len: usize| unsafe { dst.data.row(dst_part.start + to, len) };
 
     let mut row = typesize;
     let mut outer = extents;
@@ -6266,16 +6345,17 @@ fn copy_box(
     }
 
     /// Copy rows of `N..=2 * N` bytes as two parts, which may overlap.
-    fn copy_short_rows<const N: usize>(
+    #[inline(always)]
+    fn copy_short_rows<'a, const N: usize>(
         src: &[u8],
-        dst: &mut [u8],
+        dst_row: impl Fn(usize, usize) -> &'a mut [u8],
         row: usize,
         outer: &[usize],
         strides: [&[usize]; 2],
     ) {
         for_each_row(outer, strides, |from, to| {
             let src = &src[from..from + row];
-            let dst = &mut dst[to..to + row];
+            let dst = dst_row(to, row);
             let (Some(head), Some(tail)) = (src.first_chunk::<N>(), src.last_chunk::<N>()) else {
                 return;
             };
@@ -6288,14 +6368,14 @@ fn copy_box(
         });
     }
     match row {
-        1 => copy_short_rows::<1>(src, dst, row, outer, strides),
-        2..=3 => copy_short_rows::<2>(src, dst, row, outer, strides),
-        4..=7 => copy_short_rows::<4>(src, dst, row, outer, strides),
-        8..=15 => copy_short_rows::<8>(src, dst, row, outer, strides),
-        16..=31 => copy_short_rows::<16>(src, dst, row, outer, strides),
-        32..=64 => copy_short_rows::<32>(src, dst, row, outer, strides),
+        1 => copy_short_rows::<1>(src, dst_row, row, outer, strides),
+        2..=3 => copy_short_rows::<2>(src, dst_row, row, outer, strides),
+        4..=7 => copy_short_rows::<4>(src, dst_row, row, outer, strides),
+        8..=15 => copy_short_rows::<8>(src, dst_row, row, outer, strides),
+        16..=31 => copy_short_rows::<16>(src, dst_row, row, outer, strides),
+        32..=64 => copy_short_rows::<32>(src, dst_row, row, outer, strides),
         _ => for_each_row(outer, strides, |from, to| {
-            dst[to..to + row].copy_from_slice(&src[from..from + row]);
+            dst_row(to, row).copy_from_slice(&src[from..from + row]);
         }),
     }
     Ok(())
@@ -6449,6 +6529,64 @@ fn copy_chunk_region_to_dense(
                 strides: dst_strides,
             };
             copy_box(src, dst, extents, layout.typesize)
+        },
+    )
+}
+
+/// The part of [`copy_chunk_region_to_dense`] in one block.
+///
+/// # Safety
+/// As for [`SharedBytes::row`]: nobody else may use the bytes of these items in `out`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_block_to_dense(
+    meta: &B2ndMeta,
+    layout: &B2ndLayout,
+    (nblock, data): (usize, &[u8]),
+    local_start: &[usize],
+    extents: &[usize],
+    out: &SharedBytes<'_>,
+    dst_start: &[usize],
+    dst_strides: &[usize],
+) -> Result<(), Error> {
+    let ndim = extents.len();
+    let mut start = [0; B2ND_MAX_DIM];
+    let mut part = [0; B2ND_MAX_DIM];
+    let mut dst = [0; B2ND_MAX_DIM];
+    let mut rest = nblock;
+    for dim in (0..ndim).rev() {
+        let block = meta.blockshape[dim] as usize;
+        let first = rest % layout.blocks_in_chunk[dim] * block;
+        rest /= layout.blocks_in_chunk[dim];
+        start[dim] = first.max(local_start[dim]);
+        let stop = (first + block).min(local_start[dim] + extents[dim]);
+        // Nothing of the slice if the mask was not used.
+        let Some(len) = stop.checked_sub(start[dim]).filter(|&len| len > 0) else {
+            return Ok(());
+        };
+        part[dim] = len;
+        dst[dim] = dst_start[dim] + start[dim] - local_start[dim];
+    }
+    let block_at = nblock * layout.block_nitems * layout.typesize;
+    for_each_block_box(
+        meta,
+        layout,
+        &start[..ndim],
+        &part[..ndim],
+        &dst[..ndim],
+        dst_strides,
+        |src, block_strides, dst, extents| {
+            let src = Strided {
+                data,
+                start: src - block_at,
+                strides: block_strides,
+            };
+            let dst = Strided {
+                data: out,
+                start: dst,
+                strides: dst_strides,
+            };
+            // SAFETY: the caller promises it.
+            unsafe { copy_box_to_shared(src, dst, extents, layout.typesize) }
         },
     )
 }

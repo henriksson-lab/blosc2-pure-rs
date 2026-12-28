@@ -353,7 +353,7 @@ M5	5fce1a39	2026-10-30	port	Hold the shared frame lock across b2nd and SChunk sl
 M5	1156bf11	2026-11-03	docs/build	Add the 3.4.2 release notes of the frame I/O changes			skipped: documentation or build of C
 M5	c785fde5	2026-10-30	port	Fill a copied frame in one pass and add blosc2_schunk_to_buffer_alloc()		blosc-private.h blosc2.h frame.c frame.h schunk.c	ported (96dacea): to_contiguous_frame_in(), blosc2_schunk_to_buffer_alloc
 M5	ab956d9d	2026-11-03	docs/build	Add the 3.4.2 release notes of the frame copies			skipped: documentation or build of C
-M5	1aae9481	2026-10-30	speed	Read and write b2nd slices without a chunk scratch where possible		b2nd.c blosc-private.h blosc2.c schunk.c	open, speed only: slices of arrays are still unpacked into a buffer of one chunk and then copied by the calling thread
+M5	1aae9481	2026-10-30	speed	Read and write b2nd slices without a chunk scratch where possible		b2nd.c blosc-private.h blosc2.c schunk.c	ported for reads with several threads: each thread copies the blocks it decodes to their place, 2-5 times as fast; not with one thread, where it gains nothing, and not for writes, which were not measured
 M5	e0e68e23	2026-10-30	port	Read uninitialized chunks as zeros on every b2nd slice path		b2nd.c	had it: tests/b2nd_slices.rs (17de75b)
 M5	18945ed3	2026-10-30	speed	Decompress large partial chunks of an SChunk slice in parallel		schunk.c	had it: masked chunks are unpacked by several threads
 M5	ebee5b12	2026-11-03	docs/build	Add the 3.4.2 release notes of the slice paths			skipped: documentation or build of C

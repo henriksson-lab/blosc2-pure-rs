@@ -72,6 +72,33 @@ impl ChunkPart {
     }
 }
 
+impl ChunkPart {
+    /// Like [`decompress_each_block`] with the mask that this was read with.
+    pub(crate) fn decompress_each_block<E: From<&'static str> + Send>(
+        &self,
+        sizes: (usize, usize),
+        dparams: &DParams,
+        use_block: impl Fn(usize, &[u8]) -> Result<(), E> + Sync,
+    ) -> Result<bool, E> {
+        let maskout = Some(&self.maskout[..]);
+        let Some(pool) = pool_for_each_block(&self.bytes, &self.header, sizes, maskout, dparams)
+        else {
+            return Ok(false);
+        };
+        decode_each_block(
+            &self.bytes,
+            &self.header,
+            &self.ends,
+            Some(&self.starts),
+            maskout,
+            dparams,
+            pool,
+            use_block,
+        )?;
+        Ok(true)
+    }
+}
+
 fn grown(bytes: &[u8], len: usize) -> Result<Vec<u8>, &'static str> {
     let mut data = Vec::new();
     data.try_reserve_exact(len)

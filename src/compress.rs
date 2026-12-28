@@ -8388,6 +8388,155 @@ fn has_single_blocks(chunk: &[u8], header: &ChunkHeader, maskout: &[bool]) -> bo
         && chunk_uses_only_builtin_codecs_and_filters(chunk)
 }
 
+/// Give each block of a chunk that is not set in `maskout` to `use_block`, together with its
+/// index, in the thread that decodes it. That is faster than a buffer for the whole chunk,
+/// because the block is still in the cache then.
+///
+/// Returns false, and does nothing, if one thread has to do all, since a buffer is as fast
+/// then, if the chunk is not divided like `nbytes` and `blocksize` say, and for chunks that
+/// need all of their blocks or user callbacks, or no decoding.
+/// After an error, some of the other blocks may have been used.
+pub(crate) fn decompress_each_block<E: From<&'static str> + Send>(
+    chunk: &[u8],
+    (nbytes, blocksize): (usize, usize),
+    maskout: Option<&[bool]>,
+    dparams: &DParams,
+    use_block: impl Fn(usize, &[u8]) -> Result<(), E> + Sync,
+) -> Result<bool, E> {
+    let header = normalize_header_for_regular_decompression(ChunkHeader::read(chunk)?);
+    let Some(pool) = pool_for_each_block(chunk, &header, (nbytes, blocksize), maskout, dparams)
+    else {
+        return Ok(false);
+    };
+    validate_header(&header, chunk.len())?;
+    let limits = validate_chunk_layout(chunk, &header)?.block_limits;
+    decode_each_block(
+        chunk, &header, &limits, None, maskout, dparams, pool, use_block,
+    )?;
+    Ok(true)
+}
+
+/// The threads for [`decompress_each_block`], or `None` if it is not for this chunk. Only the
+/// header is used from `chunk`.
+fn pool_for_each_block(
+    chunk: &[u8],
+    header: &ChunkHeader,
+    (nbytes, blocksize): (usize, usize),
+    maskout: Option<&[bool]>,
+    dparams: &DParams,
+) -> Option<(Arc<rayon::ThreadPool>, i16)> {
+    let is_possible = dparams.nthreads > 1
+        && dparams.postfilter.is_none()
+        && dparams.block_maskout.is_none()
+        && !header.vl_blocks()
+        && header.special_type() == BLOSC2_NO_SPECIAL
+        && !header.filters.contains(&BLOSC_DELTA)
+        && nbytes != 0
+        && header.nbytes as usize == nbytes
+        && header.blocksize as usize == blocksize
+        && blocksize >= TINY_BLOCKSIZE
+        && maskout.is_none_or(|maskout| maskout.len() == header.nblocks())
+        && chunk_uses_only_builtin_codecs_and_filters(chunk);
+    if !is_possible {
+        return None;
+    }
+    let jobs = maskout.map_or(header.nblocks(), |maskout| {
+        maskout.iter().filter(|&&masked| !masked).count()
+    });
+    thread_pool_for_jobs(dparams.nthreads, jobs)
+}
+
+/// [`decompress_each_block`] with the arguments of [`decode_blocks`].
+#[allow(clippy::too_many_arguments)]
+fn decode_each_block<E: From<&'static str> + Send>(
+    chunk: &[u8],
+    header: &ChunkHeader,
+    limits: &[usize],
+    starts: Option<&[usize]>,
+    maskout: Option<&[bool]>,
+    dparams: &DParams,
+    (pool, threads): (Arc<rayon::ThreadPool>, i16),
+    use_block: impl Fn(usize, &[u8]) -> Result<(), E> + Sync,
+) -> Result<(), E> {
+    let dparams = &*chunk_dparams(dparams, header);
+    let nbytes = header.nbytes as usize;
+    let blocksize = header.blocksize as usize;
+    let blocks: Vec<usize> = (0..header.nblocks())
+        .filter(|&block_idx| !block_is_masked(maskout, block_idx))
+        .collect();
+    let payload_start = embedded_payload_start(chunk, header)?;
+    let dict = match header.memcpyed() {
+        true => None,
+        false => embedded_codec_dictionary(chunk, header)?.map(codecs::CodecDict::new),
+    };
+
+    let next = AtomicUsize::new(0);
+    // Of the first bad block, as in `decompress_chunk_into_with_header`.
+    let first_err = std::sync::Mutex::new(None::<(usize, E)>);
+    let work = || {
+        let one_block = |block_idx: usize, block: &mut [u8], scratch: [&mut [u8]; 2]| {
+            let block_start = block_idx * blocksize;
+            let len = blocksize.min(nbytes - block_start);
+            if header.memcpyed() {
+                let start = starts.map_or(payload_start + block_start, |at| at[block_idx]);
+                let block = chunk.get(start..start + len);
+                return use_block(block_idx, block.ok_or("Chunk too small for memcpyed data")?);
+            }
+            let [scratch1, scratch2] = scratch;
+            decompress_block_into(
+                chunk,
+                block_idx,
+                block_start,
+                &mut block[..len],
+                blocksize,
+                len < blocksize,
+                header,
+                None,
+                dict,
+                dparams,
+                scratch1,
+                scratch2,
+                0,
+                limits[block_idx],
+            )?;
+            use_block(block_idx, &block[..len])
+        };
+        let run = |scratch1: &mut [u8], scratch2: &mut [u8]| -> Result<(), (usize, E)> {
+            let mut block = Vec::new();
+            while let Some(&block_idx) = blocks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if block.is_empty() && !header.memcpyed() {
+                    // As in `decompress_chunk_with_dparams`.
+                    let zeroed = !core_builtin_codec(header.compcode());
+                    block = decompression_output_buffer(blocksize, zeroed)
+                        .map_err(|err| (block_idx, err.into()))?;
+                }
+                one_block(block_idx, &mut block, [&mut *scratch1, &mut *scratch2])
+                    .map_err(|err| (block_idx, err))?;
+            }
+            Ok(())
+        };
+        if let Err(err) = with_decompress_scratch(blocksize, run) {
+            next.store(blocks.len(), Ordering::Relaxed);
+            let mut first = first_err.lock().unwrap();
+            if first
+                .as_ref()
+                .is_none_or(|(block_idx, _)| err.0 < *block_idx)
+            {
+                *first = Some(err);
+            }
+        }
+    };
+    pool.in_place_scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|_| work());
+        }
+    });
+    match first_err.into_inner().unwrap() {
+        Some((_, err)) => Err(err),
+        None => Ok(()),
+    }
+}
+
 /// Decode the blocks that are not set in `maskout`. `limits` has the ends of all blocks in
 /// `chunk`, and `starts` where they begin if it does not hold the others, see [`parts::ChunkPart`].
 fn decode_blocks(

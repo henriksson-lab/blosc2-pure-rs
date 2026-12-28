@@ -305,3 +305,120 @@ fn rows_of_every_length() {
         }
     }
 }
+
+#[test]
+fn bad_blocks_give_the_same_error_with_any_threads() {
+    let mut rng = Rng(21);
+    let (shape, size) = ([64, 96], 4);
+    for filter in [BLOSC_NOFILTER, BLOSC_SHUFFLE, BLOSC_DELTA] {
+        let meta = B2ndMeta::with_default_dtype(shape.to_vec(), vec![64, 96], vec![32, 32], size);
+        let mut cparams = CParams {
+            typesize: size as i32,
+            ..Default::default()
+        };
+        cparams.filters[5] = filter;
+        let data: Vec<u8> = (0..64 * 96 * size)
+            .map(|i| match rng.below(12) {
+                0 => rng.below(256) as u8,
+                _ => (i / 9) as u8,
+            })
+            .collect();
+        let array = B2ndArray::from_dense_buffer(meta.unwrap(), &data, cparams, DParams::default());
+        let array = array.unwrap();
+        let frame = array.to_contiguous_frame().unwrap();
+        let chunk = array.schunk.chunk(0).unwrap();
+        let chunk_at = frame.windows(chunk.len()).position(|part| chunk == *part);
+        let chunk_at = chunk_at.unwrap();
+        let (mut failed, mut read) = (0, 0);
+        for _ in 0..600 {
+            let mut bad = frame.clone();
+            for _ in 0..3 {
+                bad[chunk_at + rng.below(chunk.len())] = rng.below(256) as u8;
+            }
+            let Ok(mut array) = B2ndArray::from_contiguous_frame(&bad) else {
+                continue;
+            };
+            if array.meta.shape != shape || array.meta.blockshape != [32, 32] {
+                continue;
+            }
+            // The whole chunk, unpacked in the way that does not depend on the array.
+            let expected = array.schunk.decompress_chunk(0);
+            let (start, stop) = match rng.below(2) {
+                0 => (vec![0, 0], shape.to_vec()),
+                _ => random_slice(&shape, &mut rng),
+            };
+            let mut results = Vec::new();
+            for threads in [1, 4] {
+                array.schunk.dparams.nthreads = threads;
+                results.push(array.get_slice(&start, &stop));
+            }
+            assert_eq!(results[0], results[1]);
+            match (&results[0], expected) {
+                (Ok(items), Ok(chunk)) if chunk.len() == data.len() => {
+                    let block = |x: usize, y: usize| x / 32 * 3 + y / 32;
+                    let mut nth = 0;
+                    for x in start[0] as usize..stop[0] as usize {
+                        for y in start[1] as usize..stop[1] as usize {
+                            let from = (block(x, y) * 1024 + x % 32 * 32 + y % 32) * size;
+                            assert_eq!(items[nth * size..][..size], chunk[from..][..size]);
+                            nth += 1;
+                        }
+                    }
+                    read += 1;
+                }
+                (Err(err), Err(expected)) if len_of(&stop) == len_of(&shape) && start == [0, 0] => {
+                    assert_eq!(*err, expected);
+                    failed += 1;
+                }
+                _ => (),
+            }
+        }
+        assert!(failed > 5 && read > 50, "{failed} {read}");
+    }
+}
+
+#[test]
+fn threads_write_large_blocks_side_by_side() {
+    let mut rng = Rng(5);
+    let shape = [70, 90, 50];
+    for (codec, clevel, size) in [
+        (BLOSC_LZ4, 5, 1),
+        (BLOSC_ZSTD, 1, 4),
+        (BLOSC_BLOSCLZ, 5, 8),
+        // Chunks that are only copied.
+        (BLOSC_LZ4, 0, 4),
+    ] {
+        let meta =
+            B2ndMeta::with_default_dtype(shape.to_vec(), vec![40, 33, 50], vec![16, 11, 20], size);
+        let cparams = CParams {
+            typesize: size as i32,
+            compcode: codec,
+            clevel,
+            ..Default::default()
+        };
+        let data: Vec<u8> = (0..len_of(&shape) * size)
+            .map(|i| (i / 100) as u8 ^ (rng.below(20) == 0) as u8)
+            .collect();
+        let dparams = DParams {
+            nthreads: 4,
+            ..Default::default()
+        };
+        let array = B2ndArray::from_dense_buffer(meta.unwrap(), &data, cparams, dparams).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        array
+            .schunk
+            .write_contiguous_frame_path(dir.path().join("a"))
+            .unwrap();
+        let file = B2ndArray::open(dir.path().join("a")).unwrap();
+        for _ in 0..40 {
+            let (start, stop) = random_slice(&shape, &mut rng);
+            let extents: Vec<i64> = start.iter().zip(&stop).map(|(a, b)| b - a).collect();
+            let mut expected = vec![0; len_of(&extents) * size];
+            let slice = (&data[..], &shape[..], &start[..]);
+            copy_items(slice, (&mut expected, &extents, &[0; 3]), &extents, size);
+            assert!(array.get_slice(&start, &stop).unwrap() == expected);
+            assert!(file.get_slice(&start, &stop).unwrap() == expected);
+        }
+        assert!(array.to_dense_buffer().unwrap() == data);
+    }
+}

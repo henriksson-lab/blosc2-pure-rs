@@ -316,6 +316,30 @@ impl<'a> ChunkReader<'a> {
         self.decode_blocks(idx, chunk, maskout).map(Some)
     }
 
+    /// Give each block of a chunk of `sizes` (all bytes and one block) that `maskout` does not
+    /// set to `use_block`, see [`compress::decompress_each_block`]. If this returns false, use
+    /// [`Self::decode_blocks`].
+    pub(crate) fn decode_each_block(
+        &mut self,
+        idx: usize,
+        chunk: &StoredChunk<ChunkBytes>,
+        maskout: Option<&Vec<bool>>,
+        sizes: (usize, usize),
+        use_block: impl Fn(usize, &[u8]) -> Result<(), Error> + Sync,
+    ) -> Result<bool, Error> {
+        match chunk {
+            StoredChunk::Part(part) => {
+                self.prepare(idx, part.head());
+                part.decompress_each_block(sizes, &self.dparams, use_block)
+            }
+            StoredChunk::Whole(chunk) => {
+                self.prepare(idx, chunk);
+                let maskout = maskout.map(Vec::as_slice);
+                compress::decompress_each_block(chunk, sizes, maskout, &self.dparams, use_block)
+            }
+        }
+    }
+
     /// [`Fetcher::fetch_blocks`] and [`Self::decode_blocks`] in one.
     pub(crate) fn read_blocks(
         &mut self,
