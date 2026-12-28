@@ -565,6 +565,42 @@ impl ChunkSnapshot<'_> {
         Ok(out)
     }
 
+    /// Find the chunks that hold `items`. With `size`, all of them must have that size.
+    fn locate_items(
+        &self,
+        items: &SparseItems,
+        size: Option<usize>,
+    ) -> Result<Vec<SparseChunk>, &'static str> {
+        let nbytes = |idx| Ok::<_, &'static str>(compress::chunk_sizes(self.chunk(idx)?)?.0);
+        if let Some(size) = size.filter(|&size| size > 0) {
+            let chunks = items.chunks_of_size(size);
+            for chunk in &chunks {
+                if nbytes(chunk.idx)? != size {
+                    return Err("Chunk uncompressed size mismatch");
+                }
+            }
+            return Ok(chunks);
+        }
+        if self.shared.is_none() {
+            if let Some(size) = self.schunk.regular_chunk_size() {
+                let mut chunks = items.chunks_of_size(size);
+                let mut is_regular = true;
+                for chunk in &mut chunks {
+                    if chunk.idx >= self.len() {
+                        return Err(INVALID_COORDINATE);
+                    }
+                    chunk.nbytes = nbytes(chunk.idx)?;
+                    // Direct edits may have changed the size.
+                    is_regular &= chunk.nbytes == size || chunk.idx + 1 == self.len();
+                }
+                if is_regular {
+                    return Ok(chunks);
+                }
+            }
+        }
+        items.chunks_of_sizes((0..self.len()).map(nbytes))
+    }
+
     fn dparams(&self, idx: usize) -> DParams {
         let mut dparams = self.schunk.dparams.clone();
         dparams.nchunk = idx as i64;
@@ -632,6 +668,22 @@ impl ChunkReader<'_> {
         result
     }
 
+    /// The items of one chunk, decompressing no other blocks than those that hold them.
+    fn read_items(
+        &mut self,
+        items: &SparseItems,
+        chunk: &SparseChunk,
+    ) -> Result<Vec<u8>, &'static str> {
+        let data = if self.dparams.block_maskout.is_some() {
+            // As in `read_part`.
+            self.read(chunk.idx)?.into()
+        } else {
+            let maskout = items.maskout(chunk, self.chunks.chunk(chunk.idx)?);
+            self.read_unmasked_blocks(chunk.idx, maskout)?
+        };
+        items.copy(chunk, &data)
+    }
+
     /// Read a chunk, except for the blocks set in `maskout`. All blocks are read if
     /// the chunk is divided in another way, since frames can hold such chunks.
     pub(crate) fn read_blocks(
@@ -641,6 +693,155 @@ impl ChunkReader<'_> {
     ) -> Result<ChunkBlocks, &'static str> {
         let maskout = usable_maskout(self.chunks.chunk(idx)?, maskout)?;
         self.read_unmasked_blocks(idx, maskout)
+    }
+}
+
+const INVALID_COORDINATE: &str = "Invalid item coordinate";
+
+/// Single items to read, in the order in which they are stored.
+struct SparseItems {
+    /// First byte of each item, and its place in the output.
+    items: Vec<(usize, usize)>,
+    typesize: usize,
+}
+
+/// A chunk with some of the [`SparseItems`].
+struct SparseChunk {
+    idx: usize,
+    /// Position of its first byte.
+    start: usize,
+    nbytes: usize,
+    /// Its part of [`SparseItems::items`].
+    items: std::ops::Range<usize>,
+}
+
+impl SparseItems {
+    fn new(coords: &[i64], typesize: i32) -> Result<Self, &'static str> {
+        let typesize = usize::try_from(typesize).unwrap_or(0);
+        if typesize == 0 {
+            return Err("Invalid typesize");
+        }
+        let mut items = Vec::new();
+        items
+            .try_reserve_exact(coords.len())
+            .map_err(|_| "Output allocation failed")?;
+        for (place, &coord) in coords.iter().enumerate() {
+            let start = usize::try_from(coord)
+                .ok()
+                .and_then(|coord| coord.checked_mul(typesize))
+                .filter(|start| start.checked_add(typesize).is_some())
+                .ok_or(INVALID_COORDINATE)?;
+            items.push((start, place));
+        }
+        items.sort_unstable();
+        Ok(Self { items, typesize })
+    }
+
+    /// The chunks with these items if every chunk has `size` bytes.
+    fn chunks_of_size(&self, size: usize) -> Vec<SparseChunk> {
+        let mut chunks = Vec::new();
+        let mut first = 0;
+        while let Some(&(pos, _)) = self.items.get(first) {
+            let idx = pos / size;
+            let rest = &self.items[first..];
+            let end = first + rest.partition_point(|&(pos, _)| pos / size == idx);
+            chunks.push(SparseChunk {
+                idx,
+                start: idx * size,
+                nbytes: size,
+                items: first..end,
+            });
+            first = end;
+        }
+        chunks
+    }
+
+    /// The chunks with these items if the chunks have the sizes `nbytes`.
+    fn chunks_of_sizes<E: From<&'static str>>(
+        &self,
+        nbytes: impl Iterator<Item = Result<usize, E>>,
+    ) -> Result<Vec<SparseChunk>, E> {
+        let mut chunks = Vec::new();
+        let (mut first, mut start) = (0, 0usize);
+        for (idx, nbytes) in nbytes.enumerate() {
+            if first == self.items.len() {
+                break;
+            }
+            let nbytes = nbytes?;
+            let chunk_end = start.checked_add(nbytes).ok_or("Slice offset overflow")?;
+            let rest = &self.items[first..];
+            let end = first + rest.partition_point(|&(pos, _)| pos < chunk_end);
+            if end > first {
+                chunks.push(SparseChunk {
+                    idx,
+                    start,
+                    nbytes,
+                    items: first..end,
+                });
+            }
+            (first, start) = (end, chunk_end);
+        }
+        if first < self.items.len() {
+            return Err(INVALID_COORDINATE.into());
+        }
+        Ok(chunks)
+    }
+
+    /// Where the items of a chunk are in it.
+    fn ranges<'a>(
+        &'a self,
+        chunk: &'a SparseChunk,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+        self.items[chunk.items.clone()].iter().map(|&(pos, _)| {
+            let start = pos - chunk.start;
+            start..start + self.typesize
+        })
+    }
+
+    /// Mask for the blocks without such items, see [`blocks_outside`].
+    fn maskout(&self, chunk: &SparseChunk, compressed: &[u8]) -> Option<Vec<bool>> {
+        // The first item also tells whether this chunk is worth a mask.
+        let mut maskout = blocks_outside(compressed, self.ranges(chunk).next()?)?;
+        let blocksize = compress::chunk_sizes(compressed).ok()?.2;
+        for range in self.ranges(chunk) {
+            let last = (range.end - 1) / blocksize;
+            // Items beyond the end are refused when they are copied.
+            if let Some(blocks) = maskout.get_mut(range.start / blocksize..=last) {
+                blocks.fill(false);
+            }
+        }
+        Some(maskout)
+    }
+
+    /// The items of a chunk one after another.
+    fn copy(&self, chunk: &SparseChunk, data: &ChunkBlocks) -> Result<Vec<u8>, &'static str> {
+        if data.len() != chunk.nbytes {
+            return Err("Chunk uncompressed size mismatch");
+        }
+        let mut out = output_with_capacity(chunk.items.len() * self.typesize)?;
+        for range in self.ranges(chunk) {
+            if range.end > chunk.nbytes {
+                return Err("Item is not in a single chunk");
+            }
+            out.extend_from_slice(data.get(range)?);
+        }
+        Ok(out)
+    }
+
+    /// Put the items of a chunk where they belong in the output.
+    fn place(&self, chunk: &SparseChunk, copied: &[u8], out: &mut [u8]) {
+        let items = &self.items[chunk.items.clone()];
+        for (&(_, place), item) in items.iter().zip(copied.chunks_exact(self.typesize)) {
+            out[place * self.typesize..][..self.typesize].copy_from_slice(item);
+        }
+    }
+
+    /// Size of all items in bytes.
+    fn nbytes(&self) -> Result<usize, &'static str> {
+        self.items
+            .len()
+            .checked_mul(self.typesize)
+            .ok_or("Output allocation failed")
     }
 }
 
@@ -1865,6 +2066,40 @@ impl LazySchunk {
             item_slice_to_byte_range(start, stop, self.cparams.typesize as usize)
                 .map_err(str::to_string)?;
         self.get_slice(byte_start, byte_len)
+    }
+
+    /// Read single items like [`Schunk::get_sparse_items`], loading only the chunks with them.
+    pub fn get_sparse_items(&self, coords: &[i64]) -> Result<Vec<u8>, String> {
+        let items = SparseItems::new(coords, self.cparams.typesize)?;
+        let (skipped, skipped_nbytes) =
+            self.chunk_before(items.items.first().map_or(0, |&(pos, _)| pos));
+        // The skipped chunks have no items, so they can count as a single one.
+        let sizes = (skipped..self.chunks.len()).map(|idx| {
+            let chunk_ref = self.chunks.get(idx).ok_or("Chunk index out of range")?;
+            if chunk_ref.unknown_size {
+                return Err(UNKNOWN_CHUNK_SIZE.to_string());
+            }
+            Ok(chunk_ref.nbytes)
+        });
+        let located = items.chunks_of_sizes(std::iter::once(Ok(skipped_nbytes)).chain(sizes))?;
+        let nbytes = items.nbytes()?;
+        let mut out = output_with_capacity(nbytes)?;
+        out.resize(nbytes, 0);
+        let mut dparams = self.lazy_dparams();
+        let is_masked = dparams.block_maskout.is_some();
+        for chunk in located {
+            let idx = (chunk.idx - 1 + skipped) as i64;
+            let compressed = self.read_chunk_bytes(idx)?;
+            self.set_lazy_dparams_for_chunk(&mut dparams, idx, &compressed);
+            let data = if is_masked {
+                compress::decompress_chunk_with_dparams(&compressed, &dparams)?.into()
+            } else {
+                dparams.block_maskout = items.maskout(&chunk, &compressed);
+                compress::decompress_unmasked_blocks(&compressed, &dparams)?
+            };
+            items.place(&chunk, &items.copy(&chunk, &data)?, &mut out);
+        }
+        Ok(out)
     }
 
     /// Return the chunk index range touched by a byte slice without loading chunk payloads.
@@ -4970,6 +5205,73 @@ impl Schunk {
         self.get_slice(byte_start, byte_len)
     }
 
+    /// Read single items, one after another in the order of `coords`. These count items of
+    /// `self.cparams.typesize` bytes; they can be unsorted, and repeated.
+    ///
+    /// Only the blocks with these items are decompressed.
+    pub fn get_sparse_items(&self, coords: &[i64]) -> Result<Vec<u8>, &'static str> {
+        let items = SparseItems::new(coords, self.cparams.typesize)?;
+        let chunks = self.chunk_snapshot(None)?;
+        let located = chunks.locate_items(&items, None)?;
+        let nbytes = items.nbytes()?;
+        let mut out = output_with_capacity(nbytes)?;
+        out.resize(nbytes, 0);
+        self.read_sparse(&items, &located, &chunks.reader(), &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Self::get_sparse_items`] of an array, for which all chunks must have `chunk_nbytes`.
+    pub(crate) fn sparse_items_of_array(
+        &self,
+        coords: &[i64],
+        chunk_nbytes: usize,
+        out: &mut [u8],
+    ) -> Result<(), &'static str> {
+        let items = SparseItems::new(coords, self.cparams.typesize)?;
+        let chunks = self.chunk_snapshot(None)?;
+        let located = chunks.locate_items(&items, Some(chunk_nbytes))?;
+        self.read_sparse(&items, &located, &chunks.unmasked_reader(), out)
+    }
+
+    /// Read `items` into `out`, which must have room for them.
+    fn read_sparse(
+        &self,
+        items: &SparseItems,
+        located: &[SparseChunk],
+        reader: &ChunkReader<'_>,
+        out: &mut [u8],
+    ) -> Result<(), &'static str> {
+        let out = out
+            .get_mut(..items.nbytes()?)
+            .ok_or("Sparse items destination too small")?;
+        let mut reader = reader.clone();
+        let pool = compress::thread_pool_for_jobs(self.dparams.nthreads, located.len());
+        let Some((pool, _)) = pool else {
+            for chunk in located {
+                items.place(chunk, &reader.read_items(items, chunk)?, out);
+            }
+            return Ok(());
+        };
+        reader.dparams.nthreads = 1;
+        // The copies are as large as the output, so hold only some of them.
+        let batch = (4 * pool.current_num_threads()).max(located.len() / 16);
+        for located in located.chunks(batch) {
+            let copied: Vec<Vec<u8>> = pool.install(|| {
+                located
+                    .par_iter()
+                    .map_init(
+                        || reader.clone(),
+                        |reader, chunk| reader.read_items(items, chunk),
+                    )
+                    .collect::<Result<_, _>>()
+            })?;
+            for (chunk, copied) in located.iter().zip(&copied) {
+                items.place(chunk, copied, out);
+            }
+        }
+        Ok(())
+    }
+
     /// Overwrite a byte slice spanning one or more chunks.
     ///
     /// The replacement length defines the slice length; chunk boundaries and
@@ -7548,6 +7850,36 @@ pub fn blosc2_schunk_get_slice_buffer(
             BLOSC2_ERROR_SUCCESS
         }
         Err("Slice range out of bounds" | "Slice range overflow") => BLOSC2_ERROR_FAILURE,
+        Err(err) => schunk_error_code(err),
+    }
+}
+
+/// C-name adapter for [`Schunk::get_sparse_items`]. Like C, it refuses chunks of
+/// different sizes, and blocks that do not hold whole items.
+pub fn blosc2_schunk_get_sparse_buffer(schunk: &Schunk, coords: &[i64], dest: &mut [u8]) -> i32 {
+    if coords.is_empty() {
+        return BLOSC2_ERROR_SUCCESS;
+    }
+    let typesize = usize::try_from(schunk.cparams.typesize).unwrap_or(0);
+    let is_whole = |nbytes: usize| nbytes > 0 && typesize > 0 && nbytes.is_multiple_of(typesize);
+    let blocksize = usize::try_from(schunk.cparams.blocksize).unwrap_or(0);
+    if schunk.variable_chunks
+        || schunk.vlblocks
+        || !is_whole(schunk.chunksize)
+        // 0 is an automatic size, which is made of whole items.
+        || (blocksize != 0 && !is_whole(blocksize))
+    {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    let result = SparseItems::new(coords, schunk.cparams.typesize).and_then(|items| {
+        let chunks = schunk.chunk_snapshot(None)?;
+        let located = chunks.locate_items(&items, None)?;
+        schunk.read_sparse(&items, &located, &chunks.reader(), dest)
+    });
+    match result {
+        Ok(()) => BLOSC2_ERROR_SUCCESS,
+        Err(INVALID_COORDINATE | "Item is not in a single chunk") => BLOSC2_ERROR_INVALID_PARAM,
+        Err("Sparse items destination too small") => BLOSC2_ERROR_WRITE_BUFFER,
         Err(err) => schunk_error_code(err),
     }
 }

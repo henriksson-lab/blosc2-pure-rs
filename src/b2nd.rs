@@ -1587,6 +1587,31 @@ pub fn b2nd_set_slice_cbuffer_c(
     b2nd_set_slice_cbuffer(data, buffershape, start, stop, array)
 }
 
+/// C-style adapter for [`B2ndArray::select_sparse`] with an explicit destination size,
+/// which can be larger than needed. Like C, it refuses arrays without dimensions.
+pub fn b2nd_get_sparse_cbuffer(
+    array: &B2ndArray,
+    coords: &[i64],
+    dest: &mut [u8],
+    buffersize: i64,
+) -> i32 {
+    if coords.is_empty() {
+        return BLOSC2_ERROR_SUCCESS;
+    }
+    let needed = b2nd_cparams_typesize(&array.schunk.cparams)
+        .ok()
+        .and_then(|typesize| coords.len().checked_mul(typesize));
+    match (b2nd_checked_dest_len(dest.len(), buffersize), needed) {
+        (Err(code), _) => return code,
+        (Ok(buffersize), Some(needed)) if needed <= buffersize && array.meta.ndim() > 0 => {}
+        _ => return BLOSC2_ERROR_INVALID_PARAM,
+    }
+    match array.select_sparse_into(coords, dest) {
+        Ok(()) => BLOSC2_ERROR_SUCCESS,
+        Err(err) => b2nd_selection_error_code(err),
+    }
+}
+
 /// C-name alias for [`B2ndArray::select_orthogonal`].
 pub fn b2nd_get_orthogonal_selection(
     array: &B2ndArray,
@@ -3616,6 +3641,75 @@ impl B2ndArray {
                 .chunks_with_slice(&array.meta, &fill, |linear_chunk| reader.read(linear_chunk))?;
             array.schunk.replace_chunks(updates)
         })
+    }
+
+    /// Read single items, one after another in the order of `coords`. These are positions
+    /// in the row-major array; they can be unsorted, and repeated.
+    pub fn select_sparse(&self, coords: &[i64]) -> Result<Vec<u8>, &'static str> {
+        let nbytes = coords
+            .len()
+            .checked_mul(b2nd_cparams_typesize(&self.schunk.cparams)?)
+            .ok_or("B2ND selection too large")?;
+        let mut out = zeroed_buffer(nbytes)?;
+        self.select_sparse_into(coords, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Self::select_sparse`] into `out`, which must have room for the items.
+    fn select_sparse_into(&self, coords: &[i64], out: &mut [u8]) -> Result<(), &'static str> {
+        if coords.is_empty() {
+            return Ok(());
+        }
+        let nitems = self.meta.nitems()?;
+        let is_valid = |&coord: &i64| usize::try_from(coord).is_ok_and(|coord| coord < nitems);
+        if !coords.iter().all(is_valid) {
+            return Err("B2ND item coordinate out of bounds");
+        }
+        self.preflight_chunk_count()?;
+        let typesize = b2nd_cparams_typesize(&self.schunk.cparams)?;
+        let layout = B2ndLayout::new(&self.meta, typesize)?;
+        let chunk_nbytes = self.checked_chunk_nbytes()?;
+        // For every axis: its length, that of a chunk and of a block, and how far apart
+        // two neighbours in the grid of chunks, that of blocks, and in a block are stored.
+        let chunk_grid = chunk_grid(&self.meta)?;
+        let mut axes = Vec::with_capacity(self.meta.ndim());
+        let mut item_stride = 1usize;
+        let mut block_stride = layout.block_nitems;
+        let mut chunk_stride = chunk_nbytes / typesize;
+        for dim in (0..self.meta.ndim()).rev() {
+            let block = self.meta.blockshape[dim] as usize;
+            axes.push((
+                self.meta.shape[dim] as usize,
+                self.meta.chunkshape[dim] as usize,
+                block,
+                [chunk_stride, block_stride, item_stride],
+            ));
+            item_stride *= block;
+            block_stride *= layout.blocks_in_chunk[dim];
+            // There are as many chunks, so this only is too large if there are not enough.
+            chunk_stride = chunk_stride
+                .checked_mul(chunk_grid[dim])
+                .filter(|&stride| i64::try_from(stride).is_ok())
+                .ok_or("B2ND chunk index overflow")?;
+        }
+        let stored: Vec<i64> = coords
+            .iter()
+            .map(|&coord| {
+                let mut rest = coord as usize;
+                let mut stored = 0;
+                for &(shape, chunk, block, [chunk_stride, block_stride, item_stride]) in &axes {
+                    let index = rest % shape;
+                    rest /= shape;
+                    let local = index % chunk;
+                    stored += index / chunk * chunk_stride
+                        + local / block * block_stride
+                        + local % block * item_stride;
+                }
+                stored as i64
+            })
+            .collect();
+        self.schunk
+            .sparse_items_of_array(&stored, chunk_nbytes, out)
     }
 
     /// Return a dense row-major buffer for an orthogonal selection.
