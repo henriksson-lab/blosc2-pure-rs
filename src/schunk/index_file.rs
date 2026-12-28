@@ -71,6 +71,11 @@ impl IndexFile {
         }
     }
 
+    /// Where the frame starts in the file.
+    pub(super) fn start(&self) -> u64 {
+        self.start
+    }
+
     fn hash(header: &[u8], rest: &[u8]) -> u64 {
         XXH64(rest, XXH64(header, 0))
     }

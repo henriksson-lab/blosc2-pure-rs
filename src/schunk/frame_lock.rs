@@ -403,6 +403,42 @@ pub(crate) fn sidecar_path(frame: &Path, is_sparse: bool) -> PathBuf {
     }
 }
 
+/// Keep others from changing the sparse frame in `dir`, if they use locks, without waiting:
+/// `None` if somebody is changing it. For threads that may have the exclusive lock already.
+pub(in crate::schunk) fn try_to_keep_writers_out(dir: &Path) -> Option<impl Drop> {
+    struct Guard(Option<File>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(file) = &self.0 {
+                let _ = file.unlock();
+            }
+        }
+    }
+    let file = match File::open(dir.join(SUFFIX)) {
+        // Nobody has used locks here.
+        Err(err) if err.kind() == ErrorKind::NotFound => return Some(Guard(None)),
+        file => file.ok()?,
+    };
+    let is_own = {
+        let id = super::locks::inode_of(&file.metadata().ok()?);
+        let thread = std::thread::current().id();
+        let is_own = |held: &Held| {
+            let is_here = held.process == process_id() && held.thread == thread;
+            cfg!(unix) && held.is_exclusive && is_here && held.file == id
+        };
+        lock(&HELD).iter().any(is_own)
+    };
+    if is_own {
+        return Some(Guard(None));
+    }
+    match file.try_lock_shared() {
+        Ok(()) => Some(Guard(Some(file))),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        // Where there are no locks, others have none either.
+        Err(std::fs::TryLockError::Error(_)) => Some(Guard(None)),
+    }
+}
+
 /// Give the new directory of a sparse frame the same lock file as the one that it is going to
 /// replace, as others may be waiting for that one. The caller has the exclusive lock, and
 /// calls this before the new directory gets its name. The old directory keeps its link.

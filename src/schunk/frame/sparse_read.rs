@@ -147,6 +147,14 @@ pub(super) fn read_sframe_at<T, U>(
     Err(Error::Changed("Sparse frame keeps being replaced"))
 }
 
+/// The IDs of the chunk files that the present index has, in order. This takes no lock.
+pub(super) fn sframe_ids_at(path: &Path, offset: u64) -> Result<Vec<u64>, Error> {
+    let (bytes, header_size, _) = read_sframe_index_at(path, offset)?;
+    let (mut ids, _) = parse_sframe_offsets(&bytes, header_size)?;
+    ids.sort_unstable();
+    Ok(ids)
+}
+
 /// Bytes of the index of a sparse frame, the size of its header, and its file.
 fn read_sframe_index_at(
     path: &Path,

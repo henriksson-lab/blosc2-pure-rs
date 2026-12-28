@@ -35,6 +35,21 @@ struct DirState {
     /// Chunks of older versions, after this process has put another directory in place.
     /// `None` as long as it has not.
     saved: Option<HashMap<u64, ChunkBytes>>,
+    /// Files that could not be removed because somebody else was changing the frame. The next
+    /// one that removes files tries again.
+    waiting: Vec<OldFile>,
+}
+
+/// The chunk file of an older version.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OldFile {
+    id: u64,
+    file: FileIdentity,
+    /// The last version that has it.
+    version: u64,
+    /// The one that made the change. After a fork, both have this, and only this one may
+    /// remove files.
+    process: u32,
 }
 
 /// The directories in use, by [`frame_key`].
@@ -106,11 +121,25 @@ impl SparseDir {
         std::fs::metadata(path).is_ok_and(|now| frame_key(&now, path) == self.key && self.is(&now))
     }
 
-    /// Remove chunk files, but never those of another directory that has the name now.
-    fn remove(&self, path: &Path, ids: &[u64]) {
-        if ids.is_empty() || lock_recovering(&self.state).saved.is_some() {
+    /// Remove chunk files, but never those of another directory that has the name now. C gives
+    /// the largest ID to a new chunk again when it was removed, so the present index must not
+    /// have the ID, and the file must still be the old one: C writes it before the index.
+    /// Files that stay do not matter otherwise.
+    fn remove(&self, path: &Path, mut files: Vec<OldFile>) {
+        let process = std::process::id();
+        files.retain(|file| file.process == process);
+        if files.is_empty() {
             return;
         }
+        let (index, after_others) = {
+            let mut state = lock_recovering(&self.state);
+            if state.saved.is_some() {
+                return;
+            }
+            let waiting = std::mem::take(&mut state.waiting);
+            files.extend(waiting.into_iter().filter(|file| file.process == process));
+            (state.index, state.after_others)
+        };
         #[cfg(target_os = "linux")]
         let own = self.open.as_ref().map(|dir| {
             use std::os::fd::AsRawFd;
@@ -122,13 +151,35 @@ impl SparseDir {
         });
         #[cfg(not(target_os = "linux"))]
         let own: Option<PathBuf> = None;
-        for &id in ids {
+        if own.is_none() && !self.is_at(path) {
+            return;
+        }
+        let dir = own.as_deref().unwrap_or(path);
+        // Waiting here could be forever, as the caller can have any other lock.
+        let guard = super::super::frame_lock::try_to_keep_writers_out(dir);
+        let used = guard.as_ref().and_then(|_| {
+            let index_path = dir.join("chunks.b2frame");
+            let index = index?;
+            // This crate uses no ID again.
+            let is_ours = files.iter().all(|file| file.version >= after_others);
+            match is_ours && index.is_at(&index_path) {
+                true => Some(Vec::new()),
+                false => sframe_ids_at(dir, index.start()).ok(),
+            }
+        });
+        let Some(used) = used else {
+            lock_recovering(&self.state).waiting.extend(files);
+            return;
+        };
+        for old in files {
             if own.is_none() && !self.is_at(path) {
                 return;
             }
-            // Files that stay do not matter.
-            if let Ok(file) = sframe_chunk_path_for_id(own.as_deref().unwrap_or(path), id) {
-                let _ = std::fs::remove_file(file);
+            let Ok(path) = sframe_chunk_path_for_id(dir, old.id) else {
+                continue;
+            };
+            if used.binary_search(&old.id).is_err() && old.file.is_at(&path) {
+                let _ = std::fs::remove_file(path);
                 after_sframe_step("removed");
             }
         }
@@ -150,20 +201,13 @@ pub(super) struct Pin {
 
 #[derive(Debug)]
 struct Next {
-    /// The one that made the change. After a fork, both have this, and only this one may
-    /// remove files.
-    process: u32,
-    removed: Vec<u64>,
+    removed: Vec<OldFile>,
     pin: Arc<Pin>,
 }
 
 impl Next {
-    fn new(removed: Vec<u64>, pin: Arc<Pin>) -> Option<Self> {
-        Some(Self {
-            process: std::process::id(),
-            removed,
-            pin,
-        })
+    fn new(removed: Vec<OldFile>, pin: Arc<Pin>) -> Option<Self> {
+        Some(Self { removed, pin })
     }
 }
 
@@ -176,9 +220,7 @@ impl Drop for Pin {
         // There can be very many, so this must not call itself for the next one.
         let mut next = take(self);
         while let Some(change) = next {
-            if change.process == std::process::id() {
-                self.dir.remove(&self.path, &change.removed);
-            }
+            self.dir.remove(&self.path, change.removed);
             next = Arc::into_inner(change.pin).and_then(|mut pin| take(&mut pin));
         }
     }
@@ -220,7 +262,7 @@ impl Pin {
     }
 
     /// For the version after this one.
-    fn next(&self, removed: Vec<u64>, index: IndexFile) -> Arc<Self> {
+    fn next(&self, removed: Vec<OldFile>, index: IndexFile) -> Arc<Self> {
         // Dropping it can take the lock.
         let latest;
         let mut state = lock_recovering(&self.dir.state);
@@ -440,7 +482,7 @@ impl SparseFrame {
         &self,
         stored: StoredFrame,
         trailer: usize,
-        removed: Vec<u64>,
+        removed: Vec<OldFile>,
         file: FileIdentity,
     ) -> Self {
         let index = IndexFile::new(file, self.offset, &stored.header, &stored.tail, trailer);
@@ -456,6 +498,20 @@ impl SparseFrame {
             pin: self.pin.next(removed, index),
             seq: AtomicU64::new(NO_SEQ),
         }
+    }
+
+    /// The chunk files with these IDs, before a change of this version that does not need them.
+    pub(super) fn old_files(&self, ids: Vec<u64>) -> Vec<OldFile> {
+        let old_file = |id| {
+            let path = sframe_chunk_path_for_id(&self.path, id).ok()?;
+            Some(OldFile {
+                id,
+                file: FileIdentity::of(&std::fs::symlink_metadata(path).ok()?)?,
+                version: self.pin.version,
+                process: std::process::id(),
+            })
+        };
+        ids.into_iter().filter_map(old_file).collect()
     }
 
     /// Whether the frame at `path` still is this version, while `guard` keeps others from
@@ -711,5 +767,84 @@ mod tests {
         for id in (3..COUNT).step_by(3) {
             assert!(saved.contains_key(&u64::from(id)), "chunk {id} is lost");
         }
+    }
+
+    fn frame_with(first: u8, path: &Path) {
+        let mut schunk = Schunk::new(CParams::default(), DParams::default());
+        for chunk in first..first + 5 {
+            schunk.append_buffer(&[chunk; 100].map(|b| b ^ 7)).unwrap();
+        }
+        schunk.write_sparse_frame_dir(path).unwrap();
+    }
+
+    /// C gives a new chunk the ID of the last one that was removed, and writes its file before
+    /// the index.
+    #[test]
+    fn old_chunk_files_are_not_removed_if_c_uses_the_id_again() {
+        for (step, locking) in [(0, false), (1, false), (1, true), (2, false), (3, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, other) = (dir.path().join("frame"), dir.path().join("other"));
+            frame_with(0, &path);
+            frame_with(10, &other);
+            let index = |path: &Path| path.join("chunks.b2frame");
+            let old_index = std::fs::read(index(&path)).unwrap();
+            let mut schunk = Schunk::open_with(&path, 0, StdioParams { locking }).unwrap();
+            let old = schunk.clone();
+            schunk.update_buffer(4, &[1; 100]).unwrap();
+            let file = sframe_chunk_path(&path, 4);
+            assert!(file.exists());
+            let copy = |from: PathBuf, to: PathBuf| {
+                std::fs::write(to, std::fs::read(from).unwrap()).unwrap();
+            };
+            let new = sframe_chunk_path(&other, 4);
+            match step {
+                // Nobody did anything.
+                0 => {
+                    drop(old);
+                    assert!(!file.exists());
+                }
+                1 => {
+                    copy(new, file.clone());
+                    copy(index(&other), index(&path));
+                    drop(old);
+                    assert!(file.exists());
+                }
+                // The index comes later.
+                2 => {
+                    std::fs::remove_file(&file).unwrap();
+                    copy(new, file.clone());
+                    drop(old);
+                    assert!(file.exists());
+                }
+                // The old file is used again.
+                _ => {
+                    std::fs::write(index(&path), &old_index).unwrap();
+                    drop(old);
+                    assert!(file.exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn old_chunk_files_wait_while_somebody_else_has_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        frame_with(0, &path);
+        let locking = StdioParams { locking: true };
+        let mut schunk = Schunk::open_with(&path, 0, locking).unwrap();
+        let old = schunk.clone();
+        schunk.update_buffer(4, &[1; 100]).unwrap();
+        let file = sframe_chunk_path(&path, 4);
+        let other = FrameLock::new(&path, true).unwrap();
+        std::thread::scope(|scope| {
+            let guard = scope.spawn(|| other.exclusive().unwrap()).join().unwrap();
+            drop(old);
+            assert!(file.exists());
+            drop(guard);
+        });
+        schunk.update_buffer(3, &[1; 100]).unwrap();
+        assert!(!file.exists());
+        assert!(!sframe_chunk_path(&path, 3).exists());
     }
 }

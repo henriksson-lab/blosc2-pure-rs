@@ -320,6 +320,7 @@ fn publish_sframe_change(
         return Err(StoreError::Changed);
     }
 
+    let removed = old.old_files(removed);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
