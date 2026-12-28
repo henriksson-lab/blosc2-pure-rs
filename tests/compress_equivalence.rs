@@ -3942,6 +3942,48 @@ impl Rng {
     }
 }
 
+/// The dictionary is the start of the samples since 3.5.0. Before, its own size was written
+/// over four bytes of it, by an overlapping copy.
+#[test]
+fn test_lz4_dictionaries_match_c() {
+    let _b = init_blosc2();
+    if !c_version_is_at_least(3, 5, 0) {
+        return;
+    }
+    let mut state = 1u32;
+    let data: Vec<u8> = (0..300_000u32)
+        .map(|i| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (i / 700) as u8 ^ u8::from(state >> 27 == 0)
+        })
+        .collect();
+    let mut compared = 0;
+    for compcode in [BLOSC_LZ4, BLOSC_LZ4HC] {
+        for (typesize, blocksize) in [(1, 4096), (4, 32768), (8, 65536), (4, 300_000)] {
+            for filter in [0, BLOSC_SHUFFLE, BLOSC_BITSHUFFLE] {
+                for splitmode in [BLOSC_NEVER_SPLIT, BLOSC_ALWAYS_SPLIT] {
+                    let cparams = CParams {
+                        compcode,
+                        typesize,
+                        blocksize,
+                        splitmode,
+                        filters: [0, 0, 0, 0, 0, filter],
+                        use_dict: true,
+                        ..Default::default()
+                    };
+                    let chunk = compress(&data, &cparams).unwrap();
+                    assert!(decompress(&chunk).unwrap() == data);
+                    let c_chunk = c_compress_like_schunk(&data, &cparams);
+                    let dict = regular_embedded_dict(&chunk);
+                    assert!(dict == regular_embedded_dict(&c_chunk), "{cparams:?}");
+                    compared += usize::from(dict.is_some());
+                }
+            }
+        }
+    }
+    assert!(compared > 40, "{compared}");
+}
+
 fn c_version_is_at_least(major: u32, minor: u32, release: u32) -> bool {
     let version = (
         ffi::BLOSC2_VERSION_MAJOR,

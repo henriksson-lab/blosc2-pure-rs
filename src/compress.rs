@@ -4314,7 +4314,6 @@ fn build_lz4_dictionary(
     samples_buffer: &[u8],
     nbytes: usize,
     dict_target: usize,
-    block_table_len: usize,
 ) -> Option<Vec<u8>> {
     let dict_maxsize = BLOSC2_MAXDICTSIZE.min(nbytes / 20);
     let dict_target = dict_target.min(dict_maxsize);
@@ -4322,18 +4321,7 @@ fn build_lz4_dictionary(
         return None;
     }
 
-    let mut dict = samples_buffer[..dict_target].to_vec();
-    // C-Blosc2 copies LZ4 samples from the training-pass output buffer into the
-    // final dictionary slot after writing the 4-byte dict-size field at
-    // dest + header + nblocks * sizeof(int32_t).  That field aliases the sample
-    // source, so the embedded LZ4 dictionary contains these bytes too.
-    let size_bytes = (dict.len() as i32).to_le_bytes();
-    for (idx, byte) in size_bytes.iter().enumerate() {
-        if let Some(slot) = dict.get_mut(block_table_len + idx) {
-            *slot = *byte;
-        }
-    }
-    Some(dict)
+    Some(samples_buffer[..dict_target].to_vec())
 }
 
 /// Dispatch to the dictionary builder appropriate for `compcode`. Returns `None` for codecs without dictionary support.
@@ -4342,13 +4330,10 @@ fn build_codec_dictionary(
     nbytes: usize,
     compcode: u8,
     lz4_dict_target: usize,
-    block_table_len: usize,
     zstd_sample_sizes: &[usize],
 ) -> Option<Vec<u8>> {
     match compcode {
-        BLOSC_LZ4 | BLOSC_LZ4HC => {
-            build_lz4_dictionary(samples_buffer, nbytes, lz4_dict_target, block_table_len)
-        }
+        BLOSC_LZ4 | BLOSC_LZ4HC => build_lz4_dictionary(samples_buffer, nbytes, lz4_dict_target),
         BLOSC_ZSTD => train_zstd_dictionary(samples_buffer, nbytes, zstd_sample_sizes),
         _ => None,
     }
@@ -4635,7 +4620,6 @@ fn compress_chunk_impl(
             nbytes as usize,
             cparams.compcode,
             training_buffer_len,
-            bstarts_len,
             &zstd_sample_sizes,
         ) {
             let memcpy_fallback = || {
@@ -5354,7 +5338,6 @@ fn compress_vl_blocks_with_output_limit(
             total_nbytes,
             cparams.compcode,
             total_nbytes,
-            bstarts_len,
             &zstd_sample_sizes,
         )
     });
