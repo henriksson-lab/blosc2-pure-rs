@@ -129,6 +129,10 @@ name = "unit_ffi"
 required-features = ["_ffi"]
 
 [[test]]
+name = "blosclz_byte_equal"
+required-features = ["_ffi"]
+
+[[test]]
 name = "lz4_byte_equal"
 required-features = ["_ffi"]
 
