@@ -353,9 +353,9 @@ pub fn blosc2_get_version_string() -> &'static str {
 pub fn blosc2_get_complib_info(compname: &str) -> Option<(u8, &'static str, &'static str)> {
     let (code, name, version) = match compname {
         "blosclz" => (BLOSC_BLOSCLZ_FORMAT, "BloscLZ", "2.7.2"),
-        "lz4" | "lz4hc" => (BLOSC_LZ4_FORMAT, "LZ4", "1.10.0"),
+        "lz4" | "lz4hc" => (BLOSC_LZ4_FORMAT, "LZ4", "1.11.1"),
         "zlib" => (BLOSC_ZLIB_FORMAT, "Zlib", "2.0.7"),
-        "zstd" => (BLOSC_ZSTD_FORMAT, "Zstd", "1.5.7"),
+        "zstd" => (BLOSC_ZSTD_FORMAT, "Zstd", "1.6.0"),
         "blizz" => (
             BLOSC_BLIZZ_FORMAT,
             BLOSC_BLIZZ_LIBNAME,
@@ -10499,7 +10499,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             blosc2_get_complib_info("lz4hc"),
-            Some((BLOSC_LZ4_FORMAT, "LZ4", "1.10.0"))
+            Some((BLOSC_LZ4_FORMAT, "LZ4", "1.11.1"))
         );
         assert_eq!(
             blosc2_get_complib_info("blosclz"),
@@ -10511,7 +10511,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             blosc2_get_complib_info("zstd"),
-            Some((BLOSC_ZSTD_FORMAT, "Zstd", "1.5.7"))
+            Some((BLOSC_ZSTD_FORMAT, "Zstd", "1.6.0"))
         );
         assert_eq!(blosc2_get_complib_info("LZ4"), None);
         assert_eq!(blosc2_compname_to_compcode_c("lz4"), BLOSC_LZ4 as i32);
