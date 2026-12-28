@@ -284,7 +284,7 @@ fn encode_vlmeta_name(out: &mut Vec<u8>, name: &str) {
 
 #[derive(Debug)]
 pub(in crate::schunk) struct ParsedVlMetalayers {
-    pub(super) layers: Vec<Metalayer>,
+    pub(in crate::schunk) layers: Vec<Metalayer>,
     pub(super) encoded: Vec<Option<EncodedVlMetalayer>>,
 }
 
@@ -500,6 +500,14 @@ pub(in crate::schunk) fn parse_vlmetalayers(
     if trailer.len() < 35 {
         return Err("Invalid frame: truncated trailer".into());
     }
+    // Like C, find the trailer from its end. Other data may come before it, such as the list
+    // of free space of [`crate::schunk::frame_file`].
+    let len_at = trailer.len() - 22;
+    let declared = u32::from_be_bytes(trailer[len_at..len_at + 4].try_into().unwrap()) as usize;
+    let trailer = match declared {
+        35.. if declared < trailer.len() => &trailer[trailer.len() - declared..],
+        _ => trailer,
+    };
     let mut pos = 0usize;
     if trailer.get(pos) != Some(&0x94) {
         return Err("Invalid frame: expected trailer array".into());
