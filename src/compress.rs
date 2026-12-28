@@ -5632,11 +5632,13 @@ fn decompress_block_into(
     let filters_are_noop =
         filters_effectively_noop(&header.filters, &header.filters_meta, typesize);
     let single_shuffle = single_shuffle_filter(&header.filters, &header.filters_meta, typesize);
-    if !filters_are_noop && (scratch1.len() < bsize || scratch2.len() < bsize) {
+    // A postfilter gets a `dest` that is as the caller left it.
+    let decode_to_dest = filters_are_noop && dparams.postfilter.is_none();
+    if !decode_to_dest && (scratch1.len() < bsize || scratch2.len() < bsize) {
         return Err("Scratch buffer too small");
     }
 
-    let filtered = if filters_are_noop {
+    let filtered = if decode_to_dest {
         &mut dest[..bsize]
     } else {
         &mut scratch1[..bsize]
@@ -5682,7 +5684,7 @@ fn decompress_block_into(
                 return Err("Chunk truncated reading compressed block");
             }
             let cdata = &chunk[src_pos..block_end];
-            if !filters_are_noop && !supported_core_or_static_codec(compcode) {
+            if !decode_to_dest && !supported_core_or_static_codec(compcode) {
                 // A registered codec may claim more bytes than it wrote; do not give it
                 // what an earlier chunk left in the scratch buffer.
                 filtered[dest_start..dest_start + neblock].fill(0);
@@ -5731,12 +5733,18 @@ fn decompress_block_into(
         return Err("Invalid block stream length");
     }
 
-    if filters_are_noop {
-        if dparams.postfilter.is_some() {
-            let input = dest.to_vec();
-            apply_postfilter(dparams, &input, dest, block_start, block_idx, tid)?;
-        }
+    if decode_to_dest {
         return Ok(());
+    }
+    if filters_are_noop {
+        return apply_postfilter(
+            dparams,
+            &scratch1[..bsize],
+            dest,
+            block_start,
+            block_idx,
+            tid,
+        );
     }
 
     let schunk_typesize = schunk_filter_typesize(dparams.schunk, dparams.typesize);
@@ -5754,10 +5762,12 @@ fn decompress_block_into(
     }
 
     if let Some(shuffle_typesize) = single_shuffle {
-        filters::unshuffle(shuffle_typesize, &scratch1[..bsize], dest);
         if dparams.postfilter.is_some() {
-            let input = dest.to_vec();
-            apply_postfilter(dparams, &input, dest, block_start, block_idx, tid)?;
+            filters::unshuffle(shuffle_typesize, &scratch1[..bsize], &mut scratch2[..bsize]);
+            let input = &scratch2[..bsize];
+            apply_postfilter(dparams, input, dest, block_start, block_idx, tid)?;
+        } else {
+            filters::unshuffle(shuffle_typesize, &scratch1[..bsize], dest);
         }
         return Ok(());
     }
@@ -8234,11 +8244,12 @@ fn decompress_chunk_into_with_header(
     }
 
     let dict = embedded_codec_dictionary(chunk, header)?.map(codecs::CodecDict::new);
-    let filters_are_noop = filters_effectively_noop(
-        &header.filters,
-        &header.filters_meta,
-        header.typesize as usize,
-    );
+    let decode_to_dest = dparams.postfilter.is_none()
+        && filters_effectively_noop(
+            &header.filters,
+            &header.filters_meta,
+            header.typesize as usize,
+        );
 
     // Check if delta filter is used (needs sequential block 0 first)
     let has_delta = header.filters.contains(&BLOSC_DELTA);
@@ -8439,7 +8450,7 @@ fn decompress_chunk_into_with_header(
                             }
                             Ok(())
                         };
-                    let result = if filters_are_noop {
+                    let result = if decode_to_dest {
                         let mut scratch1 = [];
                         let mut scratch2 = [];
                         run(&mut scratch1, &mut scratch2)
@@ -8493,7 +8504,7 @@ fn decompress_chunk_into_with_header(
             }
             Ok(())
         };
-        if filters_are_noop {
+        if decode_to_dest {
             let mut scratch1 = [];
             let mut scratch2 = [];
             run(&mut scratch1, &mut scratch2)?;
