@@ -188,7 +188,7 @@ impl ArrayFile {
         }
         let mut neighbour = Schunk::new(cparams(), DParams::default());
         neighbour.append_buffer(&data()[..4000]).unwrap();
-        let neighbour = neighbour.to_contiguous_frame();
+        let neighbour = neighbour.to_contiguous_frame().unwrap();
         std::fs::write(&path, &neighbour).unwrap();
         source.save_append(&path).unwrap();
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
@@ -611,7 +611,8 @@ fn failing_write_leaves_the_file_and_other_writes_alone() {
     }
 }
 
-/// Whoever writes last wins, but nothing else in the file may suffer.
+/// Nothing else in the file may suffer. In a sparse frame whoever writes last wins, and a
+/// contiguous one gets all changes.
 #[test]
 fn arrays_opened_separately_from_one_file_keep_foreign_data() {
     let dir = tempfile::tempdir().unwrap();
@@ -633,6 +634,11 @@ fn arrays_opened_separately_from_one_file_keep_foreign_data() {
             });
             let stored = chunks_of(&file.open());
             assert!(arrays.iter().any(|array| chunks_of(array) == stored));
+            if !file.path.is_dir() {
+                for (writer, chunk) in stored.iter().take(arrays.len()).enumerate() {
+                    assert!(*chunk == chunk_data(round + writer + 3));
+                }
+            }
             file.assert_foreign_data_kept();
         }
     }
@@ -709,7 +715,7 @@ fn views_are_outdated_once_the_array_changes_its_chunk_layout() {
         assert_eq!(array.to_dense_buffer(), after);
         // What a view was based on can still be saved or cloned.
         assert_eq!(view.clone().to_dense_buffer().unwrap(), values);
-        let frame = view.to_contiguous_frame();
+        let frame = view.to_contiguous_frame().unwrap();
         let saved = B2ndArray::from_contiguous_frame(&frame).unwrap();
         assert_eq!(saved.to_dense_buffer().unwrap(), values);
         // New views are fine.
@@ -861,4 +867,65 @@ fn time_to_read_or_write_an_array_is_linear_in_its_size() {
         "read view",
         time(&mut || assert!(view.to_dense_buffer().unwrap() == data)),
     );
+}
+
+/// An array follows what another handle of its file does, also to its shape.
+#[test]
+fn arrays_follow_a_shape_changed_by_another_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("array");
+    let meta = || B2ndMeta::new(vec![8], vec![4], vec![2], "|u1", 0).unwrap();
+    let new = |meta, data: &[u8]| {
+        let cparams = CParams {
+            typesize: 1,
+            ..Default::default()
+        };
+        B2ndArray::from_dense_buffer(meta, data, cparams, DParams::default()).unwrap()
+    };
+    let offset = new(meta(), &[1; 8]).save_append(&path).unwrap();
+    let mut one = B2ndArray::open_frame_at(&path, offset).unwrap();
+    let mut two = B2ndArray::open_frame_at(&path, offset).unwrap();
+    let mut view = two.expand_dims_view(&[true, false]).unwrap();
+    one.append(0, &[4], &[2; 4]).unwrap();
+
+    // Its arguments were for the old shape, so nothing is written.
+    let before = std::fs::read(&path).unwrap();
+    let err = two.set_slice_from_dense_buffer(&[0], &[1], &[1], &[9]);
+    assert!(err.unwrap_err().contains("changed the shape"));
+    assert!(std::fs::read(&path).unwrap() == before);
+    assert_eq!(two.shape(), [12]);
+    assert_eq!(two.to_dense_buffer().unwrap()[8..], [2; 4]);
+    assert!(view
+        .set_slice_from_dense_buffer(&[0, 0], &[1, 1], &[1, 1], &[9])
+        .is_err());
+    two.set_slice_from_dense_buffer(&[11], &[12], &[1], &[9])
+        .unwrap();
+    assert!(one.refresh().unwrap() && !one.refresh().unwrap());
+    assert_eq!(one.to_dense_buffer().unwrap()[8..], [2, 2, 2, 9]);
+
+    // Views follow while the shape stays.
+    let mut view = two.expand_dims_view(&[true, false]).unwrap();
+    one.set_slice_from_dense_buffer(&[0], &[1], &[1], &[7])
+        .unwrap();
+    view.set_slice_from_dense_buffer(&[0, 1], &[1, 2], &[1, 1], &[8])
+        .unwrap();
+    for array in [
+        &two,
+        &view,
+        &B2ndArray::open_frame_at(&path, offset).unwrap(),
+    ] {
+        assert_eq!(array.to_dense_buffer().unwrap()[..3], [7, 8, 1]);
+    }
+
+    // Another array is not taken for this one.
+    std::fs::remove_file(&path).unwrap();
+    let meta = B2ndMeta::new(vec![12], vec![6], vec![2], "|u1", 0).unwrap();
+    new(meta, &[3; 12]).save_append(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    for _ in 0..2 {
+        assert!(one
+            .set_slice_from_dense_buffer(&[0], &[1], &[1], &[9])
+            .is_err());
+        assert!(std::fs::read(&path).unwrap() == before);
+    }
 }

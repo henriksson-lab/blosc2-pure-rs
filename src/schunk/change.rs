@@ -1,7 +1,7 @@
-//! What a change does to the chunks, and what keeps the chunks in a file.
+//! What a change does to the chunks.
 //!
 //! Each change of a [`Schunk`] is described by one [`ChunkEdit`]. The same description
-//! goes to the chunks in memory, to the totals, and to the [`Store`] with the frame, so
+//! goes to the table of the chunks, to the totals, and to the file with the frame, so
 //! none of them has to look at chunks that stay as they are.
 
 use super::*;
@@ -130,6 +130,25 @@ impl ChunkEdit {
         }
     }
 
+    /// Take the first chunks to replace, up to `max_bytes` or a single one, unless they are
+    /// the last.
+    pub(super) fn split_off_part(&mut self, max_bytes: u64) -> Option<Vec<(usize, ChunkBytes)>> {
+        let mut bytes = 0;
+        let fits = |(_, chunk): &&(usize, ChunkBytes)| {
+            let is_first = bytes == 0;
+            bytes += chunk.len() as u64;
+            is_first || bytes <= max_bytes
+        };
+        let count = self.replaced.iter().take_while(fits).count();
+        let rest = self.replaced.split_off(count);
+        let part = std::mem::replace(&mut self.replaced, rest);
+        if self.replaced.is_empty() {
+            self.replaced = part;
+            return None;
+        }
+        Some(part)
+    }
+
     /// Whether the chunks stay as they are, so that only metadata may change.
     pub(super) fn is_empty(&self) -> bool {
         self.replaced.is_empty() && !self.changes_layout()
@@ -228,26 +247,26 @@ impl ChunkEdit {
         }
     }
 
-    /// The last chunk after the change of `old`, for which it must fit.
-    pub(super) fn last_after<'a>(&'a self, old: &'a [ChunkBytes]) -> Option<&'a ChunkBytes> {
+    /// The last chunk after the change of `len` chunks, for which it must fit.
+    pub(super) fn last_after(&self, len: usize) -> Option<EditedChunk<'_>> {
         if let Some(order) = &self.order {
-            return order.last().map(|&idx| &old[idx]);
+            return order.last().map(|&idx| EditedChunk::Old(idx));
         }
-        let new_len = old.len() - self.deleted.len() + self.inserted.len();
+        let new_len = len - self.deleted.len() + self.inserted.len();
         if let Some((idx, chunk)) = self.inserted.last() {
             if idx + 1 == new_len {
-                return Some(chunk);
+                return Some(EditedChunk::New(chunk));
             }
         }
-        let mut last = old.len().checked_sub(1)?;
+        let mut last = len.checked_sub(1)?;
         for &idx in self.deleted.iter().rev() {
             if idx == last {
                 last = last.checked_sub(1)?;
             }
         }
         match self.replaced.last() {
-            Some((idx, chunk)) if *idx == last => Some(chunk),
-            _ => Some(&old[last]),
+            Some((idx, chunk)) if *idx == last => Some(EditedChunk::New(chunk)),
+            _ => Some(EditedChunk::Old(last)),
         }
     }
 
@@ -259,32 +278,40 @@ impl ChunkEdit {
             && self.inserted.first().is_none_or(|&(idx, _)| idx >= len)
     }
 
-    /// The chunks after the change, one after another. `old` are those before.
-    pub(super) fn chunks_after<'a>(
-        &'a self,
-        old: &'a [ChunkBytes],
-    ) -> Box<dyn Iterator<Item = &'a ChunkBytes> + 'a> {
+    /// The chunks after the change of `len` chunks, one after another.
+    pub(super) fn chunks_after(
+        &self,
+        len: usize,
+    ) -> Box<dyn Iterator<Item = EditedChunk<'_>> + '_> {
         if let Some(order) = &self.order {
-            return Box::new(order.iter().map(|&idx| &old[idx]));
+            return Box::new(order.iter().map(|&idx| EditedChunk::Old(idx)));
         }
         let mut deleted = self.deleted.iter().copied().peekable();
         let mut replaced = self.replaced.iter().peekable();
-        let mut kept = old.iter().enumerate().filter_map(move |(idx, chunk)| {
+        let mut kept = (0..len).filter_map(move |idx| {
             if deleted.next_if_eq(&idx).is_some() {
                 return None;
             }
             let new = replaced.next_if(|(replaced, _)| *replaced == idx);
-            Some(new.map_or(chunk, |(_, new)| new))
+            Some(new.map_or(EditedChunk::Old(idx), |(_, new)| EditedChunk::New(new)))
         });
-        let new_len = old.len() - self.deleted.len() + self.inserted.len();
+        let new_len = len - self.deleted.len() + self.inserted.len();
         let mut new = self.inserted.iter().peekable();
         Box::new((0..new_len).filter_map(move |idx| {
             match new.next_if(|(inserted, _)| *inserted == idx) {
-                Some((_, chunk)) => Some(chunk),
+                Some((_, chunk)) => Some(EditedChunk::New(chunk)),
                 None => kept.next(),
             }
         }))
     }
+}
+
+/// Where a chunk comes from that is there after a [`ChunkEdit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EditedChunk<'a> {
+    /// Its index before the change.
+    Old(usize),
+    New(&'a ChunkBytes),
 }
 
 /// What a frame says about itself in its header and trailer, apart from positions.
@@ -313,51 +340,29 @@ impl FrameInfo<'_> {
     }
 }
 
-/// Where the chunks of one version of a frame are: positions in the data section of a
-/// contiguous frame, or IDs of chunk files. Special chunks are encoded in it, see
-/// [`frame::special_type_from_offset`].
-// Until the stores that leave chunks in the file use it.
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default)]
-pub(super) struct Index {
-    pub(super) offsets: Vec<u64>,
-    /// Something of the store that keeps the bytes of this version in the file for as
-    /// long as an index of it exists.
-    pub(super) pin: Option<Arc<dyn std::any::Any + Send + Sync>>,
-}
-
-impl PartialEq for Index {
-    fn eq(&self, other: &Self) -> bool {
-        self.offsets == other.offsets
-    }
-}
-
-impl Eq for Index {}
-
 /// One change of a stored frame.
 pub(super) struct Change<'a> {
     pub(super) edit: &'a ChunkEdit,
     /// The frame after the change. It is written also if only this changes.
     pub(super) info: FrameInfo<'a>,
-    /// All chunks before the change. Only for stores that write the frame as a whole;
-    /// this goes away once chunks stay in the file.
-    pub(super) chunks: &'a [ChunkBytes],
+    /// The chunks before the change.
+    pub(super) chunks: &'a Contents,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(super) enum StoreError {
     /// Another process keeps the frame locked.
     Locked,
-    /// The frame in the file is not the one that `old` is about.
+    /// Somebody else changed the frame.
     Changed,
     /// Other data follow the frame, and its free space is not enough.
     NoRoom,
-    /// The change needs a whole new frame, and the store does not write one of this size
-    /// by itself.
-    NotInPlace(&'static str),
-    /// The change is done and has this index, but the disk did not confirm it.
-    NotSynced(std::io::Error, Index),
+    /// The file has to be written again, and is too large for that.
+    TooLarge,
+    /// A chunk that stays cannot be read.
+    Unreadable(&'static str),
+    /// Callers only get to know that something failed.
+    #[allow(dead_code)]
     Io(std::io::Error),
 }
 
@@ -368,30 +373,6 @@ impl From<std::io::Error> for StoreError {
             _ => Self::Io(err),
         }
     }
-}
-
-/// Keeps a frame in a file or a directory.
-///
-/// One change is made at a time; the caller takes care of that within this process.
-/// Reading goes on meanwhile. The index belongs to the caller, so that a view or a
-/// snapshot can keep on using the one it has.
-#[allow(dead_code)]
-pub(super) trait Store: Send + Sync {
-    /// Compressed bytes of a chunk.
-    fn read(&self, index: &Index, idx: usize) -> Result<ChunkBytes, String>;
-
-    /// Header of a chunk, without reading the rest of it.
-    fn read_header(&self, index: &Index, idx: usize) -> Result<ChunkHeader, String>;
-
-    /// Make a change, and return the new index. After an error the frame is as it was,
-    /// except for [`StoreError::NotSynced`].
-    fn commit(&self, old: &Index, change: &Change<'_>) -> Result<Index, StoreError>;
-
-    /// Size of the data section, free space included. C calls this `cbytes`.
-    fn data_cbytes(&self) -> u64;
-
-    /// Length of the frame, or of the index file of a sparse one.
-    fn frame_len(&self) -> u64;
 }
 
 #[cfg(test)]
@@ -437,15 +418,18 @@ mod tests {
                 chosen(inserted).map(|idx| 20 + idx),
             );
             assert_eq!(items, expected);
-            let after: Vec<_> = edit.chunks_after(&old).cloned().collect();
-            assert_eq!(edit.last_after(&old), after.last());
-            assert_eq!(after, expected.into_iter().map(chunk).collect::<Vec<_>>());
+            let after: Vec<_> = edit.chunks_after(4).collect();
+            assert_eq!(edit.last_after(4).as_ref(), after.last());
+            let bytes = after.iter().map(|chunk| match *chunk {
+                EditedChunk::Old(idx) => old[idx].clone(),
+                EditedChunk::New(chunk) => chunk.clone(),
+            });
+            assert!(bytes.eq(expected.into_iter().map(chunk)));
         }
     }
 
     #[test]
     fn chunks_can_be_reordered() {
-        let old: Vec<_> = (0..3).map(chunk).collect();
         let edit = ChunkEdit::reorder(vec![2, 0, 1]);
         assert_eq!(edit.len_after(3), Ok(3));
         assert!(edit.len_after(4).is_err());
@@ -454,7 +438,7 @@ mod tests {
         let mut items = vec![0, 1, 2];
         edit.apply_to(&mut items, [], []);
         assert_eq!(items, [2, 0, 1]);
-        assert_eq!(edit.last_after(&old), Some(&old[1]));
-        assert!(edit.chunks_after(&old).eq([&old[2], &old[0], &old[1]]));
+        assert_eq!(edit.last_after(3), Some(EditedChunk::Old(1)));
+        assert!(edit.chunks_after(3).eq([2, 0, 1].map(EditedChunk::Old)));
     }
 }

@@ -122,6 +122,8 @@ pub struct Schunk {
     backing: Arc<Backing>,
     /// Which changes of the shared chunks the totals include.
     seen_changes: u64,
+    /// Which changes of the file by somebody else the metalayers include.
+    seen_refreshes: u64,
     is_view: bool,
     storage: FrameStorage,
     variable_chunks: bool,
@@ -135,15 +137,17 @@ pub struct Schunk {
 }
 
 impl Clone for Schunk {
-    /// The copy is independent of this schunk and of any file, but both share the memory
-    /// of the chunks until they change.
+    /// The copy is independent of this schunk, but both share the chunks until they change.
+    /// Those of a contiguous frame file are not read: the copy keeps that file open, and
+    /// their space is not used again as long as it exists. If another process changes the
+    /// file, reading them can give an error; [`Self::to_file`] makes a real copy.
     fn clone(&self) -> Self {
         let mut copy = self.with_backing(Backing::new(self.last_contents(), None));
         if self.is_current() {
             let stored = self.attached_frame.as_ref().and(self.stored_frame());
             copy.read_from = match stored {
                 Some(stored) => Some(Arc::new(ReadFrame {
-                    offsets: stored.offsets.clone(),
+                    offsets: stored.offsets().to_vec(),
                     frame_len: Some(stored.frame_len()),
                 })),
                 None => self.read_from.clone(),
@@ -154,7 +158,7 @@ impl Clone for Schunk {
             copy.set_totals(contents.totals());
             (copy.chunksize, copy.variable_chunks) = self.current_chunksize();
         }
-        copy.seen_changes = 0;
+        (copy.seen_changes, copy.seen_refreshes) = (0, 0);
         copy
     }
 }
@@ -173,6 +177,7 @@ impl Schunk {
             vlmetalayer_encoded: self.vlmetalayer_encoded.clone(),
             backing,
             seen_changes: self.seen_changes,
+            seen_refreshes: self.seen_refreshes,
             is_view: false,
             storage: self.storage,
             variable_chunks: self.variable_chunks,
@@ -256,6 +261,7 @@ impl Schunk {
             vlmetalayer_encoded: Vec::new(),
             backing: Backing::new(Arc::new(Contents::default()), None),
             seen_changes: 0,
+            seen_refreshes: 0,
             is_view: false,
             storage: FrameStorage::Contiguous,
             variable_chunks: false,
@@ -294,7 +300,7 @@ impl Schunk {
     pub fn copy_schunk(&self) -> Self {
         let contents = self.last_contents();
         let mut copy = self.with_backing(Backing::new(Arc::clone(&contents), None));
-        copy.seen_changes = 0;
+        (copy.seen_changes, copy.seen_refreshes) = (0, 0);
         copy.set_totals(contents.totals());
         (copy.chunksize, copy.variable_chunks) =
             ChunksizeRule::Derived.chunksize_after(self.chunksize, false, contents.totals());
@@ -345,8 +351,16 @@ impl Schunk {
             || (schunk_cparams_raw_copy_compatible(&self.cparams, &copied.cparams)
                 && self.dparams.postfilter.is_none())
         {
-            let chunks: Vec<_> = self.last_contents().chunks().to_vec();
-            copied.append_chunks(chunks)?;
+            // The chunks may be in a file that is larger than the memory.
+            let contents = self.last_contents();
+            let totals = *contents.totals();
+            let rule = match totals.regular_nbytes {
+                0 if totals.nchunks > 0 => ChunksizeRule::Variable,
+                size => ChunksizeRule::DerivedOr(size),
+            };
+            (copied.chunksize, copied.variable_chunks) = rule.chunksize_after(0, false, &totals);
+            copied.set_totals(&totals);
+            copied.backing = Backing::new(contents, None);
         } else {
             let chunks = self.chunk_snapshot()?;
             let mut reader = chunks.unmasked_reader();

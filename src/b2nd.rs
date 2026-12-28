@@ -822,7 +822,7 @@ pub fn b2nd_flush(array: &B2ndArray) -> i32 {
 }
 
 /// C-name alias for [`B2ndArray::to_contiguous_frame`].
-pub fn b2nd_to_cframe(array: &B2ndArray) -> Vec<u8> {
+pub fn b2nd_to_cframe(array: &B2ndArray) -> std::io::Result<Vec<u8>> {
     array.to_contiguous_frame()
 }
 
@@ -1534,6 +1534,9 @@ fn slice_nchunks(
         .collect()
 }
 
+const SHAPE_CHANGED: &str = "Somebody else changed the shape of the B2ND array in the frame \
+    file; this one has the new shape now, and nothing was written";
+
 /// Number of chunks that `meta` asks for, all of which `schunk` has.
 fn preflight_chunk_count(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, &'static str> {
     schunk.check_not_outdated()?;
@@ -1575,7 +1578,7 @@ fn checked_chunk_nbytes(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, &'sta
     if schunk.nchunks() > 0 {
         let stored = match schunk.chunksize {
             // Chunks of any size, so look at one.
-            0 => schunk.chunk_snapshot()?.chunk(0)?.sizes()?.0,
+            0 => schunk.chunk_snapshot()?.chunk_nbytes(0)?,
             chunksize => chunksize,
         };
         if stored != chunk_nbytes {
@@ -1587,10 +1590,28 @@ fn checked_chunk_nbytes(meta: &B2ndMeta, schunk: &Schunk) -> Result<usize, &'sta
 
 /// The shapes and dtype that the b2nd or caterva metalayer of `schunk` holds.
 fn meta_of_schunk(schunk: &Schunk) -> Result<B2ndMeta, &'static str> {
-    let typesize = b2nd_cparams_typesize(&schunk.cparams)?;
-    if let Some(content) = schunk.metalayer(B2ND_METALAYER_NAME) {
+    meta_of_layers(&schunk.metalayers, b2nd_cparams_typesize(&schunk.cparams)?)
+}
+
+/// `None` if these are not metalayers of an array.
+pub(crate) fn array_meta(
+    layers: &[crate::schunk::Metalayer],
+    cparams: &CParams,
+) -> Option<B2ndMeta> {
+    meta_of_layers(layers, b2nd_cparams_typesize(cparams).ok()?).ok()
+}
+
+fn meta_of_layers(
+    layers: &[crate::schunk::Metalayer],
+    typesize: usize,
+) -> Result<B2ndMeta, &'static str> {
+    let content = |name: &str| {
+        let layer = layers.iter().find(|layer| layer.name == name);
+        layer.map(|layer| &layer.content[..])
+    };
+    if let Some(content) = content(B2ND_METALAYER_NAME) {
         B2ndMeta::deserialize_legacy_optional_dtype(content, typesize)
-    } else if let Some(content) = schunk.metalayer(CATERVA_METALAYER_NAME) {
+    } else if let Some(content) = content(CATERVA_METALAYER_NAME) {
         B2ndMeta::deserialize_caterva(content, typesize)
     } else {
         Err("Schunk does not contain a B2ND metalayer")
@@ -2999,7 +3020,7 @@ impl B2ndArray {
     }
 
     /// Serialize the array as a contiguous in-memory frame.
-    pub fn to_contiguous_frame(&self) -> Vec<u8> {
+    pub fn to_contiguous_frame(&self) -> std::io::Result<Vec<u8>> {
         self.schunk.to_contiguous_frame()
     }
 
@@ -3486,19 +3507,19 @@ impl B2ndArray {
         let mut stored = Vec::with_capacity(count);
         for idx in 0..count {
             let chunk = chunks.chunk(idx)?;
-            let (nbytes, cbytes, _) = compress::chunk_sizes(chunk)?;
+            let (nbytes, cbytes, _) = compress::chunk_sizes(&chunk)?;
             if chunk.len() != cbytes {
                 return Err("Chunk truncated");
             }
-            let header = ChunkHeader::read(chunk)?;
+            let header = ChunkHeader::read(&chunk)?;
             if nbytes != chunk_nbytes
                 || header.vl_blocks()
                 || header.special_type() == BLOSC2_SPECIAL_UNINIT
-                || !compress::chunk_uses_only_builtin_codecs_and_filters(chunk)
+                || !compress::chunk_uses_only_builtin_codecs_and_filters(&chunk)
             {
                 return Ok(None);
             }
-            compress::validate_chunk(chunk)?;
+            compress::validate_chunk(&chunk)?;
             stored.push(chunk);
         }
 
@@ -3533,7 +3554,7 @@ impl B2ndArray {
                     continue;
                 }
             }
-            out.push(chunk.clone());
+            out.push(chunk);
         }
         Ok(Some(out))
     }
@@ -4365,8 +4386,43 @@ impl B2ndArray {
     where
         F: FnOnce(&mut Self) -> Result<(), &'static str>,
     {
+        let seen = self.schunk.refreshes();
         let _claim = self.schunk.begin_write()?;
+        self.follow_schunk(seen)?;
         mutation(self)
+    }
+
+    /// Go on with the present version of the array if somebody else changed its frame file,
+    /// see [`Schunk::refresh`]. Tells whether that is so.
+    pub fn refresh(&mut self) -> Result<bool, &'static str> {
+        let seen = self.schunk.refreshes();
+        self.schunk.refresh()?;
+        match self.follow_schunk(seen) {
+            Ok(()) | Err(SHAPE_CHANGED) => Ok(self.schunk.refreshes() != seen),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Take over the shape after somebody else changed the frame file. `seen` tells how
+    /// often that had happened before. An operation cannot go on with another shape than
+    /// the one that its arguments were checked for.
+    fn follow_schunk(&mut self, seen: u64) -> Result<(), &'static str> {
+        // Views only follow if the shape is still the same.
+        if self.schunk.refreshes() == seen || self.schunk.is_view_of_attached_frame() {
+            return Ok(());
+        }
+        let meta = meta_of_schunk(&self.schunk)?;
+        let old = std::mem::replace(&mut self.meta, meta);
+        let encoded = self
+            .schunk
+            .metalayer(B2ND_METALAYER_NAME)
+            .map(<[u8]>::to_vec);
+        self.schunk.cparams.b2nd_metalayer = encoded.clone();
+        self.schunk.dparams.b2nd_metalayer = encoded;
+        match self.meta.shape == old.shape {
+            true => Ok(()),
+            false => Err(SHAPE_CHANGED),
+        }
     }
 
     fn ensure_viewable_metalayers(&self) -> Result<(), &'static str> {
@@ -4636,7 +4692,7 @@ impl B2ndArray {
             // are not read below.
             let chunks = self.schunk.chunk_snapshot()?;
             for idx in 0..chunks.len() {
-                if compress::chunk_sizes(chunks.chunk(idx)?)?.0 != chunk_nbytes {
+                if chunks.chunk_nbytes(idx)? != chunk_nbytes {
                     return Err(CHUNK_SIZE_MISMATCH);
                 }
             }
@@ -6488,7 +6544,7 @@ mod tests {
     }
 
     fn assert_b2nd_frame_and_reopen_roundtrip(array: &B2ndArray, expected: &[u8]) {
-        let frame = array.to_contiguous_frame();
+        let frame = array.to_contiguous_frame().unwrap();
         let restored = B2ndArray::from_contiguous_frame(&frame).unwrap();
         assert_eq!(restored.to_dense_buffer().unwrap(), expected);
 
@@ -7013,7 +7069,7 @@ mod tests {
         );
         assert_eq!(array.to_dense_buffer().unwrap(), expected);
 
-        let frame = array.to_contiguous_frame();
+        let frame = array.to_contiguous_frame().unwrap();
         let restored = B2ndArray::from_contiguous_frame(&frame).unwrap();
         assert_eq!(restored.meta, meta);
         assert_eq!(restored.to_dense_buffer().unwrap(), expected);
@@ -7085,7 +7141,7 @@ mod tests {
                 charsize as u8
             );
             let restored =
-                B2ndArray::from_contiguous_frame(&charwise.to_contiguous_frame()).unwrap();
+                B2ndArray::from_contiguous_frame(&charwise.to_contiguous_frame().unwrap()).unwrap();
             assert_eq!(restored.to_dense_buffer().unwrap(), data);
             assert_eq!(
                 restored.schunk.cparams.filters_meta[BLOSC2_MAX_FILTERS - 1],
@@ -7131,7 +7187,7 @@ mod tests {
 
         let prefix = b"application-prefix";
         let mut file_data = prefix.to_vec();
-        file_data.extend_from_slice(&array.to_contiguous_frame());
+        file_data.extend_from_slice(&array.to_contiguous_frame().unwrap());
         file_data.extend_from_slice(b"trailer");
 
         let dir = tempfile::tempdir().unwrap();
@@ -7174,8 +7230,8 @@ mod tests {
         let prefix = b"application-prefix";
         let first_offset = prefix.len() as u64;
         let mut file_data = prefix.to_vec();
-        file_data.extend_from_slice(&first.to_contiguous_frame());
-        file_data.extend_from_slice(&second.to_contiguous_frame());
+        file_data.extend_from_slice(&first.to_contiguous_frame().unwrap());
+        file_data.extend_from_slice(&second.to_contiguous_frame().unwrap());
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("embedded-b2nd-mutation.b2frame");
@@ -7363,7 +7419,7 @@ mod tests {
         );
 
         let from_contiguous_frame =
-            B2ndArray::from_contiguous_frame(&array.to_contiguous_frame()).unwrap();
+            B2ndArray::from_contiguous_frame(&array.to_contiguous_frame().unwrap()).unwrap();
         let preserved_contiguous_path = dir.path().join("preserved-contiguous.b2frame");
         from_contiguous_frame
             .save(&preserved_contiguous_path)
@@ -7440,7 +7496,7 @@ mod tests {
             .update_metalayer(B2ND_METALAYER_NAME, &encoded)
             .unwrap();
 
-        let frame = array.schunk.to_contiguous_frame();
+        let frame = array.schunk.to_contiguous_frame().unwrap();
         assert!(B2ndArray::from_contiguous_frame(&frame).is_err());
         let reopened = array_of_any_schunk(array.schunk);
         assert_eq!(
@@ -7706,13 +7762,13 @@ mod tests {
         assert_eq!(empty.schunk.chunksize, 4);
         assert_eq!(empty.to_dense_buffer().unwrap(), Vec::<u8>::new());
         assert_eq!(
-            B2ndArray::from_contiguous_frame(&empty.to_contiguous_frame())
+            B2ndArray::from_contiguous_frame(&empty.to_contiguous_frame().unwrap())
                 .unwrap()
                 .meta,
             empty_meta
         );
         assert_eq!(
-            Schunk::from_contiguous_frame(&empty.to_contiguous_frame())
+            Schunk::from_contiguous_frame(&empty.to_contiguous_frame().unwrap())
                 .unwrap()
                 .chunksize,
             4
@@ -7909,7 +7965,8 @@ mod tests {
         assert_eq!(dtype_only_changed.to_dense_buffer().unwrap(), raw_data);
 
         let reopened =
-            B2ndArray::from_contiguous_frame(&dtype_only_changed.to_contiguous_frame()).unwrap();
+            B2ndArray::from_contiguous_frame(&dtype_only_changed.to_contiguous_frame().unwrap())
+                .unwrap();
         assert_eq!(reopened.meta, dtype_only_changed.meta);
         let mut longer = array.meta.clone();
         longer.dtype = "uint8".into();
@@ -7925,7 +7982,8 @@ mod tests {
             copied.schunk.dparams.b2nd_metalayer.as_ref(),
             Some(&encoded)
         );
-        let reopened = B2ndArray::from_contiguous_frame(&copied.to_contiguous_frame()).unwrap();
+        let reopened =
+            B2ndArray::from_contiguous_frame(&copied.to_contiguous_frame().unwrap()).unwrap();
         assert_eq!(reopened.meta, longer);
         assert_eq!(reopened.to_dense_buffer().unwrap(), raw_data);
         assert_eq!(reopened.schunk.metalayer("fixed"), Some(&b"metadata"[..]));
@@ -8611,7 +8669,8 @@ mod tests {
                 B2ndArray::full(meta.clone(), &value, cparams.clone(), DParams::default()).unwrap();
             assert_eq!(full.to_dense_buffer().unwrap(), value.repeat(10));
             assert_eq!(full.get_slice(&[3], &[5]).unwrap(), value.repeat(2));
-            let reopened = B2ndArray::from_contiguous_frame(&full.to_contiguous_frame()).unwrap();
+            let reopened =
+                B2ndArray::from_contiguous_frame(&full.to_contiguous_frame().unwrap()).unwrap();
             assert_eq!(reopened.to_dense_buffer().unwrap(), value.repeat(10));
 
             let data = value.repeat(10);
@@ -8644,7 +8703,8 @@ mod tests {
             schunk
                 .add_metalayer(B2ND_METALAYER_NAME, &meta.serialize().unwrap())
                 .unwrap();
-            assert!(B2ndArray::from_contiguous_frame(&schunk.to_contiguous_frame()).is_err());
+            let frame = schunk.to_contiguous_frame().unwrap();
+            assert!(B2ndArray::from_contiguous_frame(&frame).is_err());
             let mut hostile = array_of_any_schunk(schunk);
             let (zero, one) = (vec![0i64; ndim], vec![1i64; ndim]);
             assert!(hostile.to_dense_buffer().is_err());
@@ -8918,7 +8978,8 @@ mod tests {
         schunk
             .add_metalayer(B2ND_METALAYER_NAME, &meta.serialize().unwrap())
             .unwrap();
-        let array = B2ndArray::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        let array =
+            B2ndArray::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
         assert_eq!(array.to_dense_buffer().unwrap(), data);
         assert_eq!(array.get_slice(&[5], &[7]).unwrap(), data[5..7]);
         assert_eq!(array.select_orthogonal(&[vec![11]]).unwrap(), [12]);
@@ -9317,7 +9378,8 @@ mod tests {
         schunk
             .add_metalayer(B2ND_METALAYER_NAME, &meta.serialize().unwrap())
             .unwrap();
-        let mut array = B2ndArray::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        let mut array =
+            B2ndArray::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
         let typesize = array.schunk.cparams.typesize as usize;
         let selection = vec![vec![0]; 4];
         let mut dest = vec![7u8; typesize];
@@ -9407,7 +9469,8 @@ mod tests {
         };
         let array =
             B2ndArray::zeros(no_chunks.clone(), cparams.clone(), DParams::default()).unwrap();
-        let mut array = B2ndArray::from_contiguous_frame(&array.to_contiguous_frame()).unwrap();
+        let mut array =
+            B2ndArray::from_contiguous_frame(&array.to_contiguous_frame().unwrap()).unwrap();
         assert_eq!(array.meta, no_chunks);
         assert_eq!(array.to_dense_buffer(), Ok(vec![]));
         assert_eq!(array.get_slice(&[1, 0], &[5, 0]), Ok(vec![]));
@@ -9433,7 +9496,8 @@ mod tests {
         assert_eq!(array.schunk.chunksize, 0);
         assert_eq!(array.to_dense_buffer().unwrap(), Vec::<u8>::new());
 
-        let restored = B2ndArray::from_contiguous_frame(&array.to_contiguous_frame()).unwrap();
+        let restored =
+            B2ndArray::from_contiguous_frame(&array.to_contiguous_frame().unwrap()).unwrap();
         assert_eq!(restored.meta, meta);
         assert_eq!(restored.to_dense_buffer().unwrap(), Vec::<u8>::new());
     }
@@ -10160,7 +10224,7 @@ mod tests {
             b2nd_to_cbuffer(&array, &mut dense_dest[..data.len() - 1]),
             BLOSC2_ERROR_INVALID_PARAM
         );
-        let frame = b2nd_to_cframe(&array);
+        let frame = b2nd_to_cframe(&array).unwrap();
         let (frame_rc, frame_c, frame_len, needs_free) = b2nd_to_cframe_c(&array);
         assert_eq!(frame_rc, BLOSC2_ERROR_SUCCESS);
         assert_eq!(frame_c.as_ref().unwrap(), &frame);
@@ -10191,7 +10255,7 @@ mod tests {
         let alias_array =
             b2nd_from_cbuffer(meta.clone(), &alias_data, alias_cparams, DParams::default())
                 .unwrap();
-        let alias_frame = b2nd_to_cframe(&alias_array);
+        let alias_frame = b2nd_to_cframe(&alias_array).unwrap();
         let copied = b2nd_from_cframe(&alias_frame, true).unwrap();
         assert_eq!(b2nd_to_cbuffer_vec(&copied).unwrap(), alias_data);
         match b2nd_from_cframe(&alias_frame, false) {
@@ -11734,7 +11798,7 @@ mod tests {
                 assert_eq!(schunk.nchunks(), count);
                 assert_eq!((schunk.nbytes, schunk.cbytes), (4 * count, cbytes as i64));
                 let data = array.to_dense_buffer().unwrap();
-                let frame = array.to_contiguous_frame();
+                let frame = array.to_contiguous_frame().unwrap();
                 let reopened =
                     B2ndArray::from_schunk(Schunk::from_contiguous_frame(&frame).unwrap());
                 assert_eq!(reopened.unwrap().to_dense_buffer().unwrap(), data);
@@ -11943,7 +12007,7 @@ mod tests {
         };
         let array =
             B2ndArray::from_dense_buffer(meta, &[1, 2, 3, 4], cparams, DParams::default()).unwrap();
-        let frame = array.schunk.to_contiguous_frame();
+        let frame = array.schunk.to_contiguous_frame().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("two.b2frame");
         std::fs::write(&path, [&frame[..], b"after"].concat()).unwrap();
@@ -12212,23 +12276,27 @@ mod tests {
         let before_shape = opened.shape().to_vec();
         let before_data = opened.to_dense_buffer().unwrap();
         let before_nchunks = opened.schunk.nchunks();
-        std::fs::remove_file(&path).unwrap();
+        let moved = dir.path().join("moved.b2frame");
+        std::fs::rename(&path, &moved).unwrap();
         std::fs::create_dir(&path).unwrap();
 
         assert_eq!(
             opened.append(0, &[2], &[3, 4]).err(),
-            Some("Failed to write attached frame")
+            Some("Failed to open the attached frame")
         );
         assert_eq!(opened.shape(), before_shape.as_slice());
         assert_eq!(opened.to_dense_buffer().unwrap(), before_data);
         assert_eq!(opened.schunk.nchunks(), before_nchunks);
 
         std::fs::remove_dir(&path).unwrap();
+        // A file that is gone is not made again.
+        assert!(opened.schunk.update_chunk(0, &[7, 8]).is_err());
+        assert!(!path.exists());
+
+        std::fs::rename(&moved, &path).unwrap();
         opened.schunk.update_chunk(0, &[7, 8]).unwrap();
         let reopened = B2ndArray::open(&path).unwrap();
         assert_eq!(reopened.to_dense_buffer().unwrap(), vec![7, 8]);
-
-        std::fs::remove_file(&path).unwrap();
         opened.append(0, &[2], &[3, 4]).unwrap();
         let reopened = B2ndArray::open(&path).unwrap();
         assert_eq!(reopened.to_dense_buffer().unwrap(), vec![7, 8, 3, 4]);
@@ -12675,7 +12743,7 @@ mod tests {
         let mut array =
             B2ndArray::from_dense_buffer(meta, &data, cparams, DParams::default()).unwrap();
         array.schunk.metalayers[0].content[5..13].copy_from_slice(&shape.to_be_bytes());
-        let schunk = Schunk::from_contiguous_frame(&array.to_contiguous_frame()).unwrap();
+        let schunk = Schunk::from_contiguous_frame(&array.to_contiguous_frame().unwrap()).unwrap();
         array_of_any_schunk(schunk)
     }
 
@@ -12683,7 +12751,7 @@ mod tests {
     fn test_b2nd_append_checks_chunk_count() {
         for shape in [8, 16, 1 << 40, 1 << 62] {
             let mut array = array_with_wrong_shape(shape);
-            let before = array.to_contiguous_frame();
+            let before = array.to_contiguous_frame().unwrap();
             assert_eq!(
                 array.append(0, &[4], &[99; 4]),
                 Err("B2ND chunk count does not match shape")
@@ -12693,7 +12761,7 @@ mod tests {
             if shape > 12 {
                 assert!(b2nd_append(&mut array, &[99; 4], 0).is_err());
             }
-            assert_eq!(array.to_contiguous_frame(), before);
+            assert_eq!(array.to_contiguous_frame().unwrap(), before);
         }
         let mut array = array_with_wrong_shape(12);
         array.append(0, &[4], &[99; 4]).unwrap();
@@ -12733,7 +12801,7 @@ mod tests {
                 assert_eq!(new.schunk.chunksize, 8, "{rows}");
                 assert_eq!(new.schunk.storage(), FrameStorage::Sparse, "{rows}");
                 // C uses the size in the frame header to add chunks.
-                let frame = new.to_contiguous_frame();
+                let frame = new.to_contiguous_frame().unwrap();
                 let mut opened = B2ndArray::from_contiguous_frame(&frame).unwrap();
                 assert_eq!(opened.schunk.chunksize, 8, "{rows}");
                 let shape = [2, 4];
@@ -12911,7 +12979,7 @@ mod tests {
         let mut array = array_with_wrong_shape(4);
         let claimed = B2ndMeta::with_default_dtype(vec![4], vec![4], vec![1 << 26], 1).unwrap();
         array.schunk.metalayers[0].content = claimed.serialize().unwrap();
-        let mut frame = array.to_contiguous_frame();
+        let mut frame = array.to_contiguous_frame().unwrap();
         assert_eq!(frame[57..62], [0xd2, 0, 0, 0, 4]);
         frame[61] = 0;
         let mut array = B2ndArray::from_contiguous_frame(&frame).unwrap();

@@ -113,6 +113,27 @@ impl DiskFile {
         })
     }
 
+    pub(super) fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    /// The file that is in this place now, for writing.
+    pub(super) fn for_writing(&self) -> io::Result<Self> {
+        Self::open_locked(&self.path, true, self.frame_lock.clone())
+    }
+
+    /// Whether the file has other names, too, which show its changes.
+    pub(super) fn has_other_links(&self) -> io::Result<bool> {
+        #[cfg(unix)]
+        return Ok(std::os::unix::fs::MetadataExt::nlink(&self.file.metadata()?) > 1);
+        #[cfg(not(unix))]
+        Ok(false)
+    }
+
+    pub(super) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+
     #[cfg(not(any(unix, windows)))]
     fn seek_lock() -> std::sync::MutexGuard<'static, ()> {
         static SEEK: Mutex<()> = Mutex::new(());
@@ -376,7 +397,7 @@ impl Shared {
 }
 
 /// Gives the lock of the file back when dropped.
-pub(super) struct FileLock<S: Storage>(Arc<S>);
+pub(in crate::schunk) struct FileLock<S: Storage>(Arc<S>);
 
 impl<S: Storage> FileLock<S> {
     pub fn new(store: &Arc<S>) -> io::Result<Self> {

@@ -284,7 +284,7 @@ fn arrays_grow_and_shrink() {
     };
 
     let (first, mut old_data) = array(4);
-    let store = Memory::new(b2nd_to_cframe(&first));
+    let store = Memory::new(b2nd_to_cframe(&first).unwrap());
     let mut frame = FrameFile::with_storage(store.clone(), 0).unwrap();
     let mut random = Random(3);
     let mut rows = 4;

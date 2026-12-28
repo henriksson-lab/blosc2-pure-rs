@@ -605,8 +605,7 @@ impl Schunk {
         let mut chunk_start = slice.first_start;
 
         for idx in slice.chunks {
-            let chunk = chunks.chunk(idx)?;
-            let (chunk_nbytes, _, _) = compress::chunk_sizes(chunk)?;
+            let chunk_nbytes = chunks.chunk_nbytes(idx)?;
             let chunk_end = chunk_start
                 .checked_add(chunk_nbytes)
                 .ok_or("Slice offset overflow")?;
@@ -618,8 +617,9 @@ impl Schunk {
                 replacement_pos += copy_len;
 
                 writer.cparams.nchunk = idx as i64;
+                let chunk = chunks.chunk(idx)?;
                 if let Some(chunk) = compress::replace_aligned_blocks_with_user_data(
-                    chunk,
+                    &chunk,
                     local_start,
                     replacement,
                     &writer.cparams,
@@ -627,7 +627,7 @@ impl Schunk {
                 )? {
                     replacements.push((idx, ChunkBytes::from(chunk)));
                 } else {
-                    let mut chunk_data = reader.read(idx)?;
+                    let mut chunk_data = reader.decompress(idx, &chunk)?;
                     chunk_data[local_start..local_end].copy_from_slice(replacement);
                     replacements.push((idx, writer.compress(idx, &chunk_data)?.into()));
                 }
@@ -1440,7 +1440,7 @@ mod tests {
             assert!(f32::from_le_bytes(item.try_into().unwrap()).is_nan());
         }
         assert_eq!(
-            Schunk::from_contiguous_frame(&nans.to_contiguous_frame())
+            Schunk::from_contiguous_frame(&nans.to_contiguous_frame().unwrap())
                 .unwrap()
                 .decompress_all()
                 .unwrap()
@@ -1494,7 +1494,7 @@ mod tests {
         assert!(!schunk.variable_chunks);
         assert_eq!(schunk.decompress_all().unwrap(), b"bb");
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(i32::from_be_bytes(frame[58..62].try_into().unwrap()), 4);
         let restored = Schunk::from_contiguous_frame(&frame).unwrap();
         assert_eq!(restored.chunksize, 4);
@@ -1504,7 +1504,11 @@ mod tests {
         assert_eq!(schunk.chunksize, 4);
         assert!(!schunk.variable_chunks);
         assert_eq!(
-            i32::from_be_bytes(schunk.to_contiguous_frame()[58..62].try_into().unwrap()),
+            i32::from_be_bytes(
+                schunk.to_contiguous_frame().unwrap()[58..62]
+                    .try_into()
+                    .unwrap()
+            ),
             4
         );
 
@@ -1517,7 +1521,11 @@ mod tests {
         assert_eq!(variable.chunksize, 0);
         assert!(variable.variable_chunks);
         assert_eq!(
-            i32::from_be_bytes(variable.to_contiguous_frame()[58..62].try_into().unwrap()),
+            i32::from_be_bytes(
+                variable.to_contiguous_frame().unwrap()[58..62]
+                    .try_into()
+                    .unwrap()
+            ),
             0
         );
     }
@@ -1728,7 +1736,7 @@ mod tests {
         let mut old = schunk_with_typesize(1);
         old.append_buffer(&mixed_data(4000)).unwrap();
         old.append_buffer(&[0; 1001]).unwrap();
-        let mut old_frame = old.to_contiguous_frame();
+        let mut old_frame = old.to_contiguous_frame().unwrap();
         old_frame[48..52].copy_from_slice(&4i32.to_be_bytes());
         let old_path = dir.path().join("old-tail.b2frame");
         std::fs::write(&old_path, old_frame).unwrap();
@@ -1943,7 +1951,7 @@ mod tests {
         let start = 5 * CHUNKSIZE - 3;
         let slice = schunk.get_slice(start, 200).unwrap();
         assert_eq!(slice, reordered[start..start + 200]);
-        let frame = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        let frame = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
         assert_eq!(frame.decompress_all().unwrap(), reordered);
     }
 

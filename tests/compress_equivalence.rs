@@ -2412,7 +2412,7 @@ fn test_b2nd_rust_frame_c_reads() {
         ..Default::default()
     };
     let array = B2ndArray::from_dense_buffer(meta, &data, cparams, Default::default()).unwrap();
-    let mut frame = array.to_contiguous_frame();
+    let mut frame = array.to_contiguous_frame().unwrap();
 
     unsafe {
         let mut c_array: *mut ffi::b2nd_array_t = std::ptr::null_mut();
@@ -2454,7 +2454,7 @@ fn test_b2nd_rust_special_constructors_c_reads() {
     );
 
     for (array, expected) in [(empty, vec![0u8; 15]), (full, vec![9u8; 15])] {
-        let mut frame = array.to_contiguous_frame();
+        let mut frame = array.to_contiguous_frame().unwrap();
         unsafe {
             let mut c_array: *mut ffi::b2nd_array_t = std::ptr::null_mut();
             let rc =
@@ -2596,7 +2596,7 @@ fn test_ndlz_b2nd_rust_frame_c_reads() {
         };
         let array = B2ndArray::from_dense_buffer(meta, &data, cparams, Default::default()).unwrap();
         assert_eq!(array.to_dense_buffer().unwrap(), data);
-        let mut frame = array.to_contiguous_frame();
+        let mut frame = array.to_contiguous_frame().unwrap();
 
         unsafe {
             let mut c_array: *mut ffi::b2nd_array_t = std::ptr::null_mut();
@@ -3039,7 +3039,7 @@ fn test_rust_frame_c_reads() {
         schunk.append_buffer(chunk).unwrap();
     }
 
-    let mut frame = schunk.to_contiguous_frame();
+    let mut frame = schunk.to_contiguous_frame().unwrap();
     let c_schunk =
         unsafe { ffi::blosc2_schunk_from_buffer(frame.as_mut_ptr(), frame.len() as i64, true) };
     assert!(!c_schunk.is_null(), "C failed to open Rust-produced frame");
@@ -3088,7 +3088,7 @@ fn test_rust_vlblocks_frame_c_reads() {
     let block_refs: Vec<&[u8]> = blocks.iter().map(Vec::as_slice).collect();
     let expected_concat: Vec<u8> = blocks.iter().flatten().copied().collect();
     schunk.append_vlblocks(&block_refs).unwrap();
-    let mut frame = schunk.to_contiguous_frame();
+    let mut frame = schunk.to_contiguous_frame().unwrap();
     assert_ne!(
         frame[25] & FRAME_VL_BLOCKS,
         0,
@@ -3210,7 +3210,7 @@ fn test_rust_vlmetalayer_frame_c_reads() {
     let content = b"variable-length metalayer content that C must decompress";
     schunk.add_vlmetalayer("vlmeta", content).unwrap();
 
-    let mut frame = schunk.to_contiguous_frame();
+    let mut frame = schunk.to_contiguous_frame().unwrap();
     let c_schunk =
         unsafe { ffi::blosc2_schunk_from_buffer(frame.as_mut_ptr(), frame.len() as i64, true) };
     assert!(
@@ -3535,7 +3535,7 @@ fn test_c_reads_frame_with_items_above_255_bytes() {
             schunk.append_buffer(chunk).unwrap();
         }
         assert_eq!(schunk.chunk(1).unwrap().len(), 300_032);
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         unsafe {
             let c_schunk =
                 ffi::blosc2_schunk_from_buffer(frame.as_mut_ptr(), frame.len() as i64, true);

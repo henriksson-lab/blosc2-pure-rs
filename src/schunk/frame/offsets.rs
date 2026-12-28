@@ -421,7 +421,7 @@ mod tests {
             blosc2_schunk_fill_special(&mut schunk, 4, BLOSC2_SPECIAL_NAN, 16),
             1
         );
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         assert!(Schunk::from_contiguous_frame(&frame).is_ok());
         frame[48..52].copy_from_slice(&3i32.to_be_bytes());
         assert_eq!(
@@ -464,7 +464,7 @@ mod tests {
             BLOSC2_SPECIAL_ZERO
         );
         assert_eq!(
-            schunk.chunk_offsets(),
+            schunk.chunk_offsets().unwrap(),
             vec![
                 0,
                 frame::encoded_special_offset(BLOSC2_SPECIAL_ZERO),
@@ -472,7 +472,7 @@ mod tests {
             ]
         );
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let cbytes = i64::from_be_bytes(frame[39..47].try_into().unwrap()) as usize;
         let expected_cbytes = schunk.stored_chunks()[0].len() + schunk.stored_chunks()[2].len();
@@ -561,7 +561,7 @@ mod tests {
         assert_eq!(schunk.chunksize, 32);
         assert_eq!(schunk.nbytes, 64);
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let cbytes = i64::from_be_bytes(frame[39..47].try_into().unwrap()) as usize;
         let data_end = header_size + cbytes;
@@ -598,7 +598,7 @@ mod tests {
         );
         schunk.append_buffer(&[1u8; 32]).unwrap();
         schunk.append_buffer(&[]).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let restored = Schunk::from_contiguous_frame(&frame).unwrap();
         assert_eq!(restored.nchunks(), 2);
         assert_eq!(restored.decompress_chunk(1).unwrap(), Vec::<u8>::new());

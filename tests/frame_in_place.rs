@@ -199,7 +199,7 @@ fn changes_by_others_are_noticed() {
         let lazy = Schunk::open_lazy_frame(&path).unwrap();
         assert!(lazy.decompress_all().unwrap() == chunks.concat());
 
-        overwrite(&path, &schunk_of(&others).to_contiguous_frame());
+        overwrite(&path, &schunk_of(&others).to_contiguous_frame().unwrap());
         assert!(lazy.decompress_chunk(1).unwrap_err().contains("rewritten"));
         assert!(lazy.lazy_chunk(1).unwrap_err().contains("rewritten"));
         // Also once this process knows the new content.
@@ -207,29 +207,98 @@ fn changes_by_others_are_noticed() {
         other.update_chunk(0, &others[0]).unwrap();
         assert!(lazy.decompress_chunk(1).unwrap_err().contains("rewritten"));
 
-        // Whoever writes last wins.
+        // Changes are made to what the file has now, not to what this handle has read.
+        chunks = others.clone();
         chunks[2] = data(30 + round, CHUNK);
         schunk.update_chunk(2, &chunks[2]).unwrap();
         check(&schunk, &path, &chunks);
     }
 }
 
-/// Copies share what is known about the file, but not the chunks.
+/// Each handle changes what the other one has written.
 #[test]
-fn two_handles_of_one_file_do_not_mix_their_chunks() {
+fn two_handles_of_one_file_keep_the_changes_of_each_other() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("frame");
-    let chunks: Vec<_> = (0..6).map(|n| data(n, CHUNK)).collect();
+    let mut chunks: Vec<_> = (0..6).map(|n| data(n, CHUNK)).collect();
     schunk_of(&chunks).to_file(path.to_str().unwrap()).unwrap();
-    let mut handles = [(open(&path), chunks.clone()), (open(&path), chunks.clone())];
-    for round in 0..12usize {
-        let (schunk, chunks) = &mut handles[round / 2 % 2];
-        chunks[round % 6] = data(100 + round as u64, CHUNK);
-        schunk
-            .update_chunk((round % 6) as i64, &chunks[round % 6])
-            .unwrap();
-        check(schunk, &path, chunks);
+    let mut handles = [open(&path), open(&path)];
+    for round in 0..24usize {
+        let schunk = &mut handles[round / 2 % 2];
+        let idx = round % 6;
+        let new = data(100 + round as u64, CHUNK);
+        match round % 4 {
+            0 => {
+                schunk.append_buffer(&new).unwrap();
+                chunks.push(new);
+            }
+            1 if round % 8 == 1 => {
+                schunk.delete_chunk(idx as i64).unwrap();
+                chunks.remove(idx);
+            }
+            2 => {
+                let layer = (round as u32).to_le_bytes();
+                schunk.update_metalayer("fixed", &layer).unwrap();
+                schunk.try_remove_vlmetalayer("vl").unwrap();
+                schunk.add_vlmetalayer("vl", &new[..round]).unwrap();
+            }
+            _ => {
+                schunk.update_chunk(idx as i64, &new).unwrap();
+                chunks[idx] = new;
+            }
+        }
+        check(schunk, &path, &chunks);
     }
+    // Reading alone does not look for a new version.
+    let [first, second] = &mut handles;
+    let old = first.decompress_all().unwrap();
+    second.update_chunk(0, &data(200, CHUNK)).unwrap();
+    assert!(first.decompress_all().unwrap() == old);
+    assert!(first.refresh().unwrap());
+    assert!(!first.refresh().unwrap());
+    assert!(first.decompress_all().unwrap() == second.decompress_all().unwrap());
+}
+
+/// A file that is not there any more is not made again out of what one handle knows.
+#[test]
+fn a_missing_file_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let chunks: Vec<_> = (0..3).map(|n| data(n, CHUNK)).collect();
+    schunk_of(&chunks).to_file(path.to_str().unwrap()).unwrap();
+    let mut schunk = open(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert!(schunk.append_buffer(&chunks[0]).is_err());
+    assert!(!path.exists());
+    assert_eq!(schunk.nchunks(), 3);
+}
+
+/// Chunks are read when they are used, so damage of one does not hurt the others.
+#[test]
+fn a_damaged_chunk_is_an_error_when_it_is_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let chunks: Vec<_> = (0..5).map(|n| data(n, CHUNK)).collect();
+    schunk_of(&chunks).to_file(path.to_str().unwrap()).unwrap();
+    let header = {
+        let schunk = open(&path);
+        let len = std::fs::read(&path).unwrap()[11..15].try_into().unwrap();
+        i32::from_be_bytes(len) as u64 + schunk.chunk_offsets().unwrap()[2]
+    };
+    let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(header)).unwrap();
+    file.write_all(&[0xFF; 32]).unwrap();
+    drop(file);
+    let mut schunk = open(&path);
+    assert!(schunk.decompress_chunk(2).is_err());
+    assert!(schunk.decompress_all().is_err());
+    assert!(schunk.to_contiguous_frame().is_err());
+    assert!(schunk.decompress_chunk(3).unwrap() == chunks[3]);
+    // Nobody knows which space is free if a header is damaged.
+    let content = std::fs::read(&path).unwrap();
+    assert!(schunk.update_chunk(3, &chunks[0]).is_err());
+    assert!(std::fs::read(&path).unwrap() == content);
+    assert!(schunk.decompress_chunk(3).unwrap() == chunks[3]);
 }
 
 /// A large file is not written again because of a frame at its start.
@@ -239,7 +308,7 @@ fn no_room_before_other_data_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("frame");
     let mut chunks: Vec<_> = (0..4).map(|n| data(n, CHUNK)).collect();
-    let frame = schunk_of(&chunks).to_contiguous_frame();
+    let frame = schunk_of(&chunks).to_contiguous_frame().unwrap();
     std::fs::write(&path, &frame).unwrap();
     let mut file = std::fs::File::options()
         .read(true)

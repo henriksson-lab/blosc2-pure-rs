@@ -1366,7 +1366,7 @@ fn test_c_changes_one_chunk_of_a_rust_full_array() {
         let c_frame = std::slice::from_raw_parts(frame, len as usize).to_vec();
         ffi::b2nd_free(array);
         ffi::b2nd_free_ctx(ctx);
-        let (data, offsets) = frame_data_and_offsets(&full().to_contiguous_frame());
+        let (data, offsets) = frame_data_and_offsets(&full().to_contiguous_frame().unwrap());
         assert_eq!((data.len(), offsets.as_slice()), (108, &[0, 36, 72][..]));
         assert_eq!((data, offsets), frame_data_and_offsets(&c_frame));
 

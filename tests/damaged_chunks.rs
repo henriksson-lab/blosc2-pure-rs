@@ -78,7 +78,7 @@ fn chunks_with_a_short_header() {
     assert_eq!(blosc2_schunk_insert_chunk(&mut schunk, 1, &other, true), 3);
     let expected = [&chunk[16..], &[7; 24], &chunk[16..]].concat();
     assert_eq!(schunk.decompress_all().unwrap(), expected);
-    let opened = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+    let opened = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
     assert_eq!(opened.decompress_all().unwrap(), expected);
 }
 
@@ -89,7 +89,7 @@ fn special_chunks_without_a_chunksize() {
     let path = dir.path().join("frame");
     let mut schunk = Schunk::new(cparams(4, 0), DParams::default());
     schunk.fill_special(1000, 0x1, 400).unwrap();
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
     assert_eq!(open_all_ways(&frame, &path), [true; 3]);
     let mut bad = frame;
     assert_eq!(bad[CHUNKSIZE..CHUNKSIZE + 4], 400i32.to_be_bytes());
@@ -138,7 +138,7 @@ fn chunk_files_of_another_length() {
 fn damaged_block_starts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("frame");
-    let frame = schunk_of(2, 256).to_contiguous_frame();
+    let frame = schunk_of(2, 256).to_contiguous_frame().unwrap();
     let first = header_len(&frame);
     let at = |pos: usize| i32::from_le_bytes(frame[pos..pos + 4].try_into().unwrap());
     let second = first + at(first + CBYTES_AT) as usize;
@@ -184,7 +184,7 @@ fn damaged_sizes_of_the_data() {
         ("variable", variable),
         ("empty", schunk_of(0, 0)),
     ] {
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(open_all_ways(&frame, &path), [true; 3], "{what}");
         for cbytes in [
             -1,
@@ -216,7 +216,7 @@ fn short_vlmetalayer_content() {
     let path = dir.path().join("frame");
     let mut schunk = schunk_of(1, 0);
     schunk.add_vlmetalayer("vlmeta", &[1, 2, 3, 4]).unwrap();
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
     let marker = [0xc6, 0, 0, 0, 36];
     let at = frame.windows(5).rposition(|part| part == marker).unwrap();
     for len in [0, 1, 4, 15, 16, 31] {
@@ -235,7 +235,7 @@ fn frames_without_chunks() {
     schunk.add_vlmetalayer("vlmeta", &[7; 100]).unwrap();
     schunk.to_file(path.to_str().unwrap()).unwrap();
     let opened = Schunk::open(path.to_str().unwrap()).unwrap();
-    let copy = Schunk::from_contiguous_frame(&opened.to_contiguous_frame()).unwrap();
+    let copy = Schunk::from_contiguous_frame(&opened.to_contiguous_frame().unwrap()).unwrap();
     for schunk in [&opened, &copy] {
         assert_eq!((schunk.nchunks(), schunk.nbytes), (0, 0));
         assert_eq!(schunk.vlmetalayer("vlmeta"), Some(&[7; 100][..]));

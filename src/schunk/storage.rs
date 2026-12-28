@@ -1,7 +1,7 @@
 //! Frames in files: opening, saving, and keeping an attached one up to date.
 
 use super::*;
-use frame_file::{FrameError, FrameStore, Version};
+use frame_file::{edit_of, DiskFile, Edit, FrameError, FrameStore, Snapshot, REWRITE_LIMIT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrameStorage {
@@ -34,183 +34,307 @@ pub(super) struct ReadFrame {
     pub(super) frame_len: Option<u64>,
 }
 
-/// An attached frame as it was last written or read. Changes use it to write only what
-/// is new, after checking that the file is still the same.
+/// An attached frame as it was last written or read.
+#[derive(Clone, Debug)]
+pub(super) enum Stored {
+    InPlace(ContiguousFrame),
+    Sparse(Arc<StoredFrame>),
+}
+
+impl Stored {
+    /// Place of each chunk. Frames without data have none.
+    pub(super) fn offsets(&self) -> &[u64] {
+        match self {
+            Self::InPlace(frame) => frame.snapshot.chunk_offsets(),
+            Self::Sparse(stored) => &stored.offsets,
+        }
+    }
+
+    pub(super) fn header_len(&self) -> usize {
+        match self {
+            Self::InPlace(frame) => frame.snapshot.header().len(),
+            Self::Sparse(stored) => stored.header.len(),
+        }
+    }
+
+    /// Length of the frame, or of its index file if it is a sparse one.
+    pub(super) fn frame_len(&self) -> u64 {
+        match self {
+            Self::InPlace(frame) => frame.snapshot.frame_len(),
+            Self::Sparse(stored) => stored.frame_len(),
+        }
+    }
+
+    /// Size of the data section, with the free space in it.
+    pub(super) fn data_cbytes(&self) -> u64 {
+        match self {
+            Self::InPlace(frame) => frame.snapshot.cbytes(),
+            Self::Sparse(stored) => stored.data_cbytes,
+        }
+    }
+}
+
+/// A contiguous frame file at one time. All chunks stay in it.
+#[derive(Clone, Debug)]
+pub(super) struct ContiguousFrame {
+    store: Arc<FrameStore>,
+    snapshot: Snapshot<DiskFile>,
+    /// The same as `snapshot`.
+    source: Arc<dyn ChunkSource>,
+    turns: Arc<WriterTurns>,
+}
+
+impl ContiguousFrame {
+    pub(super) fn open(path: &Path, offset: u64) -> Result<Self, FrameError> {
+        let store = Arc::new(FrameStore::open(path, offset)?);
+        let snapshot = store.snapshot();
+        Ok(Self {
+            store,
+            source: Arc::new(snapshot.clone()),
+            snapshot,
+            turns: WriterTurns::of_file(path),
+        })
+    }
+
+    fn with_snapshot(&self, snapshot: Snapshot<DiskFile>) -> Self {
+        Self {
+            store: self.store.clone(),
+            source: Arc::new(snapshot.clone()),
+            snapshot,
+            turns: self.turns.clone(),
+        }
+    }
+
+    /// Who may change the frame next.
+    pub(super) fn turns(&self) -> Arc<WriterTurns> {
+        self.turns.clone()
+    }
+
+    /// Damage of single chunks is an error when they are read, but nothing can be at a
+    /// place without room for a chunk.
+    fn check_offsets(&self) -> Result<(), String> {
+        let end = self.snapshot.cbytes();
+        let is_right = |&offset: &u64| {
+            offset >> 63 != 0 || offset.saturating_add(BLOSC_EXTENDED_HEADER_LENGTH as u64) <= end
+        };
+        match self.snapshot.chunk_offsets().iter().all(is_right) {
+            true => Ok(()),
+            false => Err("Invalid frame: chunk offset out of bounds".into()),
+        }
+    }
+
+    pub(super) fn source(&self) -> Arc<dyn ChunkSource> {
+        self.source.clone()
+    }
+
+    pub(super) fn is_same_version(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source)
+    }
+
+    /// What the file has now, or `None` if that is still the same.
+    pub(super) fn refreshed(&self) -> Result<Option<Self>, &'static str> {
+        let snapshot = self
+            .store
+            .refresh(&self.snapshot)
+            .map_err(|err| match err {
+                FrameError::Io(_) => "Failed to open the attached frame",
+                FrameError::Changed => FRAME_CHANGED,
+                _ => "Somebody else changed the frame, and it cannot be read now",
+            })?;
+        Ok(snapshot.map(|snapshot| self.with_snapshot(snapshot)))
+    }
+
+    /// Give back what only old chunks needed at the end of the file.
+    pub(super) fn trim(&self) {
+        self.store.trim();
+    }
+
+    /// What is known about all chunks without reading them. Only the headers of the first
+    /// and last ones are looked at.
+    fn totals(&self) -> Totals {
+        let snapshot = &self.snapshot;
+        let nchunks = snapshot.nchunks();
+        let Some(last) = nchunks.checked_sub(1) else {
+            return Totals::default();
+        };
+        let nbytes = snapshot.nbytes();
+        let is_stored = |idx: usize| snapshot.chunk_offsets()[idx] >> 63 == 0;
+        let header = |idx: usize| self.source.read_header(idx).ok();
+        let last_header = match is_stored(last) {
+            true => header(last),
+            false => None,
+        };
+        let last_stored = last_header.map(|header| header.nbytes.max(0) as usize);
+        let chunksize = snapshot.chunksize();
+        let left = nbytes - last as i64 * chunksize as i64;
+        let left = usize::try_from(left).unwrap_or(0);
+        let (regular_nbytes, last_nbytes) = match (chunksize, last_stored) {
+            // C can move the smaller chunk away from the end.
+            (1.., Some(found)) if found != left => (0, found),
+            (1.., _) if nchunks == 1 => (left, left),
+            (1.., _) => (chunksize, left),
+            (0, Some(found)) if nchunks == 1 => (found, found),
+            (0, found) => (0, found.unwrap_or(0)),
+        };
+        // C also sets the flag if only the sizes of the chunks differ.
+        let has_flag = snapshot.header()[25] & FRAME_VL_BLOCKS != 0;
+        Totals {
+            nchunks,
+            nbytes,
+            cbytes: snapshot.cbytes() as i64,
+            regular_nbytes,
+            last_nbytes,
+            vlblocks: has_flag && is_stored(0) && header(0).is_none_or(|header| header.vl_blocks()),
+        }
+    }
+}
+
+/// How a frame is laid out, and a sparse one as it was last written or read. Changes use
+/// that to write only what is new, after checking that the files are still the same.
 #[derive(Clone, Debug)]
 pub(super) struct StoredFrame {
     /// `None` if the next change has to write all of it.
     pub(super) file: Option<FileIdentity>,
     pub(super) header: Vec<u8>,
-    /// Offsets chunk and trailer. Not kept up to date with `in_place`.
+    /// Offsets chunk and trailer.
     pub(super) tail: Vec<u8>,
     /// Place of each chunk. Frames without data have none.
     pub(super) offsets: Vec<u64>,
-    /// Size of the data section, with the free space in it.
+    /// Size of all chunks.
     pub(super) data_cbytes: u64,
     pub(super) is_sparse: bool,
-    /// For a contiguous frame that was changed in place.
-    pub(super) in_place: Option<InPlace>,
     /// The frame was only read so far. The first append then looks for missing chunk
     /// files, later ones do not. Other changes always do.
     pub(super) is_only_read: bool,
-}
-
-/// See [`StoredFrame::in_place`].
-#[derive(Clone, Debug)]
-pub(super) struct InPlace {
-    /// Copies of a schunk share it, so it can be ahead of `version`.
-    store: Arc<FrameStore>,
-    /// Does not keep the space of old chunks from being used again: all are in memory.
-    version: Weak<Version>,
-    frame_len: u64,
 }
 
 impl StoredFrame {
     /// Length of the frame, or of its index file if it is a sparse one.
     pub(super) fn frame_len(&self) -> u64 {
         let index_len = (self.header.len() + self.tail.len()) as u64;
-        match &self.in_place {
-            Some(in_place) => in_place.frame_len,
-            None if self.is_sparse => index_len,
-            None => index_len + self.data_cbytes,
+        match self.is_sparse {
+            true => index_len,
+            false => index_len + self.data_cbytes,
         }
     }
 
     /// See [`FrameInfo::special_typesize`].
     pub(super) fn special_typesize(&self) -> usize {
-        frame::special_offset_typesize(self.typesize(), self.number_at(58))
-    }
-
-    fn typesize(&self) -> i32 {
-        self.number_at(48)
-    }
-
-    fn number_at(&self, at: usize) -> i32 {
-        i32::from_be_bytes(self.header[at..at + 4].try_into().unwrap())
+        let number_at = |at: usize| i32::from_be_bytes(self.header[at..at + 4].try_into().unwrap());
+        frame::special_offset_typesize(number_at(48), number_at(58))
     }
 }
 
-/// Make a change of the attached `frame`. `old` is what is known about it.
-///
-/// Only new chunks are written if the frame allows that, otherwise all of it. An error
-/// comes with what is known now if the frame is still the old one.
+/// Make a change of the attached `frame`. `old` is what is known about it, or `None` for a
+/// new one.
 pub(super) fn store_frame(
     frame: &AttachedFrame,
-    old: Option<&StoredFrame>,
+    old: Option<Stored>,
     change: &Change<'_>,
-) -> Result<StoredFrame, (&'static str, Option<Box<StoredFrame>>)> {
-    let mut unchanged = None;
-    let written = match frame.storage {
-        FrameStorage::Contiguous => store_contiguous_frame(frame, old, change, &mut unchanged),
-        FrameStorage::Sparse => frame::store_sframe(frame, old, change).map_err(Into::into),
-    };
-    written.map_err(|err| {
-        let err = match err {
-            StoreError::Locked => FRAME_LOCKED,
-            StoreError::NoRoom => NO_ROOM,
-            _ => "Failed to write attached frame",
-        };
-        (err, unchanged.map(Box::new))
+) -> Result<Stored, &'static str> {
+    let written = validate_info(&change.info).map_err(StoreError::from);
+    let written = written.and_then(|()| match (frame.storage, old) {
+        (FrameStorage::Contiguous, Some(Stored::InPlace(old))) => {
+            change_contiguous_frame(frame, &old, change).map(Stored::InPlace)
+        }
+        (FrameStorage::Contiguous, _) => {
+            let parts = frame::FrameParts::new(change.info, change.chunks, Some(change.edit));
+            replace_contiguous_frame(&parts, &frame.path, frame.offset)?;
+            Ok(Stored::InPlace(ContiguousFrame::open(
+                &frame.path,
+                frame.offset,
+            )?))
+        }
+        (FrameStorage::Sparse, old) => {
+            let old = match &old {
+                Some(Stored::Sparse(old)) => Some(&**old),
+                _ => None,
+            };
+            let stored = frame::store_sframe(frame, old, change)?;
+            Ok(Stored::Sparse(Arc::new(stored)))
+        }
+    });
+    written.map_err(|err| match err {
+        StoreError::Locked => FRAME_LOCKED,
+        StoreError::Changed => FRAME_CHANGED,
+        StoreError::NoRoom => NO_ROOM,
+        StoreError::TooLarge => TOO_LARGE,
+        StoreError::Unreadable(err) => err,
+        StoreError::Io(_) => "Failed to write attached frame",
     })
 }
 
-fn store_contiguous_frame(
-    frame: &AttachedFrame,
-    old: Option<&StoredFrame>,
-    change: &Change<'_>,
-    unchanged: &mut Option<StoredFrame>,
-) -> Result<StoredFrame, StoreError> {
-    validate_info(&change.info)?;
-    if let Some(old) = old {
-        if let Some(changed) = change_contiguous_frame(frame, old, change, unchanged)? {
-            return Ok(changed);
-        }
-    }
-    let parts = frame::FrameParts::new(change.info, change.edit.chunks_after(change.chunks));
-    let (mut stored, file) = replace_contiguous_frame(&parts, &frame.path, frame.offset)?;
-    stored.file = file;
-    Ok(stored)
-}
-
-/// Write only what is new, see [`frame_file`]. Returns `None` if the frame has to be
-/// written as a whole: the file is not exactly as `old` says, or cannot be changed.
+/// Write only what is new, see [`frame_file`].
 fn change_contiguous_frame(
     frame: &AttachedFrame,
-    old: &StoredFrame,
+    old: &ContiguousFrame,
     change: &Change<'_>,
-    unchanged: &mut Option<StoredFrame>,
-) -> Result<Option<StoredFrame>, StoreError> {
-    let Some(old_file) = old.file else {
-        return Ok(None);
-    };
-    // Frames without data have no chunks at all, whatever is in memory.
-    if old.offsets.len() != change.chunks.len() || old.typesize() != change.info.cparams.typesize {
-        return Ok(None);
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    let Ok((file, _change)) = open_frame_file_for_change(&frame.path, &options) else {
-        return Ok(None);
-    };
+) -> Result<ContiguousFrame, StoreError> {
+    let snapshot = &old.snapshot;
     // The other links are to keep what they have.
-    if old_file.has_other_links || FileIdentity::of(&file.metadata()?) != Some(old_file) {
-        return Ok(None);
+    if snapshot.typesize() != change.info.cparams.typesize || snapshot.has_other_links() {
+        return rewrite_contiguous_frame(frame, old, change);
     }
-    let _lock = lock_frame_for_writing(&file);
-    let (store, version) = match &old.in_place {
-        Some(in_place) => (in_place.store.clone(), in_place.version.clone()),
-        None => {
-            let Ok(store) = FrameStore::open(&frame.path, frame.offset, Default::default()) else {
-                return Ok(None);
-            };
-            let version = store.present();
-            if version.header() != old.header
-                || version.offsets() != old.offsets
-                || !old.tail.ends_with(version.trailer())
-            {
-                return Ok(None);
-            }
-            (Arc::new(store), Arc::downgrade(&version))
+    let edit = if change.chunks.is_of(&old.source) {
+        edit_of(change)
+    } else {
+        // Such as chunks without data, which only are in memory.
+        let new = change.edit.chunks_after(change.chunks.len());
+        let new = new.enumerate().map(|(idx, chunk)| {
+            let chunk = change.chunks.edited_chunk(chunk);
+            Ok((
+                idx,
+                Cow::Owned(chunk.map_err(StoreError::Unreadable)?.into_vec()),
+            ))
+        });
+        Edit {
+            deleted: (0..snapshot.offsets().len()).collect(),
+            inserted: new.collect::<Result<_, StoreError>>()?,
+            ..Edit::default()
         }
     };
-    let changed = store.change(&version, change);
-    // The file can be another one now. After an error it can have another time.
-    let metadata = std::fs::metadata(&frame.path);
-    let file = metadata.ok().and_then(|m| FileIdentity::of_written(&m));
-    let version = match changed {
-        Ok(version) => version,
-        Err(FrameError::Unknown(err)) => return Err(err.into()),
-        Err(err @ (FrameError::Io(_) | FrameError::NoRoom)) => {
-            // Not if a part of a large change is done.
-            if version.as_ptr() == Arc::as_ptr(&store.present()) {
-                *unchanged = Some(StoredFrame {
-                    file,
-                    in_place: Some(InPlace {
-                        store,
-                        version,
-                        frame_len: old.frame_len(),
-                    }),
-                    ..old.clone()
-                });
-            }
-            return Err(err.into());
-        }
-        Err(_) => return Ok(None),
+    let changed = {
+        let mut options = std::fs::OpenOptions::new();
+        let (file, _change) = open_frame_file_for_change(&frame.path, options.read(true))?;
+        let _lock = lock_frame_for_writing(&file);
+        let changed = old.store.change(snapshot, change, &edit);
+        // The file can be another one now. After an error it can have another time.
+        let _ = std::fs::metadata(&frame.path).map(|m| FileIdentity::of_written(&m));
+        changed
     };
-    Ok(Some(StoredFrame {
-        file,
-        header: version.header().to_vec(),
-        tail: Vec::new(),
-        offsets: version.offsets().to_vec(),
-        data_cbytes: version.cbytes(),
-        is_sparse: false,
-        in_place: Some(InPlace {
-            store,
-            frame_len: version.frame_len(),
-            version: Arc::downgrade(&version),
-        }),
-        is_only_read: false,
-    }))
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    match changed {
+        Ok(snapshot) => Ok(old.with_snapshot(snapshot)),
+        Err(FrameError::Io(err)) if matches!(err.kind(), PermissionDenied | ReadOnlyFilesystem) => {
+            rewrite_contiguous_frame(frame, old, change)
+        }
+        Err(FrameError::NotInPlace(_)) => rewrite_contiguous_frame(frame, old, change),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Put a new file in the place of the old one, if it is small.
+fn rewrite_contiguous_frame(
+    frame: &AttachedFrame,
+    old: &ContiguousFrame,
+    change: &Change<'_>,
+) -> Result<ContiguousFrame, StoreError> {
+    if old.snapshot.file_metadata()?.len() > REWRITE_LIMIT {
+        return Err(StoreError::TooLarge);
+    }
+    let parts = frame::FrameParts::new(change.info, change.chunks, Some(change.edit));
+    {
+        let mut options = std::fs::OpenOptions::new();
+        let (mut source, _change) = open_frame_file_for_change(&frame.path, options.read(true))?;
+        let _file_lock = old.snapshot.lock_file()?;
+        if !old.snapshot.is_present() {
+            return Err(StoreError::Changed);
+        }
+        let old_len = declared_frame_len(&mut source, frame.offset)?;
+        let old_frame = Some((source, frame.offset, old_len));
+        write_contiguous_frame_file(&parts, &frame.path, old_frame)?;
+    }
+    Ok(ContiguousFrame::open(&frame.path, frame.offset)?)
 }
 
 /// Replace the frame at `offset` in `path` and keep everything around it.
@@ -347,56 +471,6 @@ pub(super) fn read_unchanged_frame<T>(
     Err("Another process keeps changing the frame".into())
 }
 
-/// Read the frame at `offset`, and tell which file it is from.
-pub(super) fn read_declared_frame_from_file(
-    path: &Path,
-    offset: u64,
-) -> Result<(Vec<u8>, Option<FileIdentity>), String> {
-    let mut file = open_frame_file(path).map_err(|e| format!("Failed to read file: {e}"))?;
-    let _lock = lock_frame_for_reading(&file);
-    read_unchanged_frame(&mut file, offset, |file| read_whole_frame(file, offset))
-}
-
-fn read_whole_frame(
-    file: &mut std::fs::File,
-    offset: u64,
-) -> Result<(Vec<u8>, Option<FileIdentity>), String> {
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("Failed to read file metadata: {e}"))?;
-    // Before reading, so that changes by others meanwhile are noticed later.
-    let identity = FileIdentity::of(&metadata);
-    let file_len = metadata.len();
-    if offset > file_len {
-        return Err("Frame offset beyond end of file".into());
-    }
-    let remaining = file_len - offset;
-    let remaining_usize = usize::try_from(remaining)
-        .map_err(|_| "Frame is too large for this platform".to_string())?;
-    if remaining_usize == 0 {
-        return Ok((Vec::new(), identity));
-    }
-
-    let prefix_len = remaining_usize.min(frame::FRAME_HEADER_MIN_LEN);
-    let mut frame_buf = vec![0u8; prefix_len];
-    read_lazy_exact_at(file, offset, &mut frame_buf, "Failed to read frame")?;
-    let frame_len = frame::declared_frame_size_prefix(&frame_buf)
-        .ok_or_else(|| "Invalid frame: missing declared frame size".to_string())?;
-    if frame_len > remaining_usize {
-        return Err("Invalid frame size".into());
-    }
-    resize_zeroed_fallible(&mut frame_buf, frame_len, "frame")?;
-    if frame_len > prefix_len {
-        read_lazy_exact_at(
-            file,
-            offset + prefix_len as u64,
-            &mut frame_buf[prefix_len..],
-            "Failed to read frame",
-        )?;
-    }
-    Ok((frame_buf, identity))
-}
-
 /// Length of the frame at `offset`. The file may be replaced at any time, so
 /// whoever needs more of it has to go on with the same `file`.
 pub(super) fn declared_frame_len(file: &mut std::fs::File, offset: u64) -> std::io::Result<u64> {
@@ -474,12 +548,10 @@ fn read_declared_frame_from_reader_at<R: Read + Seek>(
 impl Schunk {
     /// Serialize to a contiguous frame in memory (b2frame format).
     ///
-    /// Methods of this type only accept metalayers that fit in a frame. If the public
-    /// `metalayers` or `vlmetalayers` were edited directly, use
-    /// [`frame::write_frame_to_writer`], which can also write to a `Vec`: it returns an
-    /// error for names that are too long, where this may panic or return an unreadable
-    /// frame.
-    pub fn to_contiguous_frame(&self) -> Vec<u8> {
+    /// This gives an error if chunks of an attached frame cannot be read, or if metalayers
+    /// that were edited directly do not fit in a frame. See
+    /// [`frame::write_frame_to_writer`] for frames that are too large for memory.
+    pub fn to_contiguous_frame(&self) -> std::io::Result<Vec<u8>> {
         frame::write_frame(self)
     }
 
@@ -510,7 +582,10 @@ impl Schunk {
 
     /// Return the exact serialized contiguous frame length in bytes.
     pub fn serialized_frame_len(&self) -> Result<i64, &'static str> {
-        i64::try_from(self.to_contiguous_frame().len()).map_err(|_| "Frame too large")
+        let contents = self.last_contents();
+        let layout = self.frame_parts(&contents).layout(false);
+        let layout = layout.map_err(|_| "Failed to read the chunks")?;
+        i64::try_from(layout.frame_len()).map_err(|_| "Frame too large")
     }
 
     /// The frame this schunk was read from if it still holds the same data.
@@ -624,24 +699,29 @@ impl Schunk {
 
     /// Open a b2frame file or sparse frame directory.
     ///
-    /// Changes of the returned schunk are written to the file at once. If the same
-    /// file is opened more than once, whoever writes last wins: the frame then
-    /// holds the chunks and metadata of that schunk. Whatever else is in the file
-    /// is kept, except for changes made to it during the write.
+    /// The chunks of a contiguous frame stay in the file and are read when they are used, so
+    /// opening it takes only its index and metadata. Only if the chunks may have different
+    /// sizes and C wrote them, their headers are read, too. A damaged chunk gives an error
+    /// when it is used. Sparse frames are read into memory.
+    ///
+    /// Changes of the returned schunk are written to the file at once. If somebody else
+    /// changed a contiguous frame meanwhile, like another process or another schunk of the
+    /// same file, the change is made to what the file has now, see [`Self::refresh`]. Two
+    /// processes should not write at the same time: one of them can get an error then. In
+    /// a sparse frame whoever writes last wins. Whatever else is in the file is kept.
     ///
     /// A contiguous frame is changed in place, see [`frame_file`]: only new chunks, the
     /// index and the metadata are written, where the present version of the frame has
     /// nothing. So the file has free space, which `cbytes` and [`Self::frame_len`]
     /// include, and which later changes use. If the process is killed or a write fails,
     /// the file has the frame from before or after the change. Only replacing more than
-    /// 64 MB of chunks at once is done in parts. After a power failure the file may not
-    /// be readable, and neither if two processes write it at the same time.
+    /// 64 MB of chunks at once is done in parts, if they keep their size. After a power
+    /// failure the file may not be readable.
     ///
-    /// The file is written as a whole and then replaced if metalayers get another
-    /// length or their number changes, if it is read-only or has other hard links, or
-    /// if somebody else changed it. If other data follow the frame in a file of more than
-    /// 64 MB, the frame can only use the space that it has, and changes that need more
-    /// give an error.
+    /// Up to 64 MB the file is written as a whole and then replaced if metalayers get
+    /// another length or their number changes, if it is read-only or has other hard links,
+    /// or if other data follow the frame and leave no room. In a larger file such changes
+    /// give an error. VL-metalayers never need a new file.
     ///
     /// A sparse frame directory is missing for a moment while it is replaced. Opening it
     /// waits for that, also if another process does it, and starts again if the
@@ -668,30 +748,40 @@ impl Schunk {
     }
 
     fn open_contiguous_frame_at(path: &Path, offset: u64) -> Result<Self, String> {
-        let (data, file) = read_declared_frame_from_file(path, offset)?;
-        let mut schunk = Self::from_contiguous_frame(&data)?;
-        // The frame was checked, but C leaves any size in one without data.
-        let header_len = i32::from_be_bytes(data[11..15].try_into().unwrap()) as usize;
-        let data_cbytes = match schunk.nbytes > 0 {
-            true => u64::from_be_bytes(data[39..47].try_into().unwrap()),
-            false => 0,
-        };
-        let (header, rest) = data.split_at(header_len);
-        let tail = rest.get(data_cbytes as usize..).unwrap_or_default();
-        let offsets = schunk.read_from.take().map_or(Vec::new(), |read| {
-            Arc::try_unwrap(read).map_or(Vec::new(), |read| read.offsets)
-        });
-        schunk.set_stored_frame(StoredFrame {
-            file,
-            header: header.to_vec(),
-            tail: tail.to_vec(),
-            offsets,
-            data_cbytes,
-            is_sparse: false,
-            in_place: None,
-            is_only_read: true,
-        });
+        let frame = ContiguousFrame::open(path, offset).map_err(|err| match err {
+            FrameError::Io(err) => format!("Failed to read file: {err}"),
+            err => err.to_string(),
+        })?;
+        let mut schunk = Self::from_contiguous_file(&frame)?;
         schunk.attach_frame(path.to_path_buf(), FrameStorage::Contiguous, offset);
+        Ok(schunk)
+    }
+
+    /// Everything but the attached path. This reads no chunks.
+    pub(super) fn from_contiguous_file(frame: &ContiguousFrame) -> Result<Self, String> {
+        let snapshot = &frame.snapshot;
+        frame.check_offsets()?;
+        let mut schunk = frame::schunk_from_header(snapshot.header(), snapshot.trailer())?;
+        let totals = frame.totals();
+        // C leaves a wrong total when it replaces chunks by others of another size. This
+        // version does not, and marks frames that it edited in place.
+        let is_by_c = snapshot.chunksize() == 0 && !snapshot.has_free_list();
+        let by_headers = match is_by_c {
+            true => Contents::stored_by_headers(frame.source(), totals),
+            false => None,
+        };
+        if is_by_c && by_headers.is_none() {
+            // Damaged chunks are errors once they are used. But without sizes no version of
+            // the format has marks for chunks in the index.
+            let marks = snapshot.chunk_offsets().iter().enumerate();
+            marks
+                .filter(|(_, &offset)| offset >> 63 != 0)
+                .try_for_each(|(idx, _)| frame.source().read_header(idx).map(|_| ()))?;
+        }
+        let contents = by_headers.unwrap_or_else(|| Contents::stored(frame.source(), totals));
+        schunk.set_totals(contents.totals());
+        let stored = Stored::InPlace(frame.clone());
+        schunk.backing = Backing::new(Arc::new(contents), Some(stored));
         Ok(schunk)
     }
 
@@ -711,7 +801,7 @@ impl Schunk {
     fn open_sparse_frame_at(path: &Path, offset: u64) -> Result<Self, String> {
         let (mut schunk, stored) = frame::read_stored_sframe_at(path, offset)?;
         schunk.read_from = None;
-        schunk.set_stored_frame(stored);
+        schunk.set_stored_frame(Stored::Sparse(Arc::new(stored)));
         schunk.attach_frame(path.to_path_buf(), FrameStorage::Sparse, offset);
         Ok(schunk)
     }
@@ -794,7 +884,7 @@ impl Schunk {
     /// What a frame is made of, with the chunks from [`Self::last_contents`].
     pub(super) fn frame_parts<'a>(&'a self, contents: &'a Contents) -> frame::FrameParts<'a> {
         let info = self.metadata().frame_info(contents.totals());
-        frame::FrameParts::new(info, contents.chunks().iter())
+        frame::FrameParts::new(info, contents, None)
     }
 }
 
@@ -1089,7 +1179,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trailing.b2frame");
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         frame.extend_from_slice(b"trailing bytes after first frame");
         std::fs::write(&path, frame).unwrap();
 
@@ -1127,11 +1217,11 @@ mod tests {
         let mut second = Schunk::new(CParams::default(), DParams::default());
         second.append_buffer(b"second frame").unwrap();
 
-        let first_frame = first.to_contiguous_frame();
+        let first_frame = first.to_contiguous_frame().unwrap();
         let second_offset = b"prefix".len() + first_frame.len();
         let mut file_data = b"prefix".to_vec();
         file_data.extend_from_slice(&first_frame);
-        file_data.extend_from_slice(&second.to_contiguous_frame());
+        file_data.extend_from_slice(&second.to_contiguous_frame().unwrap());
         file_data.extend_from_slice(b"trailing bytes");
 
         let dir = tempfile::tempdir().unwrap();
@@ -1191,8 +1281,8 @@ mod tests {
         let prefix = b"application-prefix";
         let target_offset = prefix.len() as u64;
         let mut file_data = prefix.to_vec();
-        file_data.extend_from_slice(&target.to_contiguous_frame());
-        file_data.extend_from_slice(&following.to_contiguous_frame());
+        file_data.extend_from_slice(&target.to_contiguous_frame().unwrap());
+        file_data.extend_from_slice(&following.to_contiguous_frame().unwrap());
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("embedded-mutation.b2frame");
@@ -1224,11 +1314,11 @@ mod tests {
         let mut second = Schunk::new(CParams::default(), DParams::default());
         second.append_buffer(b"second frame").unwrap();
 
-        let first_frame = first.to_contiguous_frame();
+        let first_frame = first.to_contiguous_frame().unwrap();
         let second_offset = b"prefix".len() + first_frame.len();
         let mut file_data = b"prefix".to_vec();
         file_data.extend_from_slice(&first_frame);
-        file_data.extend_from_slice(&second.to_contiguous_frame());
+        file_data.extend_from_slice(&second.to_contiguous_frame().unwrap());
         file_data.extend_from_slice(b"trailing bytes");
 
         let dir = tempfile::tempdir().unwrap();
@@ -1665,7 +1755,7 @@ mod tests {
         let mut schunk = schunk_with_typesize(1);
         schunk.append_buffer(&mixed_data(4000)).unwrap();
         schunk.append_buffer(&[5; 4000]).unwrap();
-        let other = schunk.to_contiguous_frame();
+        let other = schunk.to_contiguous_frame().unwrap();
 
         for (idx, mutate) in mutations.iter().enumerate() {
             for before in [&b""[..], &other] {

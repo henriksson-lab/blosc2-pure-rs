@@ -1049,11 +1049,14 @@ fn decompression_failure_keeps_completed_chunks_in_output_stream() {
     schunk.append_buffer(&first_chunk).unwrap();
     schunk.append_buffer(&second_chunk).unwrap();
     assert_eq!(schunk.chunksize, first_chunk.len());
-    let header_size =
-        i32::from_be_bytes(schunk.to_contiguous_frame()[11..15].try_into().unwrap()) as usize;
+    let header_size = i32::from_be_bytes(
+        schunk.to_contiguous_frame().unwrap()[11..15]
+            .try_into()
+            .unwrap(),
+    ) as usize;
     let second_chunk_start = header_size + schunk.chunk(0).unwrap().len();
     let second_chunk_end = second_chunk_start + schunk.chunk(1).unwrap().len();
-    let mut frame = schunk.to_contiguous_frame();
+    let mut frame = schunk.to_contiguous_frame().unwrap();
     frame[second_chunk_end - 1] ^= 0xff;
     fs::write(&compressed, frame).unwrap();
     fs::write(&restored, b"old destination").unwrap();
@@ -1183,7 +1186,7 @@ fn decompress_bytedelta_frame_that_needs_the_schunk_typesize() {
         schunk.append_buffer(&data).unwrap();
         let frame_path = dir.path().join(format!("bytedelta{typesize}.b2frame"));
         let output_path = dir.path().join(format!("bytedelta{typesize}.out"));
-        fs::write(&frame_path, schunk.to_contiguous_frame()).unwrap();
+        fs::write(&frame_path, schunk.to_contiguous_frame().unwrap()).unwrap();
         assert_success(run([
             OsStr::new("decompress"),
             frame_path.as_os_str(),

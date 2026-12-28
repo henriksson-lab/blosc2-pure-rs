@@ -88,7 +88,7 @@ fn guard() -> impl Sized {
 #[test]
 fn damaged_headers_and_trailers() {
     let _guard = guard();
-    let frame = schunk_of(1).to_contiguous_frame();
+    let frame = schunk_of(1).to_contiguous_frame().unwrap();
     let mut bad = frame.clone();
     bad[2] ^= 1;
     assert_refused(&bad, "magic");
@@ -163,7 +163,7 @@ fn with_offsets(frame: &[u8], start: usize, offsets: &[i64]) -> Vec<u8> {
 #[test]
 fn damaged_chunk_offsets() {
     let _guard = guard();
-    let frame = schunk_of(32).to_contiguous_frame();
+    let frame = schunk_of(32).to_contiguous_frame().unwrap();
     let start = offsets_pos(&frame);
     let data_len = (start - header_len(&frame)) as i64;
     let offsets = Schunk::from_contiguous_frame(&frame)
@@ -224,7 +224,7 @@ fn damaged_metalayers() {
     schunk
         .add_metalayer("ovrfl", &[0xde, 0xad, 0xbe, 0xef])
         .unwrap();
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
     let pos = content_len_pos(&frame, "ovrfl", 4).unwrap();
     for len in [1 << 28, i32::MAX as u32, u32::MAX, 1 << 31] {
         let mut bad = frame.clone();
@@ -235,7 +235,7 @@ fn damaged_metalayers() {
     let mut schunk = schunk_of(4);
     let content: Vec<u8> = (0..64).map(|i| 0xa5 ^ i).collect();
     schunk.add_vlmetalayer("vlovr", &content).unwrap();
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
     // The content is a chunk, and longer than its data.
     let pos = (64..=128)
         .find_map(|len| content_len_pos(&frame, "vlovr", len))
@@ -275,7 +275,7 @@ fn metalayers_of_wrong_or_no_size() {
         let rc = blosc2_vlmeta_update(&mut schunk, "empty", &large, cparams);
         assert_eq!(rc, BLOSC2_ERROR_INVALID_PARAM);
     }
-    let opened = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+    let opened = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
     assert_eq!(opened.metalayer("empty"), Some(&[][..]));
     assert_eq!(opened.vlmetalayer("empty"), Some(&[][..]));
 }
@@ -284,7 +284,7 @@ fn metalayers_of_wrong_or_no_size() {
 #[test]
 fn chunk_that_claims_to_be_larger_than_the_frame() {
     let _guard = guard();
-    let mut frame = schunk_of(2).to_contiguous_frame();
+    let mut frame = schunk_of(2).to_contiguous_frame().unwrap();
     let path = temp_path("cbytes");
     std::fs::write(&path, &frame).unwrap();
     let lazy = Schunk::open_lazy_frame(&path).unwrap();
@@ -343,7 +343,7 @@ fn inserted_chunk_after_opening_again() {
 fn chunk_indexes_out_of_range() {
     let _guard = guard();
     let path = temp_path("index");
-    let frame = schunk_of(1).to_contiguous_frame();
+    let frame = schunk_of(1).to_contiguous_frame().unwrap();
     std::fs::write(&path, &frame).unwrap();
     let lazy = Schunk::open_lazy_frame(&path).unwrap();
     for (mut schunk, what) in [
@@ -457,7 +457,7 @@ fn damaged_b2nd_metadata() {
         for &pos in zeros {
             put(&mut bad, pos, 0);
         }
-        let mut frame = array.to_contiguous_frame();
+        let mut frame = array.to_contiguous_frame().unwrap();
         let pos = frame
             .windows(encoded.len())
             .position(|part| part == encoded);
@@ -465,7 +465,7 @@ fn damaged_b2nd_metadata() {
         assert!(B2ndArray::from_contiguous_frame(&frame).is_err());
         let mut schunk = Schunk::from_contiguous_frame(&frame).unwrap();
         assert!(B2ndArray::from_schunk(schunk.clone()).is_err());
-        schunk = Schunk::from_contiguous_frame(&array.to_contiguous_frame()).unwrap();
+        schunk = Schunk::from_contiguous_frame(&array.to_contiguous_frame().unwrap()).unwrap();
         assert!(schunk.update_metalayer("b2nd", &bad).is_ok());
         assert!(B2ndArray::from_schunk(schunk).is_err());
         #[cfg(feature = "_ffi")]

@@ -65,7 +65,7 @@ pub(in crate::schunk) fn read_frame_chunk_header(data: &[u8]) -> Result<ChunkHea
 
 /// Whether this is a repeated value of size 0. Readers replace it by an empty
 /// chunk that can be decompressed.
-pub(super) fn is_empty_repeat_chunk(ch: &ChunkHeader) -> bool {
+pub(in crate::schunk) fn is_empty_repeat_chunk(ch: &ChunkHeader) -> bool {
     ch.is_extended() && ch.special_type() == BLOSC2_SPECIAL_VALUE && ch.nbytes == 0
 }
 
@@ -228,49 +228,18 @@ fn copy_frame_chunk(
     copy_fallible(chunk)
 }
 
-/// Read a frame and return a Schunk.
-pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
-    if data.len() < FRAME_HEADER_MIN_LEN {
-        return Err("Frame too small".into());
-    }
+/// What the first [`FRAME_HEADER_MIN_LEN`] bytes of a frame say, except for its length.
+struct FrameFields {
+    cparams: CParams,
+    nbytes: i64,
+    cbytes: i64,
+    chunksize: usize,
+    frame_vlblocks: bool,
+    variable_chunks: bool,
+    has_vlmeta: bool,
+}
 
-    // Parse header
-    // [0] fixarray marker
-    if data[0] != MSGPACK_FIXARRAY_14 {
-        return Err(format!("Invalid frame marker: 0x{:02X}", data[0]));
-    }
-
-    // [1-9] magic
-    if data[1] != MSGPACK_STR8 || &data[2..10] != FRAME_MAGIC {
-        return Err("Invalid frame magic".into());
-    }
-
-    // [10-14] header_size
-    if data[10] != MSGPACK_INT32 {
-        return Err("Expected int32 for header_size".into());
-    }
-    let header_size_i32 = i32::from_be_bytes(data[11..15].try_into().unwrap());
-    if header_size_i32 < FRAME_HEADER_MIN_LEN as i32 {
-        return Err("Invalid frame header size".into());
-    }
-    let header_size = header_size_i32 as usize;
-    if header_size > data.len() {
-        return Err("Frame truncated before data section".into());
-    }
-    let metalayers = parse_metalayers(&data[..header_size])?;
-
-    // [15-23] frame_size
-    if data[15] != MSGPACK_UINT64 {
-        return Err("Expected uint64 for frame_size".into());
-    }
-    let frame_size = u64::from_be_bytes(data[16..24].try_into().unwrap());
-    if frame_size < header_size as u64 || frame_size > data.len() as u64 {
-        return Err("Invalid frame size".into());
-    }
-    if frame_size != data.len() as u64 {
-        return Err("Invalid frame size".into());
-    }
-
+fn parse_frame_fields(data: &[u8]) -> Result<FrameFields, String> {
     // [24-28] flags string
     if data[24] != MSGPACK_STR4 {
         return Err("Expected fixstr(4) for flags".into());
@@ -374,6 +343,109 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
     let nfilters = nfilters as usize;
     let (filters, filters_meta) = read_frame_filters(data, 71, 79, nfilters);
     let use_dict = data[FRAME_OTHER_FLAGS2] & 0x01 != 0;
+    let cparams = CParams {
+        compcode,
+        clevel,
+        typesize,
+        blocksize,
+        splitmode,
+        filters,
+        filters_meta,
+        compcode_meta,
+        use_dict,
+        // C ignores the thread counts in the header.
+        nthreads: compress::blosc2_get_nthreads(),
+        ..Default::default()
+    };
+    Ok(FrameFields {
+        cparams,
+        nbytes,
+        cbytes,
+        chunksize,
+        frame_vlblocks,
+        variable_chunks,
+        has_vlmeta,
+    })
+}
+
+/// A schunk with everything that header and trailer of a frame tell, but without chunks.
+/// The length of the header must be right.
+pub(in crate::schunk) fn schunk_from_header(
+    header: &[u8],
+    trailer: &[u8],
+) -> Result<Schunk, String> {
+    if header.len() < FRAME_HEADER_MIN_LEN {
+        return Err("Frame too small".into());
+    }
+    let metalayers = parse_metalayers(header)?;
+    let fields = parse_frame_fields(header)?;
+    let parsed_vlmetalayers = parse_vlmetalayers(trailer, fields.has_vlmeta)?;
+    let dparams = DParams {
+        nthreads: compress::blosc2_get_nthreads(),
+        ..Default::default()
+    };
+    let mut schunk = Schunk::new(fields.cparams, dparams);
+    schunk.chunksize = fields.chunksize;
+    schunk.variable_chunks = fields.variable_chunks;
+    schunk.metalayers = metalayers;
+    schunk.vlmetalayers = parsed_vlmetalayers.layers;
+    schunk.vlmetalayer_encoded = parsed_vlmetalayers.encoded;
+    Ok(schunk)
+}
+
+/// Read a frame and return a Schunk.
+pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
+    if data.len() < FRAME_HEADER_MIN_LEN {
+        return Err("Frame too small".into());
+    }
+
+    // Parse header
+    // [0] fixarray marker
+    if data[0] != MSGPACK_FIXARRAY_14 {
+        return Err(format!("Invalid frame marker: 0x{:02X}", data[0]));
+    }
+
+    // [1-9] magic
+    if data[1] != MSGPACK_STR8 || &data[2..10] != FRAME_MAGIC {
+        return Err("Invalid frame magic".into());
+    }
+
+    // [10-14] header_size
+    if data[10] != MSGPACK_INT32 {
+        return Err("Expected int32 for header_size".into());
+    }
+    let header_size_i32 = i32::from_be_bytes(data[11..15].try_into().unwrap());
+    if header_size_i32 < FRAME_HEADER_MIN_LEN as i32 {
+        return Err("Invalid frame header size".into());
+    }
+    let header_size = header_size_i32 as usize;
+    if header_size > data.len() {
+        return Err("Frame truncated before data section".into());
+    }
+    let metalayers = parse_metalayers(&data[..header_size])?;
+
+    // [15-23] frame_size
+    if data[15] != MSGPACK_UINT64 {
+        return Err("Expected uint64 for frame_size".into());
+    }
+    let frame_size = u64::from_be_bytes(data[16..24].try_into().unwrap());
+    if frame_size < header_size as u64 || frame_size > data.len() as u64 {
+        return Err("Invalid frame size".into());
+    }
+    if frame_size != data.len() as u64 {
+        return Err("Invalid frame size".into());
+    }
+
+    let FrameFields {
+        cparams,
+        nbytes,
+        cbytes,
+        chunksize,
+        frame_vlblocks,
+        variable_chunks,
+        has_vlmeta,
+    } = parse_frame_fields(data)?;
+    let (typesize, blocksize) = (cparams.typesize, cparams.blocksize);
     // Now we need to find and read the chunks
     // The offset index is after the data chunks
     // First, find data start (= header_size) and read the offset index
@@ -600,20 +672,6 @@ pub fn read_frame(data: &[u8]) -> Result<Schunk, String> {
     }
     let parsed_vlmetalayers =
         parse_vlmetalayers(&data[trailer_start..frame_size as usize], has_vlmeta)?;
-    let cparams = CParams {
-        compcode,
-        clevel,
-        typesize,
-        blocksize,
-        splitmode,
-        filters,
-        filters_meta,
-        compcode_meta,
-        use_dict,
-        // C ignores the thread counts in the header.
-        nthreads: compress::blosc2_get_nthreads(),
-        ..Default::default()
-    };
     let dparams = DParams {
         nthreads: compress::blosc2_get_nthreads(),
         ..Default::default()
@@ -657,7 +715,7 @@ mod tests {
         schunk.append_buffer(b"short").unwrap();
         schunk.append_buffer(b"secondchunk").unwrap();
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let cbytes = i64::from_be_bytes(frame[39..47].try_into().unwrap()) as usize;
         let data_end = header_size + cbytes;
@@ -746,7 +804,7 @@ mod tests {
     fn test_indexed_frame_rejects_huge_chunk_offsets_without_panic() {
         let mut schunk = Schunk::new(CParams::default(), DParams::default());
         schunk.append_buffer(b"payload").unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let cbytes = i64::from_be_bytes(frame[39..47].try_into().unwrap()) as usize;
         let data_end = header_size + cbytes;
@@ -776,7 +834,7 @@ mod tests {
     fn test_frame_rejects_vlblocks_flag_mismatch() {
         let mut regular = Schunk::new(CParams::default(), DParams::default());
         regular.append_buffer(b"regular payload").unwrap();
-        let mut regular_frame = regular.to_contiguous_frame();
+        let mut regular_frame = regular.to_contiguous_frame().unwrap();
         regular_frame[25] |= FRAME_VL_BLOCKS;
         assert_eq!(
             Schunk::from_contiguous_frame(&regular_frame).err(),
@@ -796,7 +854,7 @@ mod tests {
         variable_regular
             .append_buffer(b"longer regular payload")
             .unwrap();
-        let mut variable_regular_frame = variable_regular.to_contiguous_frame();
+        let mut variable_regular_frame = variable_regular.to_contiguous_frame().unwrap();
         assert_ne!(variable_regular_frame[25] & FRAME_VARIABLE_CHUNKS, 0);
         variable_regular_frame[25] |= FRAME_VL_BLOCKS;
         let restored = Schunk::from_contiguous_frame(&variable_regular_frame).unwrap();
@@ -850,7 +908,7 @@ mod tests {
         vlblocks
             .append_vlblocks(&[b"red\0".as_slice(), b"green\0".as_slice()])
             .unwrap();
-        let mut vl_frame = vlblocks.to_contiguous_frame();
+        let mut vl_frame = vlblocks.to_contiguous_frame().unwrap();
         vl_frame[25] &= !FRAME_VL_BLOCKS;
         assert_eq!(
             Schunk::from_contiguous_frame(&vl_frame).err(),
@@ -879,7 +937,7 @@ mod tests {
         let data: Vec<u8> = (0..128u32).flat_map(|i| i.to_le_bytes()).collect();
         schunk.append_buffer(&data).unwrap();
 
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         frame[48..52].copy_from_slice(&1i32.to_be_bytes());
         let restored = Schunk::from_contiguous_frame(&frame).unwrap();
         assert_eq!(restored.cparams.typesize, 1);
@@ -952,7 +1010,7 @@ mod tests {
         schunk
             .append_vlblocks(&[&[1u8; 40][..], &[2u8; 50][..]])
             .unwrap();
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         let pos = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let nbytes = schunk.cbytes as i32 - BLOSC_EXTENDED_HEADER_LENGTH as i32;
         frame[pos + BLOSC2_CHUNK_FLAGS] |= BLOSC_MEMCPYED;
@@ -983,7 +1041,7 @@ mod tests {
         let mut schunk = Schunk::new(cparams, DParams::default());
         let data: Vec<u8> = (0..1000u32).flat_map(|i| i.to_le_bytes()).collect();
         schunk.append_buffer(&data).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
 
         let mut bad_total_nbytes = frame.clone();
         bad_total_nbytes[30..38].copy_from_slice(&(schunk.nbytes + 1).to_be_bytes());
@@ -1007,7 +1065,7 @@ mod tests {
         let mut schunk = Schunk::new(cparams.clone(), DParams::default());
         let data: Vec<u8> = (0..1000u32).flat_map(|i| i.to_le_bytes()).collect();
         schunk.append_buffer(&data).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
 
         let mut bad_typesize = frame.clone();
@@ -1034,7 +1092,7 @@ mod tests {
             DParams::default(),
         );
         memcpy_schunk.append_buffer(&data).unwrap();
-        let mut memcpy_frame = memcpy_schunk.to_contiguous_frame();
+        let mut memcpy_frame = memcpy_schunk.to_contiguous_frame().unwrap();
         let memcpy_header_size =
             i32::from_be_bytes(memcpy_frame[11..15].try_into().unwrap()) as usize;
         memcpy_frame[memcpy_header_size + BLOSC2_CHUNK_FLAGS] =
@@ -1052,7 +1110,7 @@ mod tests {
         special_schunk.append_buffer(b"alpha").unwrap();
         special_schunk.append_buffer(&[0u8; 8]).unwrap();
         special_schunk.append_buffer(b"charlie-charlie").unwrap();
-        let mut special_frame = special_schunk.to_contiguous_frame();
+        let mut special_frame = special_schunk.to_contiguous_frame().unwrap();
         let special_header_size =
             i32::from_be_bytes(special_frame[11..15].try_into().unwrap()) as usize;
         let special_pos = special_header_size + special_schunk.stored_chunks()[0].len();
@@ -1143,7 +1201,8 @@ mod tests {
         );
         schunk.append_chunk(&first).unwrap();
         schunk.append_chunk(&second).unwrap();
-        let restored = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        let restored =
+            Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
         assert_eq!(restored.chunk(0).unwrap(), first.as_slice());
         assert_eq!(restored.chunk(1).unwrap(), second.as_slice());
         assert_eq!(restored.decompress_chunk(0).unwrap(), first_data);
@@ -1164,7 +1223,7 @@ mod tests {
             DParams::default(),
         );
         memcpy_schunk.append_buffer(&data).unwrap();
-        let frame = memcpy_schunk.to_contiguous_frame();
+        let frame = memcpy_schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let old_cbytes = i64::from_be_bytes(frame[39..47].try_into().unwrap()) as usize;
         let chunk_cbytes = i32::from_le_bytes(
@@ -1197,32 +1256,14 @@ mod tests {
     fn test_eager_frame_read_rejects_declared_size_beyond_file() {
         let mut schunk = Schunk::new(CParams::default(), DParams::default());
         schunk.append_buffer(b"small").unwrap();
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         frame[16..24].copy_from_slice(&(1u64 << 40).to_be_bytes());
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge-declared.b2frame");
         std::fs::write(&path, &frame).unwrap();
-        let err = crate::schunk::storage::read_declared_frame_from_file(&path, 0).unwrap_err();
-        assert_eq!(err, "Invalid frame size");
-    }
-
-    #[test]
-    #[ignore = "needs more than 1 GiB of memory"]
-    fn test_eager_frame_read_accepts_more_than_one_gib() {
-        let mut schunk = Schunk::new(CParams::default(), DParams::default());
-        schunk.append_buffer(b"small").unwrap();
-        let mut frame = schunk.to_contiguous_frame();
-        let declared = (1u64 << 30) + 1;
-        frame[16..24].copy_from_slice(&declared.to_be_bytes());
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("large.b2frame");
-        std::fs::write(&path, &frame).unwrap();
-        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_len(declared).unwrap();
-        let data = crate::schunk::storage::read_declared_frame_from_file(&path, 0).unwrap();
-        assert_eq!(data.0.len() as u64, declared);
+        let err = Schunk::open(path.to_str().unwrap()).err().unwrap();
+        assert_eq!(err, "Invalid frame: invalid header or cut off");
     }
 
     #[test]
@@ -1241,7 +1282,7 @@ mod tests {
 
         let mut schunk = Schunk::new(CParams::default(), DParams::default());
         schunk.append_buffer(b"future-version").unwrap();
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         frame[header_size + BLOSC2_CHUNK_VERSION] = BLOSC2_VERSION_FORMAT.wrapping_add(1);
         assert_eq!(
@@ -1266,7 +1307,7 @@ mod tests {
         let mut schunk = schunk_with_typesize(1);
         schunk.append_buffer(&mixed_data(100)).unwrap();
         schunk.append_buffer(&mixed_data(300)).unwrap();
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let offsets_start = header_size + schunk.cbytes as usize;
         frame[offsets_start + 4..offsets_start + 8].fill(0);

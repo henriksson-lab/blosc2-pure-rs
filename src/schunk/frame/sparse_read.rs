@@ -547,7 +547,6 @@ pub(in crate::schunk) fn read_stored_sframe_at(
         tail: tail.to_vec(),
         data_cbytes: data_cbytes.unwrap_or(0),
         is_sparse: true,
-        in_place: None,
         is_only_read: true,
         // Without the empty chunks at the end that were left out.
         offsets: {
@@ -569,7 +568,8 @@ fn stored_sframe_cbytes(schunk: &Schunk, index: &SframeIndex<()>) -> Option<u64>
     }
     let mut used = std::collections::HashSet::with_capacity(index.offsets.len());
     let mut data_cbytes = 0u64;
-    for (chunk, &offset) in contents.chunks().iter().zip(&index.offsets) {
+    for (idx, &offset) in index.offsets.iter().enumerate() {
+        let chunk = &contents.chunk(idx).ok()?;
         if special_type_from_offset(offset).is_none() {
             // C cannot read a special chunk from a file, so that one is replaced too.
             if !used.insert(offset) || materialized_nbytes(chunk).is_some() {

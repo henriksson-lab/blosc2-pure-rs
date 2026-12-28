@@ -121,7 +121,7 @@ fn check(
         let mut lists: Vec<_> = lists.iter_mut().map(|axis| axis.as_mut_ptr()).collect();
         let mut sizes: Vec<i64> = selection.iter().map(|axis| axis.len() as i64).collect();
         let mut shape = sizes.clone();
-        let mut frame = array.to_contiguous_frame();
+        let mut frame = array.to_contiguous_frame().unwrap();
         let mut dest = vec![0u8; read.len()];
         unsafe {
             use common::ffi;

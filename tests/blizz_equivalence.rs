@@ -610,7 +610,7 @@ fn frames_work_both_ways() {
         }
         let path = dir.path().join(format!("rust-{round}"));
         let urlpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         // SAFETY: valid arguments. `frame` lives longer than the super-chunk.
         unsafe {
             let c_schunk = if sparse {
@@ -841,7 +841,7 @@ fn arrays_work_both_ways() {
             }
             assert_eq!(ffi::b2nd_free(theirs), 0);
             let mut rust = B2ndArray::from_contiguous_frame(&copy).unwrap();
-            let mut frame = ours.to_contiguous_frame();
+            let mut frame = ours.to_contiguous_frame().unwrap();
             let mut c = std::ptr::null_mut();
             let code = ffi::b2nd_from_cframe(frame.as_mut_ptr(), frame.len() as i64, true, &mut c);
             assert_eq!(code, 0);

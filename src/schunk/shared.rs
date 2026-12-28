@@ -1,6 +1,7 @@
 //! The chunks behind a schunk, which an array shares with its B2ND views.
 
 use super::*;
+use crate::b2nd::{array_meta, B2ndMeta};
 
 /// Chunks of an array and its views, and the frame that all of them write to.
 ///
@@ -10,7 +11,8 @@ pub(super) struct Backing {
     /// This lock only guards the fields. Nothing is compressed, decompressed or
     /// written to disk while it is held.
     pub(super) state: Mutex<BackingState>,
-    writer_done: Condvar,
+    /// Of these siblings. A contiguous frame has its own.
+    turns: Arc<WriterTurns>,
 }
 
 pub(super) struct BackingState {
@@ -21,35 +23,62 @@ pub(super) struct BackingState {
     /// stay as they were before, but views must not be used any longer.
     outdated: bool,
     /// What the attached frame was last seen to be like.
-    stored: Option<Arc<StoredFrame>>,
+    stored: Option<Stored>,
+    /// Counts how often the frame was read again because somebody else changed it.
+    refreshes: u64,
     /// Metadata of the array for the frame, which views leave alone. Only kept while
     /// an attached array may have views.
     metadata: Option<Arc<OwnedMetadata>>,
-    /// Writers take turns in the order of their tickets.
-    next_ticket: u64,
-    current_ticket: u64,
-}
-
-impl BackingState {
-    fn is_being_written(&self) -> bool {
-        self.current_ticket != self.next_ticket
-    }
 }
 
 impl Backing {
-    pub(super) fn new(contents: Arc<Contents>, stored: Option<Arc<StoredFrame>>) -> Arc<Self> {
+    pub(super) fn new(contents: Arc<Contents>, stored: Option<Stored>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(BackingState {
                 contents,
                 changes: 0,
                 outdated: false,
                 stored,
+                refreshes: 0,
                 metadata: None,
-                next_ticket: 0,
-                current_ticket: 0,
             }),
-            writer_done: Condvar::new(),
+            turns: Arc::default(),
         })
+    }
+}
+
+/// Writers take turns in the order of their tickets.
+#[derive(Debug, Default)]
+pub(super) struct WriterTurns {
+    tickets: Mutex<Tickets>,
+    writer_done: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Tickets {
+    next: u64,
+    current: u64,
+}
+
+impl WriterTurns {
+    /// Shared by all that have a frame of this file attached. Nobody changes the frame
+    /// between the time when one of them reads its present version and writes the new one.
+    /// Other names of the file have turns of their own; those writers may get an error.
+    pub(super) fn of_file(path: &Path) -> Arc<Self> {
+        static TURNS: Mutex<std::collections::BTreeMap<PathBuf, Weak<WriterTurns>>> =
+            Mutex::new(std::collections::BTreeMap::new());
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mut all = lock_recovering(&TURNS);
+        if let Some(turns) = all.get(&path).and_then(Weak::upgrade) {
+            return turns;
+        }
+        // Now and then, so that it takes no time for many files.
+        if all.len().is_power_of_two() {
+            all.retain(|_, turns| turns.strong_count() > 0);
+        }
+        let turns = Arc::default();
+        all.insert(path, Arc::downgrade(&turns));
+        turns
     }
 }
 
@@ -58,46 +87,46 @@ thread_local! {
     pub(super) static WRITER_CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The right to change shared chunks, given back on drop.
+/// The right to change shared chunks or a frame file, given back on drop.
 ///
 /// A thread with a claim never waits for another one, and neither do the worker
 /// threads of this crate, which a writer may be waiting for. So writers cannot
 /// wait for each other in a circle; callbacks that write get an error instead.
 pub(crate) struct WriterClaim {
-    backing: Arc<Backing>,
+    turns: Arc<WriterTurns>,
 }
 
 impl WriterClaim {
-    fn new(backing: Arc<Backing>) -> Result<Self, &'static str> {
+    fn new(turns: Arc<WriterTurns>) -> Result<Self, &'static str> {
         let may_wait = WRITER_CLAIMS.get() == 0 && !compress::is_library_worker();
-        let mut state = lock_recovering(&backing.state);
-        if state.is_being_written() && !may_wait {
+        let mut tickets = lock_recovering(&turns.tickets);
+        if tickets.current != tickets.next && !may_wait {
             return Err(BEING_CHANGED);
         }
-        let ticket = state.next_ticket;
-        state.next_ticket += 1;
-        while state.current_ticket != ticket {
-            state = backing
+        let ticket = tickets.next;
+        tickets.next += 1;
+        while tickets.current != ticket {
+            tickets = turns
                 .writer_done
-                .wait(state)
+                .wait(tickets)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        drop(state);
+        drop(tickets);
         WRITER_CLAIMS.set(WRITER_CLAIMS.get() + 1);
-        Ok(Self { backing })
+        Ok(Self { turns })
     }
 }
 
 impl Drop for WriterClaim {
     fn drop(&mut self) {
-        lock_recovering(&self.backing.state).current_ticket += 1;
-        self.backing.writer_done.notify_all();
+        lock_recovering(&self.turns.tickets).current += 1;
+        self.turns.writer_done.notify_all();
         WRITER_CLAIMS.set(WRITER_CLAIMS.get() - 1);
     }
 }
 
 const BEING_CHANGED: &str =
-    "B2ND array is being changed: a callback cannot write to the array or its views";
+    "B2ND array is being changed: a callback cannot write to the array, its views or its file";
 
 const VIEW_OUTDATED: &str =
     "B2ND view is outdated: the viewed array changed its shape, or added, removed or reordered chunks";
@@ -134,12 +163,12 @@ impl Schunk {
     }
 
     /// The attached frame as it was last written or read.
-    pub(super) fn stored_frame(&self) -> Option<Arc<StoredFrame>> {
+    pub(super) fn stored_frame(&self) -> Option<Stored> {
         lock_recovering(&self.backing.state).stored.clone()
     }
 
-    pub(super) fn set_stored_frame(&self, stored: StoredFrame) {
-        lock_recovering(&self.backing.state).stored = Some(Arc::new(stored));
+    pub(super) fn set_stored_frame(&self, stored: Stored) {
+        lock_recovering(&self.backing.state).stored = Some(stored);
     }
 
     /// Metadata of the frame for changes through a view.
@@ -171,12 +200,22 @@ impl Schunk {
         if state.changes == self.seen_changes {
             return Ok(());
         }
+        let refreshed = match state.refreshes == self.seen_refreshes || self.is_view {
+            true => None,
+            false => state.metadata.clone(),
+        };
+        self.seen_refreshes = state.refreshes;
         let (changes, totals) = (state.changes, *state.contents.totals());
         drop(state);
         self.seen_changes = changes;
         self.set_totals(&totals);
         (self.chunksize, self.variable_chunks) =
             ChunksizeRule::Derived.chunksize_after(self.chunksize, false, &totals);
+        if let Some(metadata) = refreshed {
+            // A view did it, whose metalayers are not those of the frame.
+            let layers = metadata.layers.clone();
+            (self.metalayers, self.vlmetalayers, self.vlmetalayer_encoded) = layers;
+        }
         self.read_from = None;
         self.borrowed_frame = None;
         Ok(())
@@ -186,14 +225,113 @@ impl Schunk {
     /// so until the claim is dropped. The change itself is one [`Self::apply`], and
     /// siblings see nothing of it before.
     ///
-    /// Without siblings there is nothing to claim.
+    /// Without siblings or a contiguous frame there is nothing to claim. If somebody else
+    /// changed the frame in the file, its present version is read first, so the change
+    /// adds to theirs. Within this process nobody else can do so until the claim is
+    /// dropped. If another process does, the change gives an error.
     pub(crate) fn begin_write(&mut self) -> Result<Option<WriterClaim>, &'static str> {
-        let claim = match self.has_siblings() {
-            true => Some(WriterClaim::new(Arc::clone(&self.backing))?),
-            false => None,
+        let turns = match self.stored_frame() {
+            Some(Stored::InPlace(frame)) => Some(frame.turns()),
+            _ => self.has_siblings().then(|| self.backing.turns.clone()),
         };
+        let claim = turns.map(WriterClaim::new).transpose()?;
         self.follow_siblings()?;
+        self.follow_file()?;
         Ok(claim)
+    }
+
+    /// Go on with the present version of an attached frame if somebody else changed it,
+    /// like another process or another handle of the same file. Tells whether that is so.
+    ///
+    /// Every change does this first. Reading does not: it goes on with the version that
+    /// this schunk knows, or gives an error once its chunks are overwritten, which only
+    /// other processes do.
+    ///
+    /// Parameters that were set here stay, and metalayers come from the file. B2ND views
+    /// follow if the array kept its shape, and are outdated otherwise. Sparse frames are not
+    /// refreshed yet.
+    pub fn refresh(&mut self) -> Result<bool, &'static str> {
+        let before = match self.stored_frame() {
+            Some(Stored::InPlace(frame)) => frame,
+            _ => return Ok(false),
+        };
+        let _claim = self.begin_write()?;
+        Ok(match self.stored_frame() {
+            Some(Stored::InPlace(frame)) => !frame.is_same_version(&before),
+            _ => true,
+        })
+    }
+
+    /// Changes whenever [`Self::refresh`] or a change finds another version in the file.
+    pub(crate) fn refreshes(&self) -> u64 {
+        self.seen_refreshes
+    }
+
+    fn follow_file(&mut self) -> Result<(), &'static str> {
+        let Some(Stored::InPlace(old)) = self.stored_frame() else {
+            return Ok(());
+        };
+        let Some(frame) = old.refreshed()? else {
+            return Ok(());
+        };
+        let fresh = Self::from_contiguous_file(&frame)
+            .map_err(|_| "Somebody else changed the frame, and it cannot be read now")?;
+        if fresh.cparams.typesize != self.cparams.typesize {
+            return Err("Somebody else put a frame with another typesize in the file");
+        }
+        let contents = fresh.last_contents();
+        let layers = (
+            fresh.metalayers.clone(),
+            fresh.vlmetalayers.clone(),
+            fresh.vlmetalayer_encoded.clone(),
+        );
+        let viewed = self.viewed_metadata();
+        let is_same_shape = {
+            let viewed = viewed.as_ref().filter(|_| self.is_view);
+            let old = viewed.map_or(&self.metalayers, |viewed| &viewed.layers.0);
+            let old = array_meta(old, &self.cparams);
+            let new = array_meta(&layers.0, &self.cparams);
+            if let Some(old) = &old {
+                let is_same_grid = |new: &B2ndMeta| {
+                    new.chunkshape == old.chunkshape && new.blockshape == old.blockshape
+                };
+                if !new.as_ref().is_some_and(is_same_grid) {
+                    return Err("Somebody else put another array in the frame file");
+                }
+            }
+            contents.len() == self.last_contents().len()
+                && fresh.chunksize == self.current_chunksize().0
+                && old.map(|meta| meta.shape) == new.map(|meta| meta.shape)
+        };
+        if !is_same_shape && self.is_view_of_attached_frame() {
+            return Err(VIEW_OUTDATED);
+        }
+        let totals = *contents.totals();
+        let viewed = viewed.map(|viewed| Arc::new(viewed.with_layers(layers.clone())));
+        let is_shared = !is_same_shape && self.has_siblings();
+        let backing = Arc::clone(&self.backing);
+        let mut state = lock_recovering(&backing.state);
+        if !is_shared {
+            state.contents = contents;
+            state.stored = Some(Stored::InPlace(frame));
+            state.metadata = viewed;
+            state.changes += 1;
+            state.refreshes += 1;
+            (self.seen_changes, self.seen_refreshes) = (state.changes, state.refreshes);
+        } else {
+            state.outdated = true;
+            drop(state);
+            self.backing = Backing::new(contents, Some(Stored::InPlace(frame)));
+            self.seen_changes = 0;
+            self.seen_refreshes += 1;
+            lock_recovering(&self.backing.state).refreshes = self.seen_refreshes;
+        }
+        self.set_totals(&totals);
+        (self.chunksize, self.variable_chunks) = (fresh.chunksize, fresh.variable_chunks);
+        if !self.is_view {
+            (self.metalayers, self.vlmetalayers, self.vlmetalayer_encoded) = layers;
+        }
+        Ok(())
     }
 
     /// Put a change in place for this schunk and its siblings. Nothing can fail here.
@@ -205,34 +343,38 @@ impl Schunk {
         edit: &ChunkEdit,
         after: TotalsAfter,
         is_new_layout: bool,
-        stored: Option<StoredFrame>,
+        stored: Option<Stored>,
     ) {
-        let stored = stored.map(Arc::new);
+        let source = match &stored {
+            Some(Stored::InPlace(frame)) => Some(frame.source()),
+            _ => None,
+        };
         let mut state = lock_recovering(&self.backing.state);
-        // Writers without siblings have no claim.
-        if is_new_layout && state.is_being_written() {
+        if is_new_layout && self.has_siblings() {
             let mut contents = Arc::clone(&state.contents);
             drop(state);
-            Arc::make_mut(&mut contents).apply(edit, after);
+            Arc::make_mut(&mut contents).apply(edit, after, source);
             let old = std::mem::replace(&mut self.backing, Backing::new(contents, stored));
             if !self.is_view {
                 lock_recovering(&old.state).outdated = true;
             }
             self.is_view = false;
             self.seen_changes = 0;
+            lock_recovering(&self.backing.state).refreshes = self.seen_refreshes;
             return;
         }
-        if !edit.is_empty() {
+        // The chunks can be somewhere else after a change of metadata, too.
+        if !edit.is_empty() || source.is_some() {
             if Arc::strong_count(&state.contents) > 1 {
                 // A reader has them, or a copy of this schunk. Copy the table without
                 // the lock; nobody else changes it.
                 let mut contents = Arc::clone(&state.contents);
                 drop(state);
-                Arc::make_mut(&mut contents).apply(edit, after);
+                Arc::make_mut(&mut contents).apply(edit, after, source);
                 state = lock_recovering(&self.backing.state);
                 state.contents = contents;
             } else {
-                Arc::make_mut(&mut state.contents).apply(edit, after);
+                Arc::make_mut(&mut state.contents).apply(edit, after, source);
             }
             state.changes += 1;
             self.seen_changes = state.changes;
@@ -299,7 +441,7 @@ mod tests {
         for idx in 0..20u8 {
             schunk.append_buffer(&[idx; 40]).unwrap();
         }
-        let table = |schunk: &Schunk| schunk.last_contents().chunks().as_ptr();
+        let table = |schunk: &Schunk| schunk.last_contents().table_ptr();
         let before = table(&schunk);
         let mut view = schunk.clone_with_shared_chunks().unwrap();
         view.update_chunk(5, &[55; 40]).unwrap();
@@ -309,7 +451,7 @@ mod tests {
         let kept = schunk.chunk_snapshot().unwrap();
         view.update_chunk(6, &[66; 40]).unwrap();
         assert_ne!(table(&view), before);
-        assert_eq!(kept.contents.chunks().as_ptr(), before);
+        assert_eq!(kept.contents.table_ptr(), before);
         assert_eq!(kept.unmasked_reader().read(6).unwrap()[..], [6; 40]);
         assert_eq!(schunk.decompress_chunk(6).unwrap(), [66; 40]);
     }

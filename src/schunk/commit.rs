@@ -1,6 +1,7 @@
 //! The one way in which changes of chunks and metadata get done.
 
 use super::*;
+use frame_file::PART_BYTES;
 
 /// What [`Schunk::apply`] does.
 #[derive(Default)]
@@ -64,7 +65,7 @@ pub(super) struct Metadata<'a> {
 pub(super) struct OwnedMetadata {
     cparams: CParams,
     dparams: DParams,
-    layers: FrameMetadata,
+    pub(super) layers: FrameMetadata,
     chunksize: usize,
     variable_chunks: bool,
 }
@@ -114,6 +115,13 @@ impl<'a> Metadata<'a> {
 }
 
 impl OwnedMetadata {
+    pub(super) fn with_layers(&self, layers: FrameMetadata) -> Self {
+        Self {
+            layers,
+            ..self.as_metadata().owned()
+        }
+    }
+
     pub(super) fn as_metadata(&self) -> Metadata<'_> {
         Metadata {
             cparams: &self.cparams,
@@ -133,7 +141,38 @@ impl Schunk {
     /// are replaced. An error leaves everything as it was.
     ///
     /// The caller must have the claim of [`Self::begin_write`].
-    pub(super) fn apply(&mut self, change: ChunkChange) -> Result<(), &'static str> {
+    ///
+    /// If the replaced chunks of an attached frame take more than [`PART_BYTES`], they are
+    /// written in parts, so that the file does not grow by the size of all of them. After
+    /// an error some parts can be done then. This is only possible if the chunks keep
+    /// their size and kind, as a frame says these for all of them.
+    pub(super) fn apply(&mut self, mut change: ChunkChange) -> Result<(), &'static str> {
+        if matches!(self.stored_frame(), Some(Stored::InPlace(_))) {
+            let replaced = change.edit.replaced.iter();
+            let size: u64 = replaced.map(|(_, chunk)| chunk.len() as u64).sum();
+            // This also checks all of it before a part is written.
+            let can_split = size > PART_BYTES && {
+                let contents = self.contents()?;
+                let (old, new) = (
+                    contents.totals(),
+                    contents.totals_after(&change.edit)?.totals,
+                );
+                (old.regular_nbytes, old.vlblocks) == (new.regular_nbytes, new.vlblocks)
+            };
+            if can_split {
+                while let Some(part) = change.edit.split_off_part(PART_BYTES) {
+                    self.apply_at_once(ChunkChange {
+                        edit: ChunkEdit::replace(part),
+                        chunksize: ChunksizeRule::Keep,
+                        ..ChunkChange::default()
+                    })?;
+                }
+            }
+        }
+        self.apply_at_once(change)
+    }
+
+    fn apply_at_once(&mut self, change: ChunkChange) -> Result<(), &'static str> {
         let ChunkChange {
             edit,
             chunksize,
@@ -146,8 +185,14 @@ impl Schunk {
         let contents = self.contents()?;
         let after = contents.totals_after(&edit)?;
         let totals = after.totals;
-        let (chunksize, variable_chunks) =
+        let (mut chunksize, mut variable_chunks) =
             chunksize.chunksize_after(self.chunksize, self.variable_chunks, &totals);
+        let is_in_place = matches!(self.stored_frame(), Some(Stored::InPlace(_)));
+        let ends_empty = is_in_place && totals.nchunks > 1 && totals.last_nbytes == 0;
+        if ends_empty {
+            // With a chunksize, their number follows from the total size, without this one.
+            (chunksize, variable_chunks) = (0, true);
+        }
 
         let stored = match self
             .attached_frame
@@ -165,6 +210,11 @@ impl Schunk {
                     false => None,
                 };
                 let metadata = match (&viewed, &new_layers) {
+                    (Some(viewed), _) if ends_empty => Metadata {
+                        chunksize,
+                        variable_chunks,
+                        ..viewed.as_metadata()
+                    },
                     (Some(viewed), _) => viewed.as_metadata(),
                     (None, layers) => {
                         let own = Metadata {
@@ -186,16 +236,9 @@ impl Schunk {
                 let change = Change {
                     edit: &edit,
                     info: metadata.frame_info(&totals),
-                    chunks: contents.chunks(),
+                    chunks: &contents,
                 };
-                let old = self.stored_frame();
-                let stored = store_frame(frame, old.as_deref(), &change);
-                Some(stored.map_err(|(err, unchanged)| {
-                    if let Some(unchanged) = unchanged {
-                        self.set_stored_frame(*unchanged);
-                    }
-                    err
-                })?)
+                Some(store_frame(frame, self.stored_frame(), &change)?)
             }
         };
         // Else the table would be copied.
@@ -204,7 +247,7 @@ impl Schunk {
         self.set_totals(&totals);
         if let Some(stored) = &stored {
             // C also counts free space.
-            self.cbytes = stored.data_cbytes as i64;
+            self.cbytes = stored.data_cbytes() as i64;
         }
         (self.chunksize, self.variable_chunks) = (chunksize, variable_chunks);
         if let Some(layers) = new_layers {
@@ -214,6 +257,10 @@ impl Schunk {
         self.borrowed_frame = None;
         let is_new_layout = edit.changes_layout() || is_new_shape;
         self.publish(&edit, after, is_new_layout, stored);
+        if let Some(Stored::InPlace(frame)) = self.stored_frame() {
+            // The old chunks were in use until now.
+            frame.trim();
+        }
         Ok(())
     }
 
@@ -311,6 +358,16 @@ impl Schunk {
         Ok(ChunksizeRule::Derived)
     }
 
+    /// To be called before new metalayers are made from the present ones.
+    pub(super) fn begin_metadata_change(&mut self) -> Result<Option<WriterClaim>, &'static str> {
+        match self.attached_frame.is_some() {
+            true => self.begin_write(),
+            // Nobody else sees metalayers in memory, also not siblings.
+            false => Ok(None),
+        }
+    }
+
+    /// The caller must have the claim of [`Self::begin_metadata_change`].
     pub(super) fn commit_metalayer_state(
         &mut self,
         metalayers: Vec<Metalayer>,
@@ -321,14 +378,12 @@ impl Schunk {
             return Err("Cannot change metalayers through a view of a file-backed array");
         }
         if self.attached_frame.is_some() {
-            let _claim = self.begin_write()?;
             return self.apply(ChunkChange {
                 chunksize: ChunksizeRule::Keep,
                 metadata: Some((metalayers, vlmetalayers, vlmetalayer_encoded)),
                 ..ChunkChange::default()
             });
         }
-        // Nobody else sees metalayers in memory, also not siblings.
         if self.read_from.take().is_some() && self.is_current() {
             // The frame also counted the data of chunks deleted from it.
             self.cbytes = self.last_contents().totals().cbytes;

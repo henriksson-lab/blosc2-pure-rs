@@ -271,7 +271,7 @@ pub fn blosc2_schunk_refresh<S: LockableSchunk + ?Sized>(schunk: &mut S) -> i32 
 }
 
 /// Rust-friendly alias for [`Schunk::to_contiguous_frame`].
-pub fn blosc2_schunk_to_buffer_vec(schunk: &Schunk) -> Vec<u8> {
+pub fn blosc2_schunk_to_buffer_vec(schunk: &Schunk) -> std::io::Result<Vec<u8>> {
     schunk.to_contiguous_frame()
 }
 
@@ -290,7 +290,10 @@ pub fn blosc2_schunk_to_buffer(schunk: &Schunk) -> (i64, Option<Cow<'_, [u8]>>, 
             false,
         );
     }
-    let frame = schunk.to_contiguous_frame();
+    let frame = match schunk.to_contiguous_frame() {
+        Ok(frame) => frame,
+        Err(_) => return (i64::from(BLOSC2_ERROR_FILE_READ), None, false),
+    };
     (
         i64::try_from(frame.len()).unwrap_or(i64::from(BLOSC2_ERROR_2GB_LIMIT)),
         Some(Cow::Owned(frame)),
@@ -1345,7 +1348,7 @@ mod tests {
             BLOSC2_ERROR_INVALID_PARAM
         );
         let frame_backed =
-            Schunk::from_owned_contiguous_frame(schunk.to_contiguous_frame()).unwrap();
+            Schunk::from_owned_contiguous_frame(schunk.to_contiguous_frame().unwrap()).unwrap();
         assert_eq!(
             blosc2_schunk_decompress_chunk_c(&frame_backed, 0, &mut tiny, 8),
             BLOSC2_ERROR_WRITE_BUFFER
@@ -1529,7 +1532,7 @@ mod tests {
         let mut source = Schunk::new(CParams::default(), DParams::default());
         source.append_buffer(b"borrowed-alpha").unwrap();
         source.append_buffer(b"borrowed-bravo").unwrap();
-        let frame = source.to_contiguous_frame();
+        let frame = source.to_contiguous_frame().unwrap();
         let frame_start = frame.as_ptr() as usize;
         let frame_end = frame_start + frame.len();
 
@@ -1701,7 +1704,7 @@ mod tests {
         let (_, _, opened_needs_free) = blosc2_schunk_get_chunk(&opened, 0);
         assert!(opened_needs_free);
 
-        let frame = source.to_contiguous_frame();
+        let frame = source.to_contiguous_frame().unwrap();
         let owned_frame =
             blosc2_schunk_from_buffer_owned(frame.clone(), frame.len() as i64, false).unwrap();
         let (_, _, owned_needs_free) = blosc2_schunk_get_chunk(&owned_frame, 0);

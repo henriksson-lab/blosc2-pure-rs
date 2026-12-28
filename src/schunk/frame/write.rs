@@ -5,71 +5,128 @@ use super::*;
 /// A frame that is written as a whole.
 pub(in crate::schunk) struct FrameParts<'a> {
     pub(in crate::schunk) info: FrameInfo<'a>,
-    chunks: Vec<&'a ChunkBytes>,
+    contents: &'a Contents,
+    chunks: Vec<EditedChunk<'a>>,
+}
+
+/// Where a chunk goes in a new frame.
+enum ChunkPlace {
+    /// Only a mark in the index.
+    Mark(u64),
+    /// With this length.
+    Stored(u64),
 }
 
 impl<'a> FrameParts<'a> {
+    /// A frame of the chunks in `contents`, after `edit` if there is one.
     pub(in crate::schunk) fn new(
         info: FrameInfo<'a>,
-        chunks: impl Iterator<Item = &'a ChunkBytes>,
+        contents: &'a Contents,
+        edit: Option<&'a ChunkEdit>,
     ) -> Self {
         // Without data there are no chunks, see `Metadata::frame_info`.
-        let chunks = chunks.take(info.nchunks).collect();
-        Self { info, chunks }
+        let chunks = match edit {
+            Some(edit) => edit
+                .chunks_after(contents.len())
+                .take(info.nchunks)
+                .collect(),
+            None => (0..info.nchunks).map(EditedChunk::Old).collect(),
+        };
+        Self {
+            info,
+            contents,
+            chunks,
+        }
+    }
+
+    /// Reads no more than the header of a chunk, except for special ones, which are small.
+    fn place(&self, chunk: EditedChunk<'_>) -> Result<ChunkPlace, &'static str> {
+        let special_typesize = self.info.special_typesize();
+        if let EditedChunk::Old(idx) = chunk {
+            let header = self.contents.chunk_header(idx)?;
+            if header.special_type() == BLOSC2_NO_SPECIAL {
+                return Ok(ChunkPlace::Stored(header.cbytes as u64));
+            }
+        }
+        let chunk = self.contents.edited_chunk(chunk)?;
+        Ok(match special_offset_for_chunk(&chunk, special_typesize) {
+            Some(mark) => ChunkPlace::Mark(mark),
+            None => ChunkPlace::Stored(stored_frame_chunk_len(&chunk, special_typesize) as u64),
+        })
     }
 
     /// Find places for all chunks, one after another in the data section, or with IDs
     /// counted from zero in a sparse frame.
-    pub(in crate::schunk) fn layout(&self, is_sparse: bool) -> StoredFrame {
-        let special_typesize = self.info.special_typesize();
+    pub(in crate::schunk) fn layout(&self, is_sparse: bool) -> std::io::Result<StoredFrame> {
         let mut data_cbytes = 0u64;
         let mut next_id = 0u64;
-        let place = |chunk: &&ChunkBytes| {
-            if let Some(special) = special_offset_for_chunk(chunk, special_typesize) {
-                return special;
-            }
-            let place = if is_sparse { next_id } else { data_cbytes };
+        let mut offsets = Vec::with_capacity(self.chunks.len());
+        for &chunk in &self.chunks {
+            let len = match self.place(chunk).map_err(std::io::Error::other)? {
+                ChunkPlace::Stored(len) => len,
+                ChunkPlace::Mark(mark) => {
+                    offsets.push(mark);
+                    continue;
+                }
+            };
+            offsets.push(if is_sparse { next_id } else { data_cbytes });
             next_id += 1;
-            data_cbytes += stored_frame_chunk_len(chunk, special_typesize) as u64;
-            place
-        };
-        let offsets: Vec<u64> = self.chunks.iter().map(place).collect();
+            data_cbytes += len;
+        }
         let (header, tail) = header_and_tail(&self.info, &offsets, data_cbytes, is_sparse);
-        StoredFrame {
+        Ok(StoredFrame {
             file: None,
             header,
             tail,
             offsets,
             data_cbytes,
             is_sparse,
-            in_place: None,
             is_only_read: false,
-        }
+        })
     }
 
-    /// The chunks that are not only an offset, as they are stored, with their index.
-    pub(super) fn stored_chunks(
-        &self,
-    ) -> impl Iterator<Item = (usize, std::io::Result<Cow<'a, [u8]>>)> + '_ {
+    /// The chunks that are not only an offset in `layout`, as they are stored, with their
+    /// index. Each one is read when it is its turn.
+    pub(super) fn stored_chunks<'b>(
+        &'b self,
+        layout: &'b StoredFrame,
+    ) -> impl Iterator<Item = (usize, std::io::Result<ChunkBytes>)> + 'b {
         let special_typesize = self.info.special_typesize();
-        self.chunks
-            .iter()
-            .enumerate()
-            .filter_map(move |(idx, &chunk)| {
-                let stored = stored_frame_chunk(chunk, special_typesize).transpose()?;
-                Some((idx, stored))
-            })
+        let chunks = self.chunks.iter().zip(&layout.offsets).enumerate();
+        let stored = chunks.filter(|(_, (_, &offset))| offset >> 63 == 0);
+        stored.map(move |(idx, (&chunk, _))| {
+            let chunk = self.contents.edited_chunk(chunk);
+            let stored = chunk.map_err(std::io::Error::other).and_then(|chunk| {
+                let stored = match stored_frame_chunk(&chunk, special_typesize)? {
+                    None => return Err(std::io::Error::other(FRAME_CHANGED)),
+                    Some(Cow::Owned(stored)) => Some(stored),
+                    Some(Cow::Borrowed(_)) => None,
+                };
+                Ok(stored.map_or(chunk, ChunkBytes::from))
+            });
+            (idx, stored)
+        })
     }
 
-    /// Write a contiguous frame, and tell what it is like.
+    /// Write a contiguous frame, and tell what it is like. If the chunks are in a file,
+    /// only one at a time is in memory.
     pub(in crate::schunk) fn write_to(
         &self,
         writer: &mut impl Write,
     ) -> std::io::Result<StoredFrame> {
-        let layout = self.layout(false);
+        let layout = self.layout(false)?;
         writer.write_all(&layout.header)?;
-        for (_, chunk) in self.stored_chunks() {
-            writer.write_all(&chunk?)?;
+        let mut place = 0;
+        for (idx, chunk) in self.stored_chunks(&layout) {
+            let chunk = chunk?;
+            if layout.offsets[idx] != place {
+                return Err(std::io::Error::other(FRAME_CHANGED));
+            }
+            writer.write_all(&chunk)?;
+            place += chunk.len() as u64;
+        }
+        if layout.data_cbytes != place {
+            return Err(std::io::Error::other(FRAME_CHANGED));
         }
         writer.write_all(&layout.tail)?;
         Ok(layout)
@@ -77,12 +134,10 @@ impl<'a> FrameParts<'a> {
 }
 
 /// Write a frame from a schunk.
-pub fn write_frame(schunk: &Schunk) -> Vec<u8> {
-    let contents = schunk.last_contents();
+pub fn write_frame(schunk: &Schunk) -> std::io::Result<Vec<u8>> {
     let mut frame = Vec::new();
-    let written = schunk.frame_parts(&contents).write_to(&mut frame);
-    written.expect("special chunks were checked for their length");
-    frame
+    write_frame_to_writer(schunk, &mut frame)?;
+    Ok(frame)
 }
 
 /// Write a frame directly to a writer without materializing the whole frame.
@@ -332,7 +387,7 @@ mod tests {
         schunk.append_buffer(b"charlie-charlie-charlie\0").unwrap();
 
         assert_eq!(schunk.chunksize, 0);
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[25] & 0x0F, BLOSC2_VERSION_FRAME_FORMAT);
         assert_ne!(frame[25] & FRAME_VARIABLE_CHUNKS, 0);
         assert_eq!(frame[25] & FRAME_VL_BLOCKS, 0);
@@ -380,7 +435,7 @@ mod tests {
 
         assert_eq!(schunk.chunksize, b"first chunk".len());
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[25] & 0x0F, BLOSC2_VERSION_FRAME_FORMAT_RC1);
         assert_eq!(frame[25] & FRAME_VARIABLE_CHUNKS, 0);
         assert_eq!(frame[25] & FRAME_VL_BLOCKS, 0);
@@ -410,7 +465,7 @@ mod tests {
     #[test]
     fn test_empty_frame_uses_c_negative_chunksize() {
         let schunk = Schunk::new(CParams::default(), DParams::default());
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[25] & 0x0F, BLOSC2_VERSION_FRAME_FORMAT_RC1);
         assert_eq!(frame[25] & FRAME_VARIABLE_CHUNKS, 0);
         assert_eq!(i32::from_be_bytes(frame[58..62].try_into().unwrap()), -1);
@@ -451,7 +506,7 @@ mod tests {
         );
         schunk.chunksize = 16;
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[25] & 0x0F, BLOSC2_VERSION_FRAME_FORMAT_RC1);
         assert_eq!(frame[25] & FRAME_VARIABLE_CHUNKS, 0);
         assert_eq!(i32::from_be_bytes(frame[58..62].try_into().unwrap()), 16);
@@ -486,7 +541,7 @@ mod tests {
         schunk.append_buffer(b"secondchunk").unwrap();
 
         assert_eq!(schunk.chunksize, 0);
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[25] & 0x0F, BLOSC2_VERSION_FRAME_FORMAT);
         assert_ne!(frame[25] & FRAME_VARIABLE_CHUNKS, 0);
         assert_eq!(i32::from_be_bytes(frame[58..62].try_into().unwrap()), 0);
@@ -516,7 +571,7 @@ mod tests {
 
         assert_eq!(schunk.chunksize, 4);
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[25] & 0x0F, BLOSC2_VERSION_FRAME_FORMAT_RC1);
         assert_eq!(frame[25] & FRAME_VARIABLE_CHUNKS, 0);
         assert_eq!(i32::from_be_bytes(frame[58..62].try_into().unwrap()), 4);
@@ -624,7 +679,7 @@ mod tests {
         ] {
             let mut schunk = Schunk::new(CParams::default(), DParams::default());
             schunk.fill_special(24, special, 64).unwrap();
-            let frame = schunk.to_contiguous_frame();
+            let frame = schunk.to_contiguous_frame().unwrap();
             assert_eq!(frame[39..47], [0; 8]);
             let offset = frame::encoded_special_offset(special);
             assert_eq!(frame_offsets_from_bytes(&frame, 0), [offset; 3]);
@@ -746,7 +801,7 @@ mod tests {
         schunk.append_buffer(&data).unwrap();
 
         // Serialize to frame
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
 
         // Deserialize from frame
         let schunk2 = Schunk::from_contiguous_frame(&frame).unwrap();
@@ -781,7 +836,7 @@ mod tests {
             schunk.append_buffer(&data1).unwrap();
             schunk.append_buffer(&data2).unwrap();
 
-            let frame = schunk.to_contiguous_frame();
+            let frame = schunk.to_contiguous_frame().unwrap();
             let from_memory = Schunk::from_contiguous_frame(&frame).unwrap();
             assert_eq!(from_memory.nchunks(), 2);
             assert_eq!(from_memory.decompress_chunk(0).unwrap(), data1);
@@ -802,7 +857,7 @@ mod tests {
         let empty = Schunk::new(CParams::default(), DParams::default());
         assert_eq!(
             empty.serialized_frame_len().unwrap(),
-            empty.to_contiguous_frame().len() as i64
+            empty.to_contiguous_frame().unwrap().len() as i64
         );
         assert_eq!(empty.frame_len().unwrap(), 0);
         assert_eq!(blosc2_schunk_frame_len(&empty), 0);
@@ -811,7 +866,7 @@ mod tests {
         schunk.append_buffer(b"payload").unwrap();
         assert_eq!(
             schunk.serialized_frame_len().unwrap(),
-            schunk.to_contiguous_frame().len() as i64
+            schunk.to_contiguous_frame().unwrap().len() as i64
         );
         assert_eq!(
             schunk.frame_len().unwrap(),
@@ -902,7 +957,7 @@ mod tests {
         assert_eq!(LAST_POSTFILTER_NCHUNK.load(AtomicOrdering::SeqCst), 0);
         schunk.dparams.postfilter = None;
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_ne!(frame[25] & FRAME_VL_BLOCKS, 0);
         assert_eq!(frame[25] & FRAME_VARIABLE_CHUNKS, 0);
         assert_eq!(frame[25] & 0x0F, BLOSC2_VERSION_FRAME_FORMAT);
@@ -969,7 +1024,7 @@ mod tests {
         variable
             .append_vlblocks(&[b"longer".as_slice(), b"chunk".as_slice()])
             .unwrap();
-        let frame = variable.to_contiguous_frame();
+        let frame = variable.to_contiguous_frame().unwrap();
         assert_ne!(frame[25] & FRAME_VL_BLOCKS, 0);
         assert_ne!(frame[25] & FRAME_VARIABLE_CHUNKS, 0);
         assert_eq!(i32::from_be_bytes(frame[58..62].try_into().unwrap()), 0);
@@ -993,7 +1048,7 @@ mod tests {
         schunk.cbytes = 1;
         schunk.chunksize = 1;
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let schunk2 = Schunk::from_contiguous_frame(&frame).unwrap();
 
         assert_eq!(schunk2.nbytes, data.len() as i64);

@@ -285,7 +285,7 @@ fn test_100_chunks_frame_roundtrip() {
     }
 
     // Serialize to frame and back
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
     assert_eq!(frame_version(&frame), BLOSC2_VERSION_FRAME_FORMAT_RC1);
     assert!(!variable_chunks_flag(&frame));
     assert!(!vlblocks_frame_flag(&frame));
@@ -374,7 +374,7 @@ fn test_variable_last_chunk() {
 
     assert_eq!(schunk.chunksize, 0);
     assert_eq!(schunk.nchunks(), 3);
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
     assert_eq!(frame_version(&frame), BLOSC2_VERSION_FRAME_FORMAT_VL_BLOCKS);
     assert!(variable_chunks_flag(&frame));
     assert!(!vlblocks_frame_flag(&frame));
@@ -399,7 +399,7 @@ fn test_variable_last_chunk() {
     assert_eq!(schunk.update_chunk(2, updated_values[2]).unwrap(), 3);
     assert_eq!(schunk.chunksize, 0);
 
-    let updated_frame = schunk.to_contiguous_frame();
+    let updated_frame = schunk.to_contiguous_frame().unwrap();
     assert_eq!(
         frame_version(&updated_frame),
         BLOSC2_VERSION_FRAME_FORMAT_VL_BLOCKS
@@ -438,7 +438,7 @@ fn test_variable_last_chunk() {
     let reopened = Schunk::open(path.to_str().unwrap()).unwrap();
     assert_eq!(reopened.chunksize, 0);
     assert_eq!(reopened.nchunks(), 3);
-    let reopened_frame = reopened.to_contiguous_frame();
+    let reopened_frame = reopened.to_contiguous_frame().unwrap();
     assert_eq!(
         frame_version(&reopened_frame),
         BLOSC2_VERSION_FRAME_FORMAT_VL_BLOCKS
@@ -452,7 +452,7 @@ fn test_variable_last_chunk() {
     let reopened_sparse = Schunk::open_sparse_frame(&sparse_path).unwrap();
     assert_eq!(reopened_sparse.chunksize, 0);
     assert_eq!(reopened_sparse.nchunks(), 3);
-    let reopened_sparse_frame = reopened_sparse.to_contiguous_frame();
+    let reopened_sparse_frame = reopened_sparse.to_contiguous_frame().unwrap();
     assert_eq!(
         frame_version(&reopened_sparse_frame),
         BLOSC2_VERSION_FRAME_FORMAT_VL_BLOCKS
@@ -473,7 +473,7 @@ fn test_variable_last_chunk() {
         assert_eq!(fixed.append_buffer(value).unwrap(), idx as i64 + 1);
     }
     assert_eq!(fixed.chunksize, 4);
-    let fixed_frame = fixed.to_contiguous_frame();
+    let fixed_frame = fixed.to_contiguous_frame().unwrap();
     assert_eq!(frame_version(&fixed_frame), BLOSC2_VERSION_FRAME_FORMAT_RC1);
     assert!(!variable_chunks_flag(&fixed_frame));
     assert!(!vlblocks_frame_flag(&fixed_frame));
@@ -490,7 +490,7 @@ fn test_variable_last_chunk() {
     fixed.to_file(fixed_path.to_str().unwrap()).unwrap();
     let reopened_fixed = Schunk::open(fixed_path.to_str().unwrap()).unwrap();
     assert_eq!(reopened_fixed.chunksize, 4);
-    let reopened_fixed_frame = reopened_fixed.to_contiguous_frame();
+    let reopened_fixed_frame = reopened_fixed.to_contiguous_frame().unwrap();
     assert_eq!(
         frame_version(&reopened_fixed_frame),
         BLOSC2_VERSION_FRAME_FORMAT_RC1
@@ -503,7 +503,7 @@ fn test_variable_last_chunk() {
     fixed.write_sparse_frame_dir(&fixed_sparse_path).unwrap();
     let reopened_fixed_sparse = Schunk::open_sparse_frame(&fixed_sparse_path).unwrap();
     assert_eq!(reopened_fixed_sparse.chunksize, 4);
-    let reopened_fixed_sparse_frame = reopened_fixed_sparse.to_contiguous_frame();
+    let reopened_fixed_sparse_frame = reopened_fixed_sparse.to_contiguous_frame().unwrap();
     assert_eq!(
         frame_version(&reopened_fixed_sparse_frame),
         BLOSC2_VERSION_FRAME_FORMAT_RC1
@@ -528,7 +528,7 @@ fn test_variable_last_chunk() {
         3
     );
     assert_eq!(fixed_with_short_tail.chunksize, full_chunk.len());
-    let fixed_with_short_tail_frame = fixed_with_short_tail.to_contiguous_frame();
+    let fixed_with_short_tail_frame = fixed_with_short_tail.to_contiguous_frame().unwrap();
     assert_eq!(
         frame_version(&fixed_with_short_tail_frame),
         BLOSC2_VERSION_FRAME_FORMAT_RC1
@@ -740,7 +740,7 @@ fn test_b2nd_random_multi_chunk_frame_file_and_c_roundtrip() {
     assert_eq!(array.schunk.nchunks(), 135);
     assert_eq!(array.to_dense_buffer().unwrap(), data);
 
-    let mut frame = array.to_contiguous_frame();
+    let mut frame = array.to_contiguous_frame().unwrap();
     let from_contiguous_frame = B2ndArray::from_contiguous_frame(&frame).unwrap();
     assert_eq!(from_contiguous_frame.meta.shape, shape);
     assert_eq!(from_contiguous_frame.meta.chunkshape, chunkshape);

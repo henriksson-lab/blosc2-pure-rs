@@ -397,7 +397,7 @@ fn direct_edits_of_vlmetalayers_are_saved() {
 fn changed_chunks_from_an_owned_frame_are_kept() {
     // Also special chunks, which have no bytes of their own in the frame.
     let model = vec![noise(0), vec![0; CHUNKSIZE], noise(2), noise(3)];
-    let frame = schunk_of(&model).to_contiguous_frame();
+    let frame = schunk_of(&model).to_contiguous_frame().unwrap();
     let open = || Schunk::from_owned_contiguous_frame(frame.clone()).unwrap();
     let is_same_frame = |schunk: &Schunk| {
         let (len, buffer, needs_free) = blosc2_schunk_to_buffer(schunk);

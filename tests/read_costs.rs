@@ -69,7 +69,7 @@ fn frame_with_typesize(typesize: i32, chunksize: Option<i32>) -> (Vec<u8>, Vec<u
     let data: Vec<u8> = (0..30i32).flat_map(|i| (i * 77).to_le_bytes()).collect();
     let meta = B2ndMeta::new(vec![30], vec![1], vec![1], "<i4", 0).unwrap();
     let array = B2ndArray::from_dense_buffer(meta, &data, cparams(4), DParams::default()).unwrap();
-    let mut frame = array.to_contiguous_frame();
+    let mut frame = array.to_contiguous_frame().unwrap();
     assert_eq!(frame[48..52], 4i32.to_be_bytes());
     assert_eq!(frame[58..62], 4i32.to_be_bytes());
     frame[48..52].copy_from_slice(&typesize.to_be_bytes());
@@ -183,7 +183,7 @@ fn large_selections_of_a_small_array_can_be_read() {
     let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
     let meta = B2ndMeta::new(vec![4, 1000], vec![2, 100], vec![1, 100], "|V64", 0).unwrap();
     let array = B2ndArray::zeros(meta, cparams(64), DParams::default()).unwrap();
-    assert!(array.to_contiguous_frame().len() < 1000);
+    assert!(array.to_contiguous_frame().unwrap().len() < 1000);
     let len = 32 << 20;
     let coords = vec![3999; len / 64];
     assert_eq!(array.select_sparse(&coords).unwrap(), vec![0; len]);
@@ -209,7 +209,7 @@ fn large_b2nd_metalayers_are_not_copied_for_every_chunk() {
     let (array, mb) = allocated_mb(|| make().unwrap());
     assert!(mb < 60, "create: {mb} MB");
     let mut array = array;
-    let frame = array.to_contiguous_frame();
+    let frame = array.to_contiguous_frame().unwrap();
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), &frame).unwrap();
     let lazy = Schunk::open_lazy_frame(file.path()).unwrap();
@@ -380,7 +380,7 @@ fn whole_array_reads_skip_blocks_of_padding() {
 fn slices_of_chunks_with_another_block_size() {
     let meta = B2ndMeta::new(vec![4, 100], vec![2, 50], vec![1, 10], "|u1", 0).unwrap();
     let array = B2ndArray::zeros(meta, cparams(1), DParams::default()).unwrap();
-    let mut frame = array.to_contiguous_frame();
+    let mut frame = array.to_contiguous_frame().unwrap();
     for blocksize in [0, 11, 100] {
         frame[53..57].copy_from_slice(&i32::to_be_bytes(blocksize));
         let array = B2ndArray::from_contiguous_frame(&frame).unwrap();
@@ -509,4 +509,81 @@ fn compressing_with_one_thread_reuses_its_buffers() {
         let limit = data.len() + 4 * 16 * 1024 + 1024;
         assert!(per_call < limit, "{filters:?}: {per_call} bytes");
     }
+}
+
+/// The chunks of a contiguous frame stay in the file, whatever is done to a few of them.
+#[test]
+fn a_frame_is_edited_without_reading_it() {
+    let _alone = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    const NCHUNKS: i64 = 100;
+    const ITEMS: i64 = 1 << 18;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame");
+    let noise = |seed: u64, items: i64| -> Vec<u8> {
+        let mut x = seed + 1;
+        let next = |_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x as u32).to_le_bytes()
+        };
+        (0..items).flat_map(next).collect()
+    };
+    let shape = vec![NCHUNKS * ITEMS];
+    let meta = B2ndMeta::new(shape, vec![ITEMS as i32], vec![1 << 14], "<i4", 0).unwrap();
+    let all = noise(0, NCHUNKS * ITEMS);
+    let array = B2ndArray::from_dense_buffer(meta, &all, cparams(4), DParams::default()).unwrap();
+    array.save_append(&path).unwrap();
+    drop((array, all));
+    let file_mb = std::fs::metadata(&path).unwrap().len() >> 20;
+    assert!(file_mb >= 100, "{file_mb}");
+
+    let (mut array, mb) = allocated_mb(|| B2ndArray::open(&path).unwrap());
+    assert!(mb < 1, "opening: {mb} MB");
+    // A chunk takes 1 MB. Compressing and checking one takes a few buffers of that size.
+    let mut check = |what: &str, edit: &mut dyn FnMut(&mut B2ndArray)| {
+        for _ in 0..3 {
+            let mb = allocated_mb(|| edit(&mut array)).1;
+            assert!(mb < 16, "{what}: {mb} MB");
+        }
+    };
+    let (ten, chunk) = (noise(1, 10), noise(2, ITEMS));
+    check("set_slice", &mut |array| {
+        let start = 50 * ITEMS + 7;
+        array
+            .set_slice_from_dense_buffer(&[start], &[start + 10], &[10], &ten)
+            .unwrap()
+    });
+    check("get_slice", &mut |array| {
+        let start = 70 * ITEMS + 7;
+        array.get_slice(&[start], &[start + 10]).unwrap();
+    });
+    check("update", &mut |array| {
+        array.schunk.update_chunk(30, &chunk).unwrap();
+    });
+    check("view", &mut |array| {
+        let mut view = array.expand_dims_view(&[true, false]).unwrap();
+        view.schunk.update_chunk(31, &chunk).unwrap();
+    });
+    check("append", &mut |array| {
+        array.append(0, &[ITEMS], &chunk).unwrap()
+    });
+    check("vlmetalayer", &mut |array| {
+        array.schunk.try_remove_vlmetalayer("layer").unwrap();
+        array.schunk.add_vlmetalayer("layer", b"content").unwrap();
+    });
+    drop(array);
+
+    let mut schunk = Schunk::open(path.to_str().unwrap()).unwrap();
+    let mb = allocated_mb(|| {
+        schunk.insert_buffer(5, &chunk).unwrap();
+        schunk.delete_chunk(9).unwrap();
+        schunk.set_slice(12_345_678, &ten).unwrap();
+        // The copy keeps the chunks that it had.
+        let copy = schunk.clone();
+        schunk.update_chunk(7, &chunk).unwrap();
+        assert!(copy.decompress_chunk(7).unwrap() != chunk);
+    })
+    .1;
+    assert!(mb < 40, "{mb} MB");
 }

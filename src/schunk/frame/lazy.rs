@@ -766,7 +766,7 @@ mod tests {
     fn test_lazy_frame_rejects_zero_byte_chunk_with_invalid_header_fields() {
         let mut schunk = Schunk::new(CParams::default(), DParams::default());
         schunk.append_buffer(&[]).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
 
         let mut bad_typesize = frame.clone();
@@ -854,7 +854,7 @@ mod tests {
         let data = b"frame payload".repeat(32);
         schunk.append_buffer(&data).unwrap();
         schunk.append_buffer(&data).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let mut bad_filter = frame.clone();
         bad_filter[header_size + BLOSC2_CHUNK_FILTER_CODES + 5] = 99;
@@ -918,7 +918,7 @@ mod tests {
             assert_eq!(frame::HEADER_READS.get(), 2, "{what}");
 
             let eager = Schunk::open(path.to_str().unwrap()).unwrap();
-            let offsets = eager.chunk_offsets();
+            let offsets = eager.chunk_offsets().unwrap();
             assert_eq!(lazy.chunk_refs().len(), 300);
             for (idx, chunk) in lazy.chunk_refs().iter().enumerate() {
                 assert_eq!(chunk.nbytes, chunks[idx].len(), "{what} {idx}");
@@ -975,7 +975,11 @@ mod tests {
             content[start + at..][..bytes.len()].copy_from_slice(bytes);
             std::fs::write(&file, content).unwrap();
 
-            assert!(Schunk::open(path.to_str().unwrap()).is_err(), "{what}");
+            let opened = Schunk::open(path.to_str().unwrap());
+            match sparse {
+                true => assert!(opened.is_err(), "{what}"),
+                false => assert!(opened.unwrap().decompress_chunk(8).is_err(), "{what}"),
+            }
             let lazy = Schunk::open_lazy_frame(&path).unwrap();
             for (idx, chunk) in chunks.iter().enumerate().filter(|(idx, _)| *idx != 8) {
                 assert_eq!(&lazy.decompress_chunk(idx as i64).unwrap(), chunk);
@@ -1022,7 +1026,7 @@ mod tests {
                 let data: Vec<u8> = (0..len).map(|i| (i * i / 3 + salt) as u8).collect();
                 schunk.append_buffer(&data).unwrap();
             }
-            let mut offsets = schunk.chunk_offsets();
+            let mut offsets = schunk.chunk_offsets().unwrap();
             for _ in 0..below(4) {
                 let (a, b) = (below(count), below(count));
                 match below(9) {
@@ -1107,7 +1111,7 @@ mod tests {
             schunk.append_buffer(&mixed_data(40 + idx % 3)).unwrap();
         }
         assert_eq!(schunk.chunksize, 0);
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let (dir, lazy) = open_lazy_bytes(&frame).unwrap();
         let before = reads().unwrap();
         let again = Schunk::open_lazy_frame(dir.path().join("frame.b2frame")).unwrap();

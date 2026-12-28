@@ -23,7 +23,7 @@ pub(super) fn record_postfilter_nchunk(params: &mut compress::PostfilterParams<'
 
 impl Schunk {
     pub(crate) fn stored_chunks(&self) -> Vec<ChunkBytes> {
-        self.last_contents().chunks().to_vec()
+        self.last_contents().chunk_list()
     }
 
     /// Change bytes of a stored chunk behind the back of everything else.
@@ -36,7 +36,7 @@ impl Schunk {
     pub(super) fn known_offsets(&self) -> Option<Vec<u64>> {
         let read = self.read_from.as_ref().filter(|_| self.is_current());
         let stored = self.stored_frame();
-        let stored = stored.map(|stored| stored.offsets.clone());
+        let stored = stored.map(|stored| stored.offsets().to_vec());
         stored.or_else(|| read.map(|read| read.offsets.clone()))
     }
 
@@ -157,7 +157,7 @@ pub(super) fn chunks_on_disk(path: &Path) -> Vec<Vec<u8>> {
 
 /// `schunk` as a contiguous frame with other offsets, and more data after its chunks.
 pub(super) fn frame_with_offsets(schunk: &Schunk, more_data: &[u8], offsets: &[u64]) -> Vec<u8> {
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
     let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
     let cbytes = i64::from_be_bytes(frame[39..47].try_into().unwrap()) as usize;
     let data_end = header_size + cbytes;

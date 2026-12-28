@@ -23,13 +23,13 @@ fn the_environment_does_not_change_the_index() {
         }
         schunk
     };
-    let expected = build(false).to_contiguous_frame();
+    let expected = build(false).to_contiguous_frame().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("frame").to_str().unwrap().to_owned();
     build(false).to_file(&path).unwrap();
     std::env::set_var("BLOSC_TYPESIZE", "4");
-    assert!(build(false).to_contiguous_frame() == expected);
-    assert!(build(true).to_contiguous_frame() == expected);
+    assert!(build(false).to_contiguous_frame().unwrap() == expected);
+    assert!(build(true).to_contiguous_frame().unwrap() == expected);
 
     // In a file, where the changes are made in place.
     let mut schunk = Schunk::open(&path).unwrap();
@@ -41,7 +41,7 @@ fn the_environment_does_not_change_the_index() {
     schunk
         .reorder_chunks(&(0..NCHUNKS as i64).rev().collect::<Vec<_>>())
         .unwrap();
-    assert!(Schunk::open(&path).unwrap().to_contiguous_frame() == expected);
+    assert!(Schunk::open(&path).unwrap().to_contiguous_frame().unwrap() == expected);
     let file = std::fs::read(&path).unwrap();
     let header_len = u32::from_be_bytes(file[11..15].try_into().unwrap()) as usize;
     let cbytes = u64::from_be_bytes(file[39..47].try_into().unwrap()) as usize;

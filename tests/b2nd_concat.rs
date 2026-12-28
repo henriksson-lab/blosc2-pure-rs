@@ -283,7 +283,7 @@ fn damaged_chunks_leave_the_first_array_alone() {
             first.save(&path).unwrap();
             first = B2ndArray::open(&path).unwrap();
         }
-        let before = (first.shape().to_vec(), first.to_contiguous_frame());
+        let before = (first.shape().to_vec(), first.to_contiguous_frame().unwrap());
         for damage in [0, 1] {
             let mut second = array(&[20, 16], cparams());
             let mut chunk = second.schunk.chunk(3).unwrap().into_vec();
@@ -295,11 +295,11 @@ fn damaged_chunks_leave_the_first_array_alone() {
             assert!(first.concatenate_in_place(&second, 1).is_err());
             assert!(first.concatenate(&second, 1).is_err());
             assert_eq!(first.shape(), before.0);
-            assert_eq!(first.to_contiguous_frame(), before.1);
+            assert_eq!(first.to_contiguous_frame().unwrap(), before.1);
         }
         if on_disk {
             let stored = B2ndArray::open(&path).unwrap();
-            assert_eq!(stored.to_contiguous_frame(), before.1);
+            assert_eq!(stored.to_contiguous_frame().unwrap(), before.1);
         }
     }
 }

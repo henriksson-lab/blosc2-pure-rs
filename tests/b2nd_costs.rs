@@ -56,7 +56,7 @@ fn whole_arrays_are_not_unpacked_or_copied() {
         ..Default::default()
     };
     let mut array = B2ndArray::from_dense_buffer(meta, &data, cparams, DParams::default()).unwrap();
-    assert!(array.to_contiguous_frame().len() < data.len() / 20);
+    assert!(array.to_contiguous_frame().unwrap().len() < data.len() / 20);
 
     // Compressed chunks are copied a few times, but not decompressed.
     let (copy, bytes) = allocated(|| array.concatenate(&array, 1).unwrap());
@@ -121,13 +121,13 @@ fn whole_arrays_are_not_unpacked_or_copied() {
     let (result, bytes) = allocated(nchunks);
     assert!(bytes < 10_000, "blosc2_get_slice_nchunks: {bytes}");
     assert_eq!(result, expected);
-    let offsets = array.schunk.chunk_offsets();
+    let offsets = array.schunk.chunk_offsets().unwrap();
     // The chunks are now shared with a view.
     let _view = array.expand_dims_view(&[true, false, false]).unwrap();
     let (result, bytes) = allocated(nchunks);
     assert!(bytes < 10_000, "with a view: {bytes}");
     assert_eq!(result, expected);
-    let (result, bytes) = allocated(|| array.schunk.chunk_offsets());
+    let (result, bytes) = allocated(|| array.schunk.chunk_offsets().unwrap());
     assert!(bytes < 10_000, "chunk_offsets: {bytes}");
     assert_eq!(result, offsets);
 }

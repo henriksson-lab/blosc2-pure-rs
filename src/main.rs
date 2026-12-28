@@ -895,7 +895,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("partial-writes.b2frame");
-        std::fs::write(&path, schunk.to_contiguous_frame()).unwrap();
+        std::fs::write(&path, schunk.to_contiguous_frame().unwrap()).unwrap();
         let lazy = Schunk::open_lazy_frame(&path).unwrap();
         let mut frame = lazy.open_reusable_frame_file().unwrap();
         write_lazy_decompressed_chunks(&lazy, &mut writer, &mut frame).unwrap();

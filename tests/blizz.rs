@@ -107,7 +107,7 @@ fn frames_keep_the_codec() {
     let src: Vec<u8> = (0..65536).map(|i| (i / 32) as u8).collect();
     let mut schunk = Schunk::new(cparams(9, 4), DParams::default());
     schunk.append_buffer(&src).unwrap();
-    let copy = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+    let copy = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
     assert_eq!(copy.cparams.compcode, BLOSC_BLIZZ);
     assert_eq!(copy.cparams.clevel, 9);
     assert!(copy.decompress_chunk(0).unwrap() == src);

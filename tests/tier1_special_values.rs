@@ -1525,7 +1525,7 @@ fn test_schunk_frame_roundtrip_with_zeros() {
     schunk.append_buffer(&zeros).unwrap();
     schunk.append_buffer(&zeros).unwrap();
 
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
     let schunk2 = Schunk::from_contiguous_frame(&frame).unwrap();
 
     assert_eq!(schunk2.nchunks(), 2);

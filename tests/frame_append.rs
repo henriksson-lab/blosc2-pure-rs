@@ -273,11 +273,13 @@ fn frames_around_an_appended_one_are_kept() {
         check(&first, &path, 0, &first_chunks);
         check(&second, &path, offset, &second_chunks);
     }
-    let old_len = first.frame_len().unwrap() as u64;
+    let file_len = || std::fs::metadata(&path).unwrap().len();
+    let old_len = file_len();
     first_chunks.push(noise(70, CHUNK));
     first.append_buffer(first_chunks.last().unwrap()).unwrap();
     check(&first, &path, 0, &first_chunks);
-    let offset = offset + first.frame_len().unwrap() as u64 - old_len;
+    // It stays in its place if the first frame had enough free space.
+    let offset = offset + file_len() - old_len;
     let second = Schunk::open_frame_at(&path, offset).unwrap();
     check(&second, &path, offset, &second_chunks);
 }
@@ -301,8 +303,14 @@ fn stale_handles_do_not_damage_the_frame() {
                 chunks.push(noise(step, CHUNK));
                 schunk.append_buffer(chunks.last().unwrap()).unwrap();
             }
-            // Whoever wrote last wins.
+            // Sparse frames get what the last one knows, contiguous ones all changes.
             check(schunk, &path, 0, chunks);
+            if !sparse {
+                let chunks = chunks.clone();
+                handles
+                    .iter_mut()
+                    .for_each(|handle| handle.1 = chunks.clone());
+            }
         }
     }
 }
@@ -341,6 +349,17 @@ fn frames_can_be_opened_while_two_handles_append() {
         });
         let saved = chunks_of(&Schunk::open(path).unwrap());
         assert!(results.contains(&saved));
+        if !sparse {
+            // Nothing that one of them appended is lost, and each kept its order.
+            assert_eq!(saved.len(), 122);
+            for writer in 0..2 {
+                let added: Vec<_> = (0..60)
+                    .map(|step| noise(100 * writer + step, CHUNK))
+                    .collect();
+                let mut saved = saved.iter();
+                assert!(added.iter().all(|chunk| saved.any(|found| found == chunk)));
+            }
+        }
     }
 }
 
@@ -491,7 +510,7 @@ fn small_changes_in_memory_do_not_copy_all_chunks() {
             .min()
             .unwrap()
     };
-    let copy = fastest(&mut || drop(std::hint::black_box(schunk.to_contiguous_frame())));
+    let copy = fastest(&mut || drop(std::hint::black_box(schunk.to_contiguous_frame().unwrap())));
     let other = compress::compress_chunk(&[7; 1 << 18], &cparams()).unwrap();
     let changes: [&mut dyn FnMut(&mut Schunk); 2] = [
         // Whole chunks, so that hardly any time goes into compression.
@@ -593,6 +612,10 @@ fn rewritten_frame_is_not_taken_for_the_old_one() {
             // As if all of this took less than a tick of the clock.
             let opened = std::fs::OpenOptions::new().write(true).open(&file);
             opened.unwrap().set_modified(before.1).unwrap();
+            if !sparse {
+                // The change of the other one stays.
+                chunks[0] = two.decompress_chunk(0).unwrap();
+            }
             chunks.push(noise(60, CHUNK));
             one.append_buffer(chunks.last().unwrap()).unwrap();
             let saved = Schunk::open(path.to_str().unwrap()).unwrap();
@@ -629,7 +652,7 @@ fn frames_added_while_others_are_written_are_kept() {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     });
     let file = std::fs::read(&path).unwrap();
-    let frame = added.to_contiguous_frame();
+    let frame = added.to_contiguous_frame().unwrap();
     let first = u64::from_be_bytes(file[16..24].try_into().unwrap()) as usize;
     assert!(file[first..] == frame.repeat(60), "a frame was lost");
 }
@@ -666,7 +689,7 @@ fn frame_length_follows_changes_in_memory() {
         for seed in 0..3 {
             schunk.append_buffer(&noise(seed, CHUNK)).unwrap();
         }
-        schunk.to_contiguous_frame()
+        schunk.to_contiguous_frame().unwrap()
     };
     let changes: [fn(&mut Schunk); 4] = [
         |schunk| schunk.add_vlmetalayer("vl", &noise(1, 900)).unwrap(),

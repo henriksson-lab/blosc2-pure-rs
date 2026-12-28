@@ -907,7 +907,7 @@ fn test_frame_simple_memory_and_file_roundtrip() {
         );
     }
 
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
     let schunk_from_memory = Schunk::from_contiguous_frame(&frame).unwrap();
 
     let dir = tempfile::tempdir().unwrap();

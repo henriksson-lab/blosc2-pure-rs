@@ -104,7 +104,7 @@ fn items_of_schunks() {
                 assert_eq!(dest[expected.len()], 7);
 
                 #[allow(unused_mut)]
-                let mut frame = schunk.to_contiguous_frame();
+                let mut frame = schunk.to_contiguous_frame().unwrap();
                 std::fs::write(&path, &frame).unwrap();
                 let lazy = Schunk::open_lazy_frame(&path).unwrap();
                 assert_eq!(lazy.get_sparse_items(coords).unwrap(), expected);
@@ -165,7 +165,9 @@ fn wrong_items_of_schunks() {
                 BLOSC2_ERROR_INVALID_PARAM
             );
             #[cfg(feature = "_ffi")]
-            assert!(c_schunk_items(&mut schunk.to_contiguous_frame(), &coords, 4).is_err());
+            assert!(
+                c_schunk_items(&mut schunk.to_contiguous_frame().unwrap(), &coords, 4).is_err()
+            );
         }
     }
     assert_eq!(
@@ -225,7 +227,7 @@ fn check_array(
     #[cfg(feature = "_ffi")]
     unsafe {
         use common::ffi;
-        let mut frame = array.to_contiguous_frame();
+        let mut frame = array.to_contiguous_frame().unwrap();
         let mut c_array = std::ptr::null_mut();
         let rc = ffi::b2nd_from_cframe(frame.as_mut_ptr(), frame.len() as i64, true, &mut c_array);
         assert_eq!(rc, 0);

@@ -1874,7 +1874,7 @@ fn test_bytedelta_schunk_typesize_above_255_matches_c() {
             );
             schunk.append_buffer(&data).unwrap();
             assert_eq!(schunk.decompress_chunk(0).unwrap(), data);
-            let mut frame = schunk.to_contiguous_frame();
+            let mut frame = schunk.to_contiguous_frame().unwrap();
             let c_frame = unsafe {
                 // Rust frame read by C.
                 let c_schunk =

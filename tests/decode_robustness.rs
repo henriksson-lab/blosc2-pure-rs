@@ -200,7 +200,7 @@ fn zfp_block_must_match_the_b2nd_blockshape() {
     );
     schunk.add_metalayer("b2nd", &meta(4)).unwrap();
     schunk.append_chunk(&chunk).unwrap();
-    let hostile = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+    let hostile = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
     assert!(hostile.decompress_chunk(0).is_err());
 
     schunk.update_metalayer("b2nd", &meta(750)).unwrap();
@@ -678,7 +678,8 @@ fn delta_after_a_filter_of_the_user_round_trips() {
             };
             let mut schunk = Schunk::new(cparams, DParams::default());
             schunk.append_buffer(&data).unwrap();
-            let schunk = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+            let schunk =
+                Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
             assert!(schunk.decompress_chunk(0).unwrap() == data);
         }
     }

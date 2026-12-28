@@ -375,7 +375,7 @@ let mut schunk = Schunk::new(
 );
 schunk.append_buffer(b"example payload").unwrap();
 
-let frame = schunk.to_contiguous_frame();
+let frame = schunk.to_contiguous_frame().unwrap();
 let mut from_memory = Schunk::from_contiguous_frame(&frame).unwrap();
 
 let first_bytes = from_memory.get_slice(0, 7).unwrap();

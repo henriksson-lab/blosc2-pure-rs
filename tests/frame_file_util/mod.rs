@@ -309,7 +309,7 @@ impl Model {
         for layer in self.vlmetalayers() {
             schunk.add_vlmetalayer(&layer.name, &layer.content).unwrap();
         }
-        schunk.to_contiguous_frame()
+        schunk.to_contiguous_frame().unwrap()
     }
 
     /// Change the model at random and return the edit that does the same to a frame.

@@ -20,14 +20,14 @@ impl Schunk {
             FrameStorage::Sparse => None,
         });
         let (frame_offset, stored) = stored.ok_or(NO_FRAME_FILE)?;
-        let offsets = &stored.offsets;
+        let offsets = stored.offsets();
         let &start = offsets.get(nchunk).ok_or("Chunk index out of range")?;
         let is_stored = |&offset: &u64| offset >> 63 == 0;
-        let data = frame_offset + stored.header.len() as u64;
+        let data = frame_offset + stored.header_len() as u64;
         if !is_stored(&start) {
             return Ok((data, 0));
         }
-        let data_end = stored.data_cbytes;
+        let data_end = stored.data_cbytes();
         if start + BLOSC_EXTENDED_HEADER_LENGTH as u64 > data_end {
             return Err("The chunk is outside of the frame");
         }
@@ -92,7 +92,7 @@ impl Schunk {
         let contents = self.last_contents();
         let parts = self.frame_parts(&contents);
         validate_info(&parts.info)?;
-        let len = usize::try_from(parts.layout(false).frame_len());
+        let len = usize::try_from(parts.layout(false)?.frame_len());
         let len = len.map_err(|_| std::io::ErrorKind::OutOfMemory)?;
         write_into(len, &|out| parts.write_to(out).map(|_| ()))
     }

@@ -697,7 +697,7 @@ mod tests {
         };
         let mut schunk = Schunk::new(cparams, DParams::default());
         schunk.append_buffer(&data).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let restored = Schunk::from_contiguous_frame(&frame).unwrap();
         assert_eq!(restored.cparams.filters, filters);
         assert_eq!(restored.cparams.filters_meta, filters_meta);
@@ -727,7 +727,7 @@ mod tests {
         };
         let mut schunk = Schunk::new(cparams, DParams::default());
         schunk.append_buffer(&data).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[27] & 0x0f, BLOSC_UDCODEC_FORMAT);
         assert_eq!(frame[77], CODEC_ID);
         assert_eq!(frame[78], 19);
@@ -753,7 +753,7 @@ mod tests {
             .append_buffer(b"builtin codec frame metadata")
             .unwrap();
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[27] & 0x0f, BLOSC_LZ4HC);
         assert_eq!(frame[77], BLOSC_LZ4HC);
         assert_eq!(frame[78], 7);
@@ -779,7 +779,7 @@ mod tests {
             DParams::default(),
         );
         memcpy_schunk.append_buffer(&data).unwrap();
-        let mut memcpy_frame = memcpy_schunk.to_contiguous_frame();
+        let mut memcpy_frame = memcpy_schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(memcpy_frame[11..15].try_into().unwrap()) as usize;
         memcpy_frame[27] = (memcpy_frame[27] & 0xf0) | BLOSC_UDCODEC_FORMAT;
         memcpy_frame[77] = 160;
@@ -805,7 +805,7 @@ mod tests {
             DParams::default(),
         );
         special_schunk.append_buffer(&[0u8; 128]).unwrap();
-        let mut special_frame = special_schunk.to_contiguous_frame();
+        let mut special_frame = special_schunk.to_contiguous_frame().unwrap();
         special_frame[27] = (special_frame[27] & 0xf0) | BLOSC_UDCODEC_FORMAT;
         special_frame[77] = 160;
         special_frame[85] |= 0x01;
@@ -829,7 +829,7 @@ mod tests {
             DParams::default(),
         );
         regular_schunk.append_buffer(&data).unwrap();
-        let mut regular_frame = regular_schunk.to_contiguous_frame();
+        let mut regular_frame = regular_schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(regular_frame[11..15].try_into().unwrap()) as usize;
         regular_frame[27] = (regular_frame[27] & 0xf0) | BLOSC_UDCODEC_FORMAT;
         regular_frame[77] = 160;
@@ -838,7 +838,7 @@ mod tests {
         regular_frame[header_size + BLOSC2_CHUNK_UDCOMPCODE] = 160;
         assert!(Schunk::from_contiguous_frame(&regular_frame).is_err());
 
-        let mut bad_regular_filter = regular_schunk.to_contiguous_frame();
+        let mut bad_regular_filter = regular_schunk.to_contiguous_frame().unwrap();
         let header_size =
             i32::from_be_bytes(bad_regular_filter[11..15].try_into().unwrap()) as usize;
         bad_regular_filter[71 + BLOSC2_MAX_FILTERS - 1] = 99;
@@ -912,7 +912,7 @@ mod tests {
             .flat_map(|i| (i % 4096).to_le_bytes())
             .collect();
         schunk.append_buffer(&data).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[85] & 0x01, 0x01);
 
         let restored = Schunk::from_contiguous_frame(&frame).unwrap();
@@ -953,7 +953,7 @@ mod tests {
             .flat_map(|i| (i % 4096).to_le_bytes())
             .collect();
         schunk.append_buffer(&data).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[85] & 0x01, 0x01);
 
         let restored = Schunk::from_contiguous_frame(&frame).unwrap();
@@ -981,7 +981,7 @@ mod tests {
         assert_eq!(chunk_header.special_type(), BLOSC2_NO_SPECIAL);
         assert!(!chunk_header.use_dict());
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[85] & 0x01, 0x01);
 
         let restored = Schunk::from_contiguous_frame(&frame).unwrap();
@@ -1008,7 +1008,7 @@ mod tests {
         schunk.append_buffer(&data).unwrap();
         assert!(schunk.chunk_header(0).unwrap().use_dict());
 
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         frame[85] &= !0x01;
         let restored = Schunk::from_contiguous_frame(&frame).unwrap();
         assert!(!restored.cparams.use_dict);
@@ -1041,7 +1041,7 @@ mod tests {
             let mut schunk = Schunk::new(cparams, DParams::default());
             schunk.append_buffer(b"splitmode payload").unwrap();
 
-            let frame = schunk.to_contiguous_frame();
+            let frame = schunk.to_contiguous_frame().unwrap();
             let restored = Schunk::from_contiguous_frame(&frame).unwrap();
             assert_eq!(restored.cparams.splitmode, splitmode);
 
@@ -1086,7 +1086,7 @@ mod tests {
             Err("Invalid frame: too many metalayers".to_string())
         );
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let index_size = u16::from_be_bytes(
             frame[frame::FRAME_HEADER_MIN_LEN + 2..frame::FRAME_HEADER_MIN_LEN + 4]
@@ -1164,7 +1164,7 @@ mod tests {
             "Invalid frame: too many VL-metalayers"
         );
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let data_end = header_size + schunk.cbytes as usize;
         let offsets_header = ChunkHeader::read(&frame[data_end..]).unwrap();
@@ -1250,7 +1250,7 @@ mod tests {
     fn test_frame_without_vlmetalayers_accepts_absent_trailer() {
         let mut schunk = Schunk::new(CParams::default(), DParams::default());
         schunk.append_buffer(b"payload").unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let data_end = header_size + schunk.cbytes as usize;
         let offsets_header = ChunkHeader::read(&frame[data_end..]).unwrap();
@@ -1277,7 +1277,7 @@ mod tests {
         let mut schunk = Schunk::new(cparams, DParams::default());
         let data: Vec<u8> = (0..1000u32).flat_map(|i| i.to_le_bytes()).collect();
         schunk.append_buffer(&data).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
 
         let mut bad_header_size = frame.clone();
         bad_header_size[11..15].copy_from_slice(&(-1i32).to_be_bytes());
@@ -1317,7 +1317,7 @@ mod tests {
         let mut schunk = Schunk::new(cparams, DParams::default());
         let data: Vec<u8> = (0..1000u32).flat_map(|i| i.to_le_bytes()).collect();
         schunk.append_buffer(&data).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
 
         let mut bad_codec = frame.clone();
         bad_codec[27] = 0x07 | (5 << 4);
@@ -1354,7 +1354,7 @@ mod tests {
     fn test_frame_accepts_any_thread_counts() {
         let mut schunk = Schunk::new(CParams::default(), DParams::default());
         schunk.append_buffer(b"thread defaults").unwrap();
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         frame[66..68].copy_from_slice(&i16::MAX.to_be_bytes());
         frame[63..65].copy_from_slice(&(-1i16).to_be_bytes());
 
@@ -1404,7 +1404,7 @@ mod tests {
         let mut schunk = schunk_with_typesize(1);
         schunk.append_buffer(&[]).unwrap();
         schunk.add_vlmetalayer("vl", b"kept").unwrap();
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         assert_eq!(frame[header_size], 0x94);
 
@@ -1433,7 +1433,7 @@ mod tests {
         schunk.add_metalayer("a", &[1; 200]).unwrap();
         schunk.add_metalayer("b", &[2; 10]).unwrap();
         schunk.append_buffer(&mixed_data(64)).unwrap();
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         // The index has a string of 2 bytes, a marker and the offset per layer.
         let first = 87 + 7;
         let offset: [u8; 4] = frame[first + 3..first + 7].try_into().unwrap();

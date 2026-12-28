@@ -33,17 +33,78 @@ pub(super) struct TotalsAfter {
     pub(super) totals: Totals,
     /// How many chunks more or fewer have each uncompressed size.
     sizes: BTreeMap<usize, isize>,
+    /// No old chunk is left.
+    is_all_new: bool,
+}
+
+/// Chunks of a frame in a file, as they were at one time. They stay readable as long as
+/// this exists, or there is an error if somebody else has overwritten them.
+pub(super) trait ChunkSource: Send + Sync + std::fmt::Debug {
+    fn len(&self) -> usize;
+
+    /// Compressed bytes of a chunk, which were checked like those of a new one.
+    fn read(&self, idx: usize) -> Result<ChunkBytes, &'static str>;
+
+    /// Header of a chunk, without reading the rest of it.
+    fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str>;
+}
+
+/// A chunk in memory, or one of a file that is read when it is used.
+#[derive(Clone, Debug)]
+enum Slot {
+    Memory(ChunkBytes),
+    Stored(Arc<dyn ChunkSource>, usize),
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self::Memory(ChunkBytes::default())
+    }
+}
+
+impl Slot {
+    fn read(&self) -> Result<ChunkBytes, &'static str> {
+        match self {
+            Self::Memory(chunk) => Ok(chunk.clone()),
+            Self::Stored(source, idx) => source.read(*idx),
+        }
+    }
+
+    fn header(&self) -> Result<ChunkHeader, &'static str> {
+        match self {
+            Self::Memory(chunk) => ChunkHeader::read(chunk),
+            Self::Stored(source, idx) => source.read_header(*idx),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Table {
+    /// Any mixture, for schunks without a file.
+    Slots(Vec<Slot>),
+    /// All chunks of a frame. There is no list of them besides its index.
+    Stored(Arc<dyn ChunkSource>),
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self::Slots(Vec::new())
+    }
 }
 
 /// The chunks as they are at one time. Changes go through [`Schunk::apply`], which
 /// takes a copy first if somebody else uses the same ones.
 #[derive(Clone, Default)]
 pub(super) struct Contents {
-    chunks: Vec<ChunkBytes>,
+    table: Table,
     totals: Totals,
     /// Number of chunks by uncompressed size, to know what they still have in common
-    /// after a change.
-    sizes: BTreeMap<usize, usize>,
+    /// after a change. `None` if a frame only says that there are several sizes: to
+    /// find them out would take the headers of all chunks.
+    sizes: Option<BTreeMap<usize, usize>>,
+    /// Where each chunk ends in the uncompressed data. Only for chunks of different sizes,
+    /// and only once a slice needed it.
+    ends: OnceLock<Vec<u64>>,
 }
 
 struct ChunkFacts {
@@ -67,27 +128,173 @@ fn facts_of(chunk: &[u8]) -> Result<ChunkFacts, &'static str> {
 
 impl Contents {
     pub(super) fn new(chunks: Vec<ChunkBytes>) -> Result<Self, &'static str> {
-        let mut contents = Self::default();
+        let mut contents = Self {
+            sizes: Some(BTreeMap::new()),
+            ..Self::default()
+        };
         let edit = ChunkEdit::insert(0, chunks);
         let after = contents.totals_after(&edit)?;
-        contents.apply(&edit, after);
+        contents.apply(&edit, after, None);
         Ok(contents)
     }
 
+    /// All chunks of a frame. The totals must be right, except that `regular_nbytes` is 0
+    /// as well if the sizes are not known.
+    pub(super) fn stored(source: Arc<dyn ChunkSource>, totals: Totals) -> Self {
+        let mut sizes = BTreeMap::new();
+        if totals.nchunks > 0 {
+            sizes.insert(totals.last_nbytes, 1);
+            *sizes.entry(totals.regular_nbytes).or_insert(0) += totals.nchunks - 1;
+            sizes.retain(|_, count| *count > 0);
+        }
+        Self {
+            table: Table::Stored(source),
+            totals,
+            sizes: (totals.nchunks <= 1 || totals.regular_nbytes > 0).then_some(sizes),
+            ends: OnceLock::new(),
+        }
+    }
+
+    /// [`Self::stored`] after finding all sizes, for chunks that may differ. The headers
+    /// also tell the right totals. Only possible if all of them can be read.
+    pub(super) fn stored_by_headers(source: Arc<dyn ChunkSource>, totals: Totals) -> Option<Self> {
+        let unknown = Totals {
+            regular_nbytes: 0,
+            ..totals
+        };
+        let mut contents = Self::stored(source, unknown);
+        contents.sizes = None;
+        let mut sizes = BTreeMap::new();
+        let mut start = 0;
+        for &end in contents.ends().ok()? {
+            *sizes.entry((end - start) as usize).or_insert(0) += 1;
+            start = end;
+        }
+        contents.totals.nbytes = i64::try_from(start).ok()?;
+        let last = contents.len().checked_sub(1);
+        contents.totals.last_nbytes = last
+            .map_or(Ok(0), |last| contents.chunk_nbytes(last))
+            .ok()?;
+        let left = sizes_after(&sizes, &BTreeMap::new());
+        contents.totals.regular_nbytes = match left {
+            [Some((size, _)), None, _] => size,
+            left => regular_nbytes(left, contents.totals.last_nbytes),
+        };
+        if contents.totals.regular_nbytes > 0 {
+            contents.ends = OnceLock::new();
+        }
+        contents.sizes = Some(sizes);
+        Some(contents)
+    }
+
     pub(super) fn len(&self) -> usize {
-        self.chunks.len()
+        self.totals.nchunks
     }
 
-    pub(super) fn chunks(&self) -> &[ChunkBytes] {
-        &self.chunks
+    /// Compressed bytes of a chunk, from the file if they are there. Callers should do
+    /// this once for each use.
+    pub(super) fn chunk(&self, idx: usize) -> Result<ChunkBytes, &'static str> {
+        if idx >= self.len() {
+            return Err(OUT_OF_RANGE);
+        }
+        match &self.table {
+            Table::Slots(slots) => slots[idx].read(),
+            Table::Stored(source) => {
+                let chunk = source.read(idx)?;
+                // Positions of slices rely on this.
+                match self.known_nbytes(idx) {
+                    Some(nbytes) if chunk.sizes()?.0 != nbytes => {
+                        Err("Chunk uncompressed size mismatch")
+                    }
+                    _ => Ok(chunk),
+                }
+            }
+        }
     }
 
-    pub(super) fn chunk(&self, idx: usize) -> Result<&ChunkBytes, &'static str> {
-        self.chunks.get(idx).ok_or("Chunk index out of range")
+    /// A chunk after a change of these ones.
+    pub(super) fn edited_chunk(&self, chunk: EditedChunk<'_>) -> Result<ChunkBytes, &'static str> {
+        match chunk {
+            EditedChunk::Old(idx) => self.chunk(idx),
+            EditedChunk::New(chunk) => Ok(chunk.clone()),
+        }
+    }
+
+    pub(super) fn chunk_header(&self, idx: usize) -> Result<ChunkHeader, &'static str> {
+        if idx >= self.len() {
+            return Err(OUT_OF_RANGE);
+        }
+        match &self.table {
+            Table::Slots(slots) => slots[idx].header(),
+            Table::Stored(source) => source.read_header(idx),
+        }
+    }
+
+    /// Uncompressed size of a chunk, if no header has to be read for that.
+    fn known_nbytes(&self, idx: usize) -> Option<usize> {
+        if self.totals.regular_nbytes > 0 {
+            return Some(match idx + 1 == self.len() {
+                true => self.totals.last_nbytes,
+                false => self.totals.regular_nbytes,
+            });
+        }
+        let ends = self.ends.get()?;
+        let start = idx.checked_sub(1).map_or(0, |before| ends[before]);
+        Some((ends[idx] - start) as usize)
+    }
+
+    /// Uncompressed size of a chunk.
+    pub(super) fn chunk_nbytes(&self, idx: usize) -> Result<usize, &'static str> {
+        if idx >= self.len() {
+            return Err(OUT_OF_RANGE);
+        }
+        match self.known_nbytes(idx) {
+            Some(nbytes) => Ok(nbytes),
+            None => nbytes_in(&self.chunk_header(idx)?),
+        }
+    }
+
+    /// Where each chunk ends in the uncompressed data. For chunks of different sizes, the
+    /// first call reads all headers.
+    pub(super) fn ends(&self) -> Result<&[u64], &'static str> {
+        if let Some(ends) = self.ends.get() {
+            return Ok(ends);
+        }
+        let mut ends = Vec::new();
+        ends.try_reserve_exact(self.len())
+            .map_err(|_| "Failed to allocate chunk positions")?;
+        let mut end = 0u64;
+        for idx in 0..self.len() {
+            end += self.chunk_nbytes(idx)? as u64;
+            ends.push(end);
+        }
+        Ok(self.ends.get_or_init(|| ends))
     }
 
     pub(super) fn totals(&self) -> &Totals {
         &self.totals
+    }
+
+    /// Whether the chunks are those of `source`.
+    pub(super) fn is_of(&self, source: &Arc<dyn ChunkSource>) -> bool {
+        matches!(&self.table, Table::Stored(own) if Arc::ptr_eq(own, source))
+    }
+
+    /// What goes when a chunk is taken out. A damaged one can go, too, if its size is known.
+    fn facts_of_old(&self, idx: usize) -> Result<ChunkFacts, &'static str> {
+        let header = self.chunk_header(idx);
+        let vlblocks = self.totals.vlblocks;
+        let nbytes = match (self.known_nbytes(idx), &header) {
+            (Some(nbytes), _) => nbytes,
+            (None, Ok(header)) => nbytes_in(header)?,
+            (None, Err(err)) => return Err(err),
+        };
+        let cbytes = header.map_or(0, |header| header.cbytes.max(0) as usize);
+        Ok(ChunkFacts {
+            nbytes,
+            cbytes,
+            vlblocks,
+        })
     }
 
     /// Check a change, and find the totals after it by looking only at the chunks that
@@ -100,15 +307,20 @@ impl Contents {
             ..
         } = self.totals;
         let mut sizes = BTreeMap::new();
-        let replaced = edit.replaced.iter().map(|&(idx, _)| idx);
-        for idx in replaced.chain(edit.deleted.iter().copied()) {
-            let old = facts_of(&self.chunks[idx])?;
-            nbytes -= old.nbytes as i64;
-            cbytes -= old.cbytes as i64;
+        // Without any old chunk that stays, the kind can change, and all sizes are known.
+        let stays = self.len() > edit.replaced.len() + edit.deleted.len();
+        let gone = edit.replaced.iter().map(|&(idx, _)| idx);
+        let gone = gone.chain(edit.deleted.iter().copied());
+        if !stays {
+            (nbytes, cbytes) = (0, 0);
+        }
+        for idx in gone.filter(|_| stays) {
+            let old = self.facts_of_old(idx)?;
+            // The totals of a frame can be wrong.
+            nbytes = (nbytes - old.nbytes as i64).max(0);
+            cbytes = (cbytes - old.cbytes as i64).max(0);
             *sizes.entry(old.nbytes).or_insert(0) -= 1;
         }
-        // Without any old chunk that stays, the kind can change.
-        let stays = self.len() > edit.replaced.len() + edit.deleted.len();
         let mut vlblocks = stays.then_some(self.totals.vlblocks);
         for (_, chunk) in edit.replaced.iter().chain(&edit.inserted) {
             let new = facts_of(chunk)?;
@@ -123,64 +335,171 @@ impl Contents {
             }
             *sizes.entry(new.nbytes).or_insert(0) += 1;
         }
-        let left = self.sizes_after(&sizes);
-        let last_nbytes = match (left, edit.last_after(&self.chunks)) {
-            // All have the same size.
-            ([Some((size, _)), None, _], _) => size,
-            (_, Some(last)) => last.sizes()?.0,
-            (_, None) => 0,
+        let last = edit.last_after(self.len());
+        let last_nbytes = |last| match last {
+            Some(EditedChunk::New(chunk)) => Ok(chunk.sizes()?.0),
+            Some(EditedChunk::Old(idx)) => self.chunk_nbytes(idx),
+            None => Ok(0),
+        };
+        let none = BTreeMap::new();
+        let old_sizes = match stays {
+            true => self.sizes.as_ref(),
+            false => Some(&none),
+        };
+        let (regular_nbytes, last_nbytes) = match old_sizes {
+            Some(old) => match sizes_after(old, &sizes) {
+                // All have the same size.
+                [Some((size, _)), None, _] => (size, size),
+                left => {
+                    let last = last_nbytes(last)?;
+                    (regular_nbytes(left, last), last)
+                }
+            },
+            // Nobody else needs the size, so a damaged chunk may stay at the end.
+            None => (0, last_nbytes(last).unwrap_or(0)),
         };
         Ok(TotalsAfter {
             totals: Totals {
                 nchunks,
                 nbytes,
                 cbytes,
-                regular_nbytes: regular_nbytes(left, last_nbytes),
+                regular_nbytes,
                 last_nbytes,
                 vlblocks: vlblocks.unwrap_or(false),
             },
             sizes,
+            is_all_new: !stays,
         })
-    }
-
-    /// The first three sizes that chunks have after a change, with their number.
-    fn sizes_after(&self, changes: &BTreeMap<usize, isize>) -> [Option<(usize, usize)>; 3] {
-        let count = |size: usize| {
-            let old = self.sizes.get(&size).copied().unwrap_or(0);
-            old.saturating_add_signed(changes.get(&size).copied().unwrap_or(0))
-        };
-        let old = self.sizes.keys().filter(|size| !changes.contains_key(size));
-        let mut found = old
-            .chain(changes.keys())
-            .map(|&size| (size, count(size)))
-            .filter(|&(_, count)| count > 0);
-        [found.next(), found.next(), found.next()]
     }
 
     /// Change the bytes of a chunk without telling the totals, for tests of what looks at
     /// which chunks.
     #[cfg(test)]
     pub(super) fn damage(&mut self, idx: usize, change: impl FnOnce(&mut Vec<u8>)) {
-        let mut bytes = std::mem::take(&mut self.chunks[idx]).into_vec();
+        let mut bytes = self.chunk(idx).unwrap().into_vec();
         change(&mut bytes);
-        self.chunks[idx] = bytes.into();
+        self.slots()[idx] = Slot::Memory(bytes.into());
     }
 
-    /// Do a change for which [`Self::totals_after`] was found.
-    pub(super) fn apply(&mut self, edit: &ChunkEdit, after: TotalsAfter) {
-        for (size, change) in after.sizes {
-            let count = self.sizes.entry(size).or_insert(0);
-            *count = count.saturating_add_signed(change);
-            if *count == 0 {
-                self.sizes.remove(&size);
+    #[cfg(test)]
+    pub(super) fn table_ptr(&self) -> *const () {
+        match &self.table {
+            Table::Slots(slots) => slots.as_ptr().cast(),
+            Table::Stored(source) => Arc::as_ptr(source).cast(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn chunk_list(&self) -> Vec<ChunkBytes> {
+        (0..self.len())
+            .map(|idx| self.chunk(idx).unwrap())
+            .collect()
+    }
+
+    fn slots(&mut self) -> &mut Vec<Slot> {
+        if let Table::Stored(source) = &self.table {
+            let slots = (0..self.totals.nchunks).map(|idx| Slot::Stored(source.clone(), idx));
+            self.table = Table::Slots(slots.collect());
+        }
+        match &mut self.table {
+            Table::Slots(slots) => slots,
+            Table::Stored(_) => unreachable!(),
+        }
+    }
+
+    /// Do a change for which [`Self::totals_after`] was found. `source` has all chunks
+    /// after it, if they were also written to a file.
+    pub(super) fn apply(
+        &mut self,
+        edit: &ChunkEdit,
+        after: TotalsAfter,
+        source: Option<Arc<dyn ChunkSource>>,
+    ) {
+        if after.is_all_new {
+            self.sizes = Some(BTreeMap::new());
+        }
+        if let Some(sizes) = &mut self.sizes {
+            for (size, change) in after.sizes {
+                let count = sizes.entry(size).or_insert(0);
+                *count = count.saturating_add_signed(change);
+                if *count == 0 {
+                    sizes.remove(&size);
+                }
             }
         }
-        self.totals = after.totals;
-        let new = |chunks: &[(usize, ChunkBytes)]| -> Vec<ChunkBytes> {
-            chunks.iter().map(|(_, chunk)| chunk.clone()).collect()
+        if let Some(ends) = self.ends.take() {
+            if after.totals.regular_nbytes == 0 {
+                self.ends = ends_after(ends, edit).into();
+            }
+        }
+        let new = |chunks: &[(usize, ChunkBytes)]| -> Vec<Slot> {
+            let chunks = chunks.iter();
+            chunks
+                .map(|(_, chunk)| Slot::Memory(chunk.clone()))
+                .collect()
         };
-        edit.apply_to(&mut self.chunks, new(&edit.replaced), new(&edit.inserted));
+        match source.filter(|source| source.len() == after.totals.nchunks) {
+            Some(source) => self.table = Table::Stored(source),
+            None if edit.is_empty() => {}
+            None => edit.apply_to(self.slots(), new(&edit.replaced), new(&edit.inserted)),
+        }
+        self.totals = after.totals;
     }
+}
+
+const OUT_OF_RANGE: &str = "Chunk index out of range";
+
+fn nbytes_in(header: &ChunkHeader) -> Result<usize, &'static str> {
+    usize::try_from(header.nbytes).map_err(|_| "Invalid chunk header")
+}
+
+/// See [`Contents::ends`].
+fn ends_after(mut ends: Vec<u64>, edit: &ChunkEdit) -> Vec<u64> {
+    let nbytes = |chunk: &ChunkBytes| chunk.sizes().map_or(0, |(nbytes, _, _)| nbytes as u64);
+    let new = |chunks: &[(usize, ChunkBytes)]| -> Vec<u64> {
+        chunks.iter().map(|(_, chunk)| nbytes(chunk)).collect()
+    };
+    let start = |idx: usize| idx.checked_sub(1).map_or(0, |before| ends[before]);
+    let same_size = |(idx, chunk): &(usize, ChunkBytes)| ends[*idx] - start(*idx) == nbytes(chunk);
+    if !edit.changes_layout() && edit.replaced.iter().all(same_size) {
+        return ends;
+    }
+    if edit.only_appends(ends.len()) {
+        let mut end = start(ends.len());
+        for nbytes in new(&edit.inserted) {
+            end += nbytes;
+            ends.push(end);
+        }
+        return ends;
+    }
+    let mut before = 0;
+    for end in &mut ends {
+        before = std::mem::replace(end, *end - before);
+    }
+    edit.apply_to(&mut ends, new(&edit.replaced), new(&edit.inserted));
+    let mut last = 0;
+    for end in &mut ends {
+        last += *end;
+        *end = last;
+    }
+    ends
+}
+
+/// The first three sizes that chunks have after a change, with their number.
+fn sizes_after(
+    old: &BTreeMap<usize, usize>,
+    changes: &BTreeMap<usize, isize>,
+) -> [Option<(usize, usize)>; 3] {
+    let count = |size: usize| {
+        let old = old.get(&size).copied().unwrap_or(0);
+        old.saturating_add_signed(changes.get(&size).copied().unwrap_or(0))
+    };
+    let old = old.keys().filter(|size| !changes.contains_key(size));
+    let mut found = old
+        .chain(changes.keys())
+        .map(|&size| (size, count(size)))
+        .filter(|&(_, count)| count > 0);
+    [found.next(), found.next(), found.next()]
 }
 
 /// See [`Totals::regular_nbytes`].
@@ -253,12 +572,29 @@ mod tests {
                 _ if len < 8 => ChunkEdit::insert(random(len + 1), new[..1 + random(2)].to_vec()),
                 _ => ChunkEdit::delete(len - 1),
             };
-            let expected: Vec<_> = edit.chunks_after(contents.chunks()).cloned().collect();
+            let old = contents.chunk_list();
+            let expected = edit.chunks_after(len).map(|chunk| match chunk {
+                EditedChunk::Old(idx) => old[idx].clone(),
+                EditedChunk::New(chunk) => chunk.clone(),
+            });
+            let expected: Vec<_> = expected.collect();
             let after = contents.totals_after(&edit).unwrap();
             assert_eq!(after.totals, counted(&expected));
-            contents.apply(&edit, after);
-            assert!(contents.chunks() == expected);
-            assert_eq!(contents.sizes.values().sum::<usize>(), expected.len());
+            contents.apply(&edit, after, None);
+            assert!(contents.chunk_list() == expected);
+            let sizes = contents.sizes.as_ref().unwrap();
+            assert_eq!(sizes.values().sum::<usize>(), expected.len());
+            if random(3) == 0 {
+                contents.ends().unwrap();
+            }
+            if let Some(ends) = contents.ends.get() {
+                let mut end = 0;
+                let sums = expected.iter().map(|chunk| {
+                    end += chunk.sizes().unwrap().0 as u64;
+                    end
+                });
+                assert!(sums.eq(ends.iter().copied()));
+            }
         }
     }
 
@@ -285,7 +621,7 @@ mod tests {
 
         let edit = ChunkEdit::delete(0);
         let after = contents.totals_after(&edit).unwrap();
-        contents.apply(&edit, after);
+        contents.apply(&edit, after, None);
         // Nothing of the other kind is left then.
         let edit = ChunkEdit::replace(vec![(0, vl)]);
         assert!(contents.totals_after(&edit).unwrap().totals.vlblocks);

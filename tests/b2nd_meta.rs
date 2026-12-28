@@ -181,7 +181,7 @@ fn open_damaged(dtype: &str, typesize: i32, at: Option<usize>, value: &[u8]) {
     let data: Vec<u8> = (0..nbytes).map(|i| (i % 251) as u8).collect();
     let meta = B2ndMeta::new(vec![11, 16], vec![3, 16], vec![3, 8], dtype, 0).unwrap();
     let array = B2ndArray::from_dense_buffer(meta, &data, cparams(typesize), DParams::default());
-    std::fs::write(&path, array.unwrap().to_contiguous_frame()).unwrap();
+    std::fs::write(&path, array.unwrap().to_contiguous_frame().unwrap()).unwrap();
     let mut array = B2ndArray::open(&path).unwrap();
     array.resize(vec![22, 16]).unwrap();
     let mut array = B2ndArray::open(&path).unwrap();
@@ -252,7 +252,7 @@ fn changes_out_of_range_are_refused() {
     assert_eq!(empty.to_dense_buffer().unwrap(), [1; 8]);
 
     let mut array = zeros([4, 4], [2, 2]);
-    let frame = array.to_contiguous_frame();
+    let frame = array.to_contiguous_frame().unwrap();
     for start in [vec![-2, 0], vec![5, 0], vec![1, 0]] {
         assert_eq!(b2nd_resize_c(&mut array, vec![6, 4], Some(&start)), BAD);
     }
@@ -279,5 +279,5 @@ fn changes_out_of_range_are_refused() {
     ] {
         assert_eq!(b2nd_delete_axis_c(&mut array, axis, start, len), BAD);
     }
-    assert_eq!(array.to_contiguous_frame(), frame);
+    assert_eq!(array.to_contiguous_frame().unwrap(), frame);
 }

@@ -1067,7 +1067,7 @@ mod tests {
         schunk.append_buffer(&data).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lazy-b2nd-filter.b2frame");
-        std::fs::write(&path, schunk.to_contiguous_frame()).unwrap();
+        std::fs::write(&path, schunk.to_contiguous_frame().unwrap()).unwrap();
         let lazy = Schunk::open_lazy_frame(&path).unwrap();
 
         assert_eq!(lazy.decompress_chunk(0).unwrap(), data);
@@ -1091,7 +1091,7 @@ mod tests {
         schunk.append_buffer(&[1u8; 8]).unwrap();
         schunk.append_buffer(&[0u8; 8]).unwrap();
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         let cbytes = i64::from_be_bytes(frame[39..47].try_into().unwrap()) as usize;
         let data_start = header_size;
@@ -1151,7 +1151,7 @@ mod tests {
             blosc2_schunk_fill_special(&mut schunk, 4, BLOSC2_SPECIAL_ZERO, 16),
             1
         );
-        let mut frame = schunk.to_contiguous_frame();
+        let mut frame = schunk.to_contiguous_frame().unwrap();
         frame[71 + BLOSC2_MAX_FILTERS - 1] = BLOSC_FILTER_INT_TRUNC + 1;
 
         let dir = tempfile::tempdir().unwrap();

@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::compress::{self, CParams, DParams};
-use crate::schunk::change::{Change, ChunkBytes, ChunkEdit, FrameInfo, Store, StoreError};
+use crate::schunk::change::{Change, ChunkBytes, ChunkEdit, FrameInfo};
+use crate::schunk::contents::{ChunkSource, Contents};
 use crate::schunk::{Metalayer, Schunk};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -104,7 +105,7 @@ fn wrong_lists_overwrite_nothing() {
         for id in 0..12 {
             schunk.append_chunk(&chunk(round * 100 + id, 1024)).unwrap();
         }
-        let content = schunk.to_contiguous_frame();
+        let content = schunk.to_contiguous_frame().unwrap();
         std::fs::write(&path, &content).unwrap();
         let old = Version::load(&DiskFile::open(&path, false).unwrap(), 0)
             .unwrap()
@@ -199,9 +200,9 @@ fn a_store_does_what_the_super_chunk_says() {
     let path = dir.path().join("frame.b2frame");
     let mut schunk = Schunk::new(cparams(), DParams::default());
     schunk.add_metalayer("meta", b"abc").unwrap();
-    std::fs::write(&path, schunk.to_contiguous_frame()).unwrap();
-    let store = FrameStore::open(&path, 0, Options::default()).unwrap();
-    let mut index = store.index();
+    std::fs::write(&path, schunk.to_contiguous_frame().unwrap()).unwrap();
+    let store = FrameStore::open(&path, 0).unwrap();
+    let mut index = store.snapshot();
     let mut random = Random(5);
     let mut ids: Vec<(u64, usize)> = Vec::new();
     let mut metalayers = schunk.metalayers.clone();
@@ -277,19 +278,16 @@ fn a_store_does_what_the_super_chunk_says() {
         let change = Change {
             edit: &edit,
             info,
-            chunks: &[],
+            chunks: &Contents::default(),
         };
-        let next = store.commit(&index, &change).unwrap();
+        let next = store.change(&index, &change, &edit_of(&change)).unwrap();
         for (idx, id) in ids.iter().enumerate() {
-            assert!(
-                compress::decompress_chunk(&store.read(&index, idx).unwrap()).unwrap()
-                    == content(id)
-            );
+            assert!(compress::decompress_chunk(&index.read(idx).unwrap()).unwrap() == content(id));
         }
         if !edit.is_empty() {
             assert!(matches!(
-                store.commit(&index, &change),
-                Err(StoreError::Changed)
+                store.change(&index, &change, &edit_of(&change)),
+                Err(FrameError::Changed)
             ));
         }
         (index, ids) = (next, after);
@@ -302,15 +300,17 @@ fn a_store_does_what_the_super_chunk_says() {
         for (idx, id) in ids.iter().enumerate() {
             assert!(opened.decompress_chunk(idx as i64).unwrap() == content(id));
             assert!(lazy.decompress_chunk(idx as i64).unwrap() == content(id));
-            assert_eq!(
-                store.read_header(&index, idx).unwrap().nbytes as usize,
-                id.1
-            );
+            assert_eq!(index.read_header(idx).unwrap().nbytes as usize, id.1);
         }
-        assert_eq!(store.frame_len(), std::fs::metadata(&path).unwrap().len());
-        assert!(store.data_cbytes() < store.frame_len());
+        assert!(index.frame_len() <= std::fs::metadata(&path).unwrap().len());
+        assert!(index.cbytes() < index.frame_len());
     }
-    assert!(first.offsets.is_empty() && store.read(&first, 0).is_err());
+    assert!(first.offsets().is_empty() && first.read(0).is_err());
+    drop((first, index));
+    // Only now nobody reads the old chunks.
+    let last = store.snapshot();
+    store.trim();
+    assert_eq!(last.frame_len(), std::fs::metadata(&path).unwrap().len());
     assert!(ids.iter().any(|&(_, len)| len == 500));
 }
 
@@ -548,4 +548,66 @@ fn an_edit_costs_the_same_in_large_files() {
 fn an_edit_of_a_file_of_1_tb() {
     measure(1_000_000, false);
     measure(1_000_000, true);
+}
+
+/// Memory of this process that is not that of a file, in MB.
+#[cfg(target_os = "linux")]
+fn memory_mb() -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|line| line.starts_with("RssAnon"));
+    let kb = line.unwrap().split_whitespace().nth(1).unwrap();
+    kb.parse::<f64>().unwrap() / 1024.0
+}
+
+/// The same for all that a user has. Run this one alone, see [`an_edit_of_a_file_of_1_tb`].
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn a_schunk_of_1_tb_is_edited_with_little_memory() {
+    const CHUNK: usize = 1 << 20;
+    let dir = match std::env::var_os("BLOSC2_BIG_DIR") {
+        Some(dir) => tempfile::tempdir_in(dir).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let path = dir.path().join("frame.b2frame");
+    write_sparse_frame(&path, 1_000_000, true);
+    let before = memory_mb();
+    let mut schunk = None;
+    let mut time = |what: &str, step: &mut dyn FnMut(&mut Option<Schunk>)| {
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            step(&mut schunk);
+            let (time, memory) = (start.elapsed(), memory_mb() - before);
+            println!("  {what}: {time:?}, {memory:.0} MB");
+            assert!(memory < 150.0);
+        }
+    };
+    let new = vec![7; CHUNK];
+    time("open", &mut |schunk| {
+        *schunk = Some(Schunk::open(path.to_str().unwrap()).unwrap())
+    });
+    let mut edit = |what: &str, edit: &mut dyn FnMut(&mut Schunk)| {
+        time(what, &mut |schunk| edit(schunk.as_mut().unwrap()));
+    };
+    edit("update", &mut |schunk| {
+        schunk.update_chunk(500_000, &new).unwrap();
+    });
+    edit("set_slice", &mut |schunk| {
+        schunk.set_slice(700_000 * CHUNK + 5, &[1; 10]).unwrap()
+    });
+    edit("get_slice", &mut |schunk| {
+        assert_eq!(schunk.get_slice(700_000 * CHUNK + 5, 10).unwrap(), [1; 10]);
+    });
+    edit("append", &mut |schunk| {
+        schunk.append_buffer(&new).unwrap();
+    });
+    edit("insert", &mut |schunk| {
+        schunk.insert_buffer(3, &new).unwrap();
+    });
+    edit("delete", &mut |schunk| {
+        schunk.delete_chunk(900_000).unwrap();
+    });
+    edit("vlmetalayer", &mut |schunk| {
+        schunk.update_vlmetalayer("vm", b"another one").unwrap();
+    });
 }

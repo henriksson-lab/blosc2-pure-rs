@@ -316,7 +316,7 @@ fn print_meta_and_open(path: &std::path::Path) -> Result<(), Box<dyn std::error:
 
 fn serialization_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
     let array = f64_array()?;
-    let frame = array.to_contiguous_frame();
+    let frame = array.to_contiguous_frame().unwrap();
     let restored = B2ndArray::from_contiguous_frame(&frame)?;
     assert_eq!(
         f64_values(&restored.to_dense_buffer()?),

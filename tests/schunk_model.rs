@@ -186,7 +186,7 @@ fn run(mode: Mode, seed: u64) {
         Mode::SharedFile => {
             let mut other = Schunk::new(CParams::default(), DParams::default());
             other.append_buffer(&rng.data(CHUNKSIZE)).unwrap();
-            after = other.to_contiguous_frame();
+            after = other.to_contiguous_frame().unwrap();
             if rng.below(2) == 0 {
                 before = after.clone();
             }
@@ -202,7 +202,8 @@ fn run(mode: Mode, seed: u64) {
     for step in 0..12 {
         match mode {
             Mode::OwnedFrame => {
-                schunk = Schunk::from_owned_contiguous_frame(schunk.to_contiguous_frame()).unwrap()
+                schunk = Schunk::from_owned_contiguous_frame(schunk.to_contiguous_frame().unwrap())
+                    .unwrap()
             }
             Mode::Contiguous | Mode::Sparse if step == 0 || rng.below(4) == 0 => {
                 schunk = Schunk::open(path_str).unwrap()
@@ -423,7 +424,7 @@ fn check_in_memory(schunk: &Schunk, chunks: &[Vec<u8>], rng: &mut Rng) -> Result
     if size != 0 && others.clone().any(|chunk| chunk.len() != size) {
         return Err(format!("wrong chunk size {size}"));
     }
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
     if chunks_of(&Schunk::from_contiguous_frame(&frame)?)? != chunks {
         return Err("frame differs".into());
     }
@@ -553,7 +554,7 @@ fn run_in_memory(vl: bool, seed: u64) {
                 if rng.below(2) == 0 {
                     schunk = schunk.clone();
                 } else {
-                    let frame = schunk.to_contiguous_frame();
+                    let frame = schunk.to_contiguous_frame().unwrap();
                     schunk = Schunk::from_contiguous_frame(&frame).unwrap();
                     // The frame has its own idea of `cbytes`, up to the next change.
                     schunk.cbytes = schunk

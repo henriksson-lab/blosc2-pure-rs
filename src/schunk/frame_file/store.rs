@@ -1,12 +1,15 @@
-//! [`FrameFile`] as the [`Store`] of a super-chunk.
+//! [`FrameFile`] as what keeps the chunks of a super-chunk.
 
-use super::{DiskFile, Edit, FrameError, FrameFile, Options, Snapshot, Version};
+use super::{lock, DiskFile, Edit, FileLock, FrameError, FrameFile, Snapshot};
+use crate::constants::*;
 use crate::header::ChunkHeader;
-use crate::schunk::change::{Change, ChunkBytes, Index, Store, StoreError};
+use crate::schunk::change::{Change, ChunkBytes, StoreError};
+use crate::schunk::contents::ChunkSource;
 use crate::schunk::frame;
+use crate::schunk::locks::FRAME_CHANGED;
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 impl From<FrameError> for StoreError {
     fn from(err: FrameError) -> Self {
@@ -16,27 +19,17 @@ impl From<FrameError> for StoreError {
             FrameError::Io(err) => err.into(),
             FrameError::Changed => Self::Changed,
             FrameError::NoRoom => Self::NoRoom,
-            FrameError::NotInPlace(what) => Self::NotInPlace(what),
             FrameError::Unknown(err) | FrameError::NotSynced(err) => Self::Io(err),
-            err @ (FrameError::Corrupt(_) | FrameError::Invalid(_)) => {
-                Self::Io(invalid(err.to_string()))
-            }
+            err => Self::Io(invalid(err.to_string())),
         }
     }
 }
 
-/// A contiguous frame that is changed in place.
+/// A contiguous frame that is changed in place. Its chunks are read from a [`Snapshot`].
 #[derive(Debug)]
 pub(in crate::schunk) struct FrameStore {
     /// Reading does not take this.
     frame: Mutex<FrameFile<DiskFile>>,
-}
-
-fn index_of(snapshot: Snapshot<DiskFile>) -> Index {
-    Index {
-        offsets: snapshot.offsets()[..snapshot.nchunks()].to_vec(),
-        pin: Some(Arc::new(snapshot)),
-    }
 }
 
 fn borrowed(chunks: &[(usize, ChunkBytes)]) -> Vec<(usize, Cow<'_, [u8]>)> {
@@ -46,92 +39,136 @@ fn borrowed(chunks: &[(usize, ChunkBytes)]) -> Vec<(usize, Cow<'_, [u8]>)> {
         .collect()
 }
 
-fn snapshot_of(index: &Index) -> Option<&Snapshot<DiskFile>> {
-    index.pin.as_ref()?.downcast_ref()
-}
-
 impl FrameStore {
-    /// Open the frame at byte `offset` of a file for changes.
-    pub(in crate::schunk) fn open(
-        path: &Path,
-        offset: u64,
-        options: Options,
-    ) -> Result<Self, FrameError> {
-        let mut frame = FrameFile::open(path, offset, true)?;
-        frame.options = options;
-        let frame = Mutex::new(frame);
+    /// Open the frame at byte `offset` of a file. The first change opens it for writing.
+    pub(in crate::schunk) fn open(path: &Path, offset: u64) -> Result<Self, FrameError> {
+        let frame = Mutex::new(FrameFile::open(path, offset, false)?);
         Ok(Self { frame })
     }
 
-    pub(in crate::schunk) fn present(&self) -> Arc<Version> {
-        super::lock(&self.frame).version.clone()
+    /// The version that was last seen or written here.
+    pub(in crate::schunk) fn snapshot(&self) -> Snapshot<DiskFile> {
+        lock(&self.frame).snapshot()
     }
 
-    #[cfg(test)]
-    pub(in crate::schunk) fn index(&self) -> Index {
-        index_of(super::lock(&self.frame).snapshot())
+    /// Whether the file still has the version `known`, or else a newer one.
+    pub(in crate::schunk) fn refresh(
+        &self,
+        known: &Snapshot<DiskFile>,
+    ) -> Result<Option<Snapshot<DiskFile>>, FrameError> {
+        let mut frame = lock(&self.frame);
+        frame.refresh()?;
+        let is_same = Arc::ptr_eq(&frame.version, &known.version);
+        Ok((!is_same).then(|| frame.snapshot()))
     }
 
     /// Change the version `old`, and return the new one.
     pub(in crate::schunk) fn change(
         &self,
-        old: &Weak<Version>,
+        old: &Snapshot<DiskFile>,
         change: &Change<'_>,
-    ) -> Result<Arc<Version>, FrameError> {
-        let mut frame = super::lock(&self.frame);
-        if old.as_ptr() != Arc::as_ptr(&frame.version) {
+        edit: &Edit<'_>,
+    ) -> Result<Snapshot<DiskFile>, FrameError> {
+        let mut frame = lock(&self.frame);
+        if !frame.store.is_writable() {
+            let options = frame.options;
+            *frame = FrameFile::with_storage(frame.store.for_writing()?, frame.base)?;
+            frame.options = options;
+        }
+        if !Arc::ptr_eq(&frame.version, &old.version) {
             return Err(FrameError::Changed);
         }
-        commit(&mut frame, change)?;
-        Ok(frame.version.clone())
+        let header = frame::build_header(&change.info, 0);
+        let trailer = frame::build_trailer(&change.info);
+        frame.commit_to(edit, Some(&(header, trailer)))?;
+        Ok(frame.snapshot())
+    }
+
+    /// See [`FrameFile::trim`].
+    pub(in crate::schunk) fn trim(&self) {
+        // The next edit does it otherwise.
+        let _ = lock(&self.frame).trim();
     }
 }
 
-fn commit(frame: &mut FrameFile<DiskFile>, change: &Change<'_>) -> Result<(), FrameError> {
-    let edit = Edit {
+/// The chunks of `change` for [`FrameStore::change`].
+pub(in crate::schunk) fn edit_of<'a>(change: &Change<'a>) -> Edit<'a> {
+    Edit {
         replaced: borrowed(&change.edit.replaced),
         deleted: change.edit.deleted.clone(),
         inserted: borrowed(&change.edit.inserted),
         order: change.edit.order.clone(),
         ..Edit::default()
-    };
-    let header = frame::build_header(&change.info, 0);
-    let trailer = frame::build_trailer(&change.info);
-    frame.commit_to(&edit, Some(&(header, trailer)))
+    }
 }
 
-impl Store for FrameStore {
-    fn read(&self, index: &Index, idx: usize) -> Result<ChunkBytes, String> {
-        let snapshot = snapshot_of(index).ok_or("The index is not from this file")?;
-        let chunk = snapshot.read_chunk(idx).map_err(|err| err.to_string())?;
+impl Snapshot<DiskFile> {
+    /// Metadata of the file, which may not have its name any more.
+    pub(in crate::schunk) fn file_metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.store.metadata()
+    }
+
+    /// Whether the file is in its place and has this version.
+    pub(in crate::schunk) fn is_present(&self) -> bool {
+        use super::Storage;
+        self.store.is_current() && self.version.is_in(&*self.store, self.base).unwrap_or(false)
+    }
+
+    /// Keep other processes that ask for the lock from changing the file.
+    pub(in crate::schunk) fn lock_file(&self) -> std::io::Result<FileLock<DiskFile>> {
+        FileLock::new(&self.store)
+    }
+
+    pub(in crate::schunk) fn has_other_links(&self) -> bool {
+        self.store.has_other_links().unwrap_or(false)
+    }
+
+    /// The first `nchunks()` offsets. There may be more for empty chunks at the end.
+    pub(in crate::schunk) fn chunk_offsets(&self) -> &[u64] {
+        &self.version.offsets[..self.nchunks()]
+    }
+
+    /// Whether [`FrameFile`] was the last to change the frame.
+    pub(in crate::schunk) fn has_free_list(&self) -> bool {
+        self.version.list_len > 0
+    }
+}
+
+fn read_error(err: FrameError) -> &'static str {
+    match err {
+        FrameError::Io(_) => "Failed to read a chunk of the frame",
+        FrameError::Changed => FRAME_CHANGED,
+        FrameError::Invalid(what) => what,
+        _ => "Invalid frame: damaged chunk",
+    }
+}
+
+/// C can store a repeated value of size 0, which nobody can decompress.
+fn empty_chunk() -> Result<Vec<u8>, &'static str> {
+    let cparams = Default::default();
+    crate::compress::special_chunk_with_cparams_no_env(BLOSC2_SPECIAL_ZERO, 0, &cparams, None)
+}
+
+impl ChunkSource for Snapshot<DiskFile> {
+    fn len(&self) -> usize {
+        self.nchunks()
+    }
+
+    fn read(&self, idx: usize) -> Result<ChunkBytes, &'static str> {
+        let chunk = self.read_chunk(idx).map_err(read_error)?;
+        let header = frame::read_frame_chunk_header(&chunk)?;
+        if frame::is_empty_repeat_chunk(&header) {
+            return empty_chunk().map(ChunkBytes::from);
+        }
+        crate::compress::validate_chunk(&chunk)?;
         Ok(chunk.into())
     }
 
-    fn read_header(&self, index: &Index, idx: usize) -> Result<ChunkHeader, String> {
-        let snapshot = snapshot_of(index).ok_or("The index is not from this file")?;
-        snapshot.chunk_header(idx).map_err(|err| err.to_string())
-    }
-
-    fn commit(&self, old: &Index, change: &Change<'_>) -> Result<Index, StoreError> {
-        let mut frame = super::lock(&self.frame);
-        let is_present = |old: &Snapshot<_>| Arc::ptr_eq(&old.version, &frame.version);
-        if !snapshot_of(old).is_some_and(is_present) {
-            return Err(StoreError::Changed);
+    fn read_header(&self, idx: usize) -> Result<ChunkHeader, &'static str> {
+        let header = self.chunk_header(idx).map_err(read_error)?;
+        match frame::is_empty_repeat_chunk(&header) {
+            true => ChunkHeader::read(&empty_chunk()?),
+            false => Ok(header),
         }
-        match commit(&mut frame, change) {
-            Ok(()) => Ok(index_of(frame.snapshot())),
-            Err(FrameError::NotSynced(err)) => {
-                Err(StoreError::NotSynced(err, index_of(frame.snapshot())))
-            }
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    fn data_cbytes(&self) -> u64 {
-        super::lock(&self.frame).cbytes()
-    }
-
-    fn frame_len(&self) -> u64 {
-        super::lock(&self.frame).frame_len()
     }
 }

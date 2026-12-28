@@ -323,7 +323,7 @@ fn bench_schunk_frame(c: &mut Criterion) {
     for chunk in &chunks {
         schunk.append_buffer(chunk).unwrap();
     }
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
 
     let mut group = c.benchmark_group("schunk_frame");
     group.throughput(Throughput::Bytes(data.len() as u64));
@@ -339,7 +339,7 @@ fn bench_schunk_frame(c: &mut Criterion) {
     });
 
     group.bench_function("to_contiguous_frame", |b| {
-        b.iter(|| black_box(schunk.to_contiguous_frame()));
+        b.iter(|| black_box(schunk.to_contiguous_frame().unwrap()));
     });
 
     group.bench_function("from_contiguous_frame", |b| {

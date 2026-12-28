@@ -43,7 +43,7 @@ mod version;
 
 pub use plan::{trailer_with, Edit, MetadataEdit};
 pub use storage::{DiskFile, FileKey, Storage};
-pub(super) use store::FrameStore;
+pub(super) use store::{edit_of, FrameStore};
 pub(super) use version::{Mark, VersionPin};
 pub use version::{Snapshot, Version};
 
@@ -214,6 +214,8 @@ struct State {
     unknown_pins: Option<(u64, Vec<u64>)>,
     /// Some header write may not be on the disk.
     is_unsynced: bool,
+    /// The file goes on behind the frame for older versions, see [`FrameFile::trim`].
+    is_long: bool,
 }
 
 /// How far the frame can go, counted like the offsets.
@@ -256,6 +258,7 @@ impl State {
             resting: BTreeMap::new(),
             unknown_pins: None,
             is_unsynced: true,
+            is_long: false,
         }
     }
 
@@ -1181,7 +1184,9 @@ impl<S: Storage> FrameFile<S> {
             state.is_unsynced = not_synced.is_some();
         }
         let may_cut = room == Room::Open && !state.is_pinned_behind(new_end);
-        if size > new_len && may_cut && not_synced.is_none() {
+        state.is_long = size > new_len && room == Room::Open;
+        if state.is_long && may_cut && not_synced.is_none() {
+            state.is_long = false;
             // The marker says that this is ours if it does not work.
             let _ = store.set_size(base + new_len);
         }
@@ -1316,6 +1321,27 @@ impl<S: Storage> FrameFile<S> {
             shared,
         };
         Ok(())
+    }
+
+    /// Cut off what only older versions used at the end of the file, once nobody reads them
+    /// any more. Otherwise the next edit does that.
+    pub fn trim(&mut self) -> Result<(), FrameError> {
+        let shared = self.shared.clone();
+        if !lock(&shared.state)
+            .as_ref()
+            .is_some_and(|state| state.is_long)
+        {
+            return Ok(());
+        }
+        self.with_state(|this, state| {
+            let version = state.version.clone();
+            let is_open = this.room(&version)? == Room::Open;
+            if is_open && !state.is_pinned_behind(version.end()) {
+                this.store.set_size(this.base + version.frame_len)?;
+                state.is_long = false;
+            }
+            Ok(())
+        })
     }
 
     /// Move chunks from the end into gaps, up to about `max_bytes`, and cut the file. Each

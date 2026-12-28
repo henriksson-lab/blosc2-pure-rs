@@ -123,6 +123,7 @@ impl Schunk {
         content: &[u8],
     ) -> Result<usize, &'static str> {
         validate_metalayer_name(name)?;
+        let _claim = self.begin_metadata_change()?;
         if self.metalayers.iter().any(|layer| layer.name == name) {
             return Err("Metalayer already exists");
         }
@@ -162,6 +163,7 @@ impl Schunk {
         content: &[u8],
     ) -> Result<usize, &'static str> {
         validate_metalayer_name(name)?;
+        let _claim = self.begin_metadata_change()?;
         let pos = self
             .metalayers
             .iter()
@@ -214,6 +216,7 @@ impl Schunk {
     /// Remove a metalayer by name and return its payload, preserving in-memory
     /// state if attached-frame persistence fails.
     pub fn try_remove_metalayer(&mut self, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
+        let _claim = self.begin_metadata_change()?;
         let pos = self.metalayers.iter().position(|layer| layer.name == name);
         let Some(pos) = pos else {
             return Ok(None);
@@ -250,6 +253,7 @@ impl Schunk {
 
     fn add_metalayer_index_c(&mut self, name: &str, content: &[u8]) -> Result<usize, &'static str> {
         validate_metalayer_name(name)?;
+        let _claim = self.begin_metadata_change()?;
         if self.metalayers.iter().any(|layer| layer.name == name) {
             return Err("Metalayer already exists");
         }
@@ -284,6 +288,10 @@ impl Schunk {
         if validate_metalayer_name(name).is_err() {
             return BLOSC2_ERROR_INVALID_PARAM;
         }
+        let _claim = match self.begin_metadata_change() {
+            Ok(claim) => claim,
+            Err(err) => return schunk_error_code(err),
+        };
         let Some(pos) = self.metalayer_index(name) else {
             return BLOSC2_ERROR_NOT_FOUND;
         };
@@ -353,6 +361,7 @@ impl Schunk {
         cparams: Option<CParams>,
     ) -> Result<usize, &'static str> {
         validate_vlmetalayer_name(name)?;
+        let _claim = self.begin_metadata_change()?;
         if self.vlmetalayers.iter().any(|layer| layer.name == name) {
             return Err("VL-metalayer already exists");
         }
@@ -457,6 +466,7 @@ impl Schunk {
         cparams: Option<CParams>,
     ) -> Result<usize, &'static str> {
         validate_vlmetalayer_name(name)?;
+        let _claim = self.begin_metadata_change()?;
         let pos = self
             .vlmetalayers
             .iter()
@@ -507,6 +517,7 @@ impl Schunk {
     /// Remove a variable-length metalayer by name and return its payload,
     /// preserving in-memory state if attached-frame persistence fails.
     pub fn try_remove_vlmetalayer(&mut self, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
+        let _claim = self.begin_metadata_change()?;
         let pos = self
             .vlmetalayers
             .iter()
@@ -557,6 +568,7 @@ impl Schunk {
         cparams: Option<CParams>,
     ) -> Result<usize, &'static str> {
         validate_vlmetalayer_name(name)?;
+        let _claim = self.begin_metadata_change()?;
         if content.len() > BLOSC2_MAX_BUFFERSIZE as usize {
             return Err("VL-metalayer content too large");
         }
@@ -602,6 +614,7 @@ impl Schunk {
         cparams: Option<CParams>,
     ) -> Result<usize, &'static str> {
         validate_vlmetalayer_name(name)?;
+        let _claim = self.begin_metadata_change()?;
         if content.len() > BLOSC2_MAX_BUFFERSIZE as usize {
             return Err("VL-metalayer content too large");
         }
@@ -946,7 +959,7 @@ mod tests {
             vec!["author", "", "short", "revision"]
         );
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let header_size = i32::from_be_bytes(frame[11..15].try_into().unwrap()) as usize;
         assert!(header_size > frame::FRAME_HEADER_MIN_LEN);
 
@@ -1247,7 +1260,7 @@ mod tests {
             3
         );
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         assert_eq!(frame[68], 0xC3);
         let stored = first_vlmetalayer_cbuffer(&frame, schunk.cbytes as usize);
         let header = ChunkHeader::read(&stored).unwrap();
@@ -1282,7 +1295,8 @@ mod tests {
             schunk.add_vlmetalayer(&name, content.as_bytes()).unwrap();
         }
 
-        let restored = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        let restored =
+            Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
         for idx in 0..BLOSC2_MAX_METALAYERS {
             let name = format!("vl{idx}");
             let content = format!("content-{idx}");
@@ -1311,7 +1325,8 @@ mod tests {
             schunk.vlmetalayer("overflow-c"),
             Some(&b"in-memory-overflow-c"[..])
         );
-        let restored = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        let restored =
+            Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
         assert_eq!(
             restored.vlmetalayer("overflow-c"),
             Some(&b"in-memory-overflow-c"[..])
@@ -1336,7 +1351,7 @@ mod tests {
             .add_vlmetalayer_with_cparams("custom", &content, vl_cparams.clone())
             .unwrap();
 
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let stored = first_vlmetalayer_cbuffer(&frame, schunk.cbytes as usize);
         let header = ChunkHeader::read(&stored).unwrap();
         assert_eq!(header.compcode(), BLOSC_LZ4);
@@ -1345,7 +1360,7 @@ mod tests {
 
         let restored = Schunk::from_contiguous_frame(&frame).unwrap();
         assert_eq!(restored.vlmetalayer("custom"), Some(content.as_slice()));
-        let reserialized = restored.to_contiguous_frame();
+        let reserialized = restored.to_contiguous_frame().unwrap();
         assert_eq!(
             first_vlmetalayer_cbuffer(&reserialized, restored.cbytes as usize),
             stored
@@ -1355,7 +1370,7 @@ mod tests {
             .copy_schunk_with_params(schunk.cparams.clone(), DParams::default())
             .unwrap();
         assert_eq!(copied.vlmetalayer("custom"), Some(content.as_slice()));
-        let copied_frame = copied.to_contiguous_frame();
+        let copied_frame = copied.to_contiguous_frame().unwrap();
         let copied_stored = first_vlmetalayer_cbuffer(&copied_frame, copied.cbytes as usize);
         let copied_header = ChunkHeader::read(&copied_stored).unwrap();
         assert_eq!(copied_header.compcode(), BLOSC_BLOSCLZ);
@@ -1367,7 +1382,7 @@ mod tests {
         changed
             .update_vlmetalayer_with_cparams("custom", &updated, vl_cparams)
             .unwrap();
-        let changed_frame = changed.to_contiguous_frame();
+        let changed_frame = changed.to_contiguous_frame().unwrap();
         let changed_stored = first_vlmetalayer_cbuffer(&changed_frame, changed.cbytes as usize);
         let changed_header = ChunkHeader::read(&changed_stored).unwrap();
         assert_eq!(changed_header.compcode(), BLOSC_LZ4);
@@ -1393,7 +1408,7 @@ mod tests {
         let mut schunk = schunk_with_typesize(1);
         schunk.add_metalayer("fixed", b"old").unwrap();
         schunk.append_buffer(&mixed_data(4000)).unwrap();
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let changes: [fn(&mut Schunk); 3] = [
             |s| s.add_vlmetalayer("vl", b"new").unwrap(),
             |s| s.update_metalayer("fixed", b"new").unwrap(),
@@ -1439,7 +1454,7 @@ mod tests {
                 .unwrap();
             let name = "b".repeat(last_name);
             assert_eq!(schunk.add_vlmetalayer(&name, b"v").is_ok(), fits);
-            let frame = schunk.to_contiguous_frame();
+            let frame = schunk.to_contiguous_frame().unwrap();
             let reopened = Schunk::from_contiguous_frame(&frame).unwrap();
             assert_eq!(reopened.vlmetalayers.len(), count + 1 + usize::from(fits));
         }
@@ -1456,7 +1471,8 @@ mod tests {
         }
         assert_eq!(added, (u16::MAX as usize - 3) / 37);
         assert!(c_style.vlmeta_add_c(&format!("{added:031}"), b"") < 0);
-        let restored = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        let restored =
+            Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
         assert_eq!(restored.vlmetalayers.len(), added);
     }
 
@@ -1482,7 +1498,7 @@ mod tests {
             let name = format!("layer{idx}");
             schunk.add_vlmetalayer(&name, &mixed_data(100)).unwrap();
         }
-        let frame = schunk.to_contiguous_frame();
+        let frame = schunk.to_contiguous_frame().unwrap();
         let schunk = Schunk::from_contiguous_frame(&frame).unwrap();
         let mut copy = schunk_with_typesize(1);
         VLMETA_HASHES.set(0);
@@ -1495,7 +1511,7 @@ mod tests {
         edited.vlmetalayers[3].content = mixed_data(50);
         let mut copy = schunk_with_typesize(1);
         edited.copy_vlmetalayers_to(&mut copy).unwrap();
-        let reopened = Schunk::from_contiguous_frame(&copy.to_contiguous_frame()).unwrap();
+        let reopened = Schunk::from_contiguous_frame(&copy.to_contiguous_frame().unwrap()).unwrap();
         assert_eq!(reopened.vlmetalayers, edited.vlmetalayers);
         edited.vlmetalayers[3].name = "layer0".to_string();
         edited.vlmetalayer_encoded[3] = None;

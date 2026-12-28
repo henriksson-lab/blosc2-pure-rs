@@ -1005,7 +1005,7 @@ fn test_schunk_update_chunksize_transitions_match_c() {
     assert_eq!(middle_update.chunksize, c_middle_chunksize as usize);
     assert_eq!(middle_update.nbytes, c_middle_nbytes);
     assert_eq!(
-        frame_chunksize(&middle_update.to_contiguous_frame()),
+        frame_chunksize(&middle_update.to_contiguous_frame().unwrap()),
         frame_chunksize(&c_middle_frame)
     );
     assert_eq!(middle_update.decompress_all().unwrap(), b"aaaazzcccc");
@@ -1029,7 +1029,7 @@ fn test_schunk_update_chunksize_transitions_match_c() {
     assert_eq!(last_oversized_update.chunksize, c_last_chunksize as usize);
     assert_eq!(last_oversized_update.nbytes, c_last_nbytes);
     assert_eq!(
-        frame_chunksize(&last_oversized_update.to_contiguous_frame()),
+        frame_chunksize(&last_oversized_update.to_contiguous_frame().unwrap()),
         frame_chunksize(&c_last_frame)
     );
     assert_eq!(
@@ -1062,7 +1062,7 @@ fn test_schunk_insert_chunksize_transitions_match_c() {
     assert_eq!(middle_insert.chunksize, c_middle_chunksize as usize);
     assert_eq!(middle_insert.nbytes, c_middle_nbytes);
     assert_eq!(
-        frame_chunksize(&middle_insert.to_contiguous_frame()),
+        frame_chunksize(&middle_insert.to_contiguous_frame().unwrap()),
         frame_chunksize(&c_middle_frame)
     );
     assert_eq!(middle_insert.decompress_all().unwrap(), b"aaaazzbbbb");
@@ -1085,7 +1085,7 @@ fn test_schunk_insert_chunksize_transitions_match_c() {
     assert_eq!(tail_insert.chunksize, c_tail_chunksize as usize);
     assert_eq!(tail_insert.nbytes, c_tail_nbytes);
     assert_eq!(
-        frame_chunksize(&tail_insert.to_contiguous_frame()),
+        frame_chunksize(&tail_insert.to_contiguous_frame().unwrap()),
         frame_chunksize(&c_tail_frame)
     );
     assert_eq!(tail_insert.decompress_all().unwrap(), b"aaaabbbbzz");
@@ -1107,12 +1107,12 @@ fn test_schunk_delete_preserves_chunksize_and_frame_header_like_c() {
     assert_eq!(schunk.chunksize, c_chunksize as usize);
     assert_eq!(schunk.nbytes, c_nbytes);
     assert_eq!(
-        frame_chunksize(&schunk.to_contiguous_frame()),
+        frame_chunksize(&schunk.to_contiguous_frame().unwrap()),
         frame_chunksize(&c_frame)
     );
     assert_eq!(schunk.decompress_all().unwrap(), b"bb");
 
-    let restored = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+    let restored = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
     assert_eq!(restored.chunksize, c_chunksize as usize);
     assert_eq!(restored.decompress_all().unwrap(), b"bb");
 }

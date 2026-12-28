@@ -209,7 +209,8 @@ fn run_seed(seed: u64, dir: &Path) {
 
         for handle in &handles {
             assert_eq!(handle.0.to_dense_buffer().unwrap(), model, "{what}");
-            let copy = B2ndArray::from_contiguous_frame(&handle.0.to_contiguous_frame()).unwrap();
+            let copy =
+                B2ndArray::from_contiguous_frame(&handle.0.to_contiguous_frame().unwrap()).unwrap();
             assert_eq!(copy.to_dense_buffer().unwrap(), model, "{what}");
         }
         if kind > 0 {
@@ -264,7 +265,7 @@ fn concatenate_ignores_surplus_chunks() {
 fn enormous_shape_in_a_small_frame_is_an_error() {
     let meta = B2ndMeta::with_default_dtype(vec![1 << 50], vec![1 << 30], vec![1 << 20], 1);
     let array = B2ndArray::zeros(meta.unwrap(), cparams(1), DParams::default()).unwrap();
-    let frame = array.to_contiguous_frame();
+    let frame = array.to_contiguous_frame().unwrap();
     assert!(frame.len() < 2000);
     let array = B2ndArray::from_contiguous_frame(&frame).unwrap();
     assert!(array.to_dense_buffer().is_err());

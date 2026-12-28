@@ -113,8 +113,8 @@ fn saved_chunks_are_the_stored_ones() {
                 }
                 assert_eq!(other.to_dense_buffer().unwrap(), stored, "{what}");
             };
-            let frame = array.to_contiguous_frame();
-            assert_eq!(blosc2_schunk_to_buffer_vec(&array.schunk), frame);
+            let frame = array.to_contiguous_frame().unwrap();
+            assert_eq!(blosc2_schunk_to_buffer_vec(&array.schunk).unwrap(), frame);
             let mut again = B2ndArray::from_contiguous_frame(&frame).unwrap();
             check(again.clone(), "frame");
             again.schunk.dparams = array.schunk.dparams.clone();
@@ -174,7 +174,7 @@ fn vlmetalayers_are_not_filtered() {
             assert_eq!(schunk.vlmetalayer("large"), Some(&large[..]));
         };
         check(&array.schunk);
-        let frame = array.to_contiguous_frame();
+        let frame = array.to_contiguous_frame().unwrap();
         check(&Schunk::from_contiguous_frame(&frame).unwrap());
         assert_eq!((PREFILTERED.get(), POSTFILTERED.get()), (0, 0));
 
@@ -187,12 +187,14 @@ fn vlmetalayers_are_not_filtered() {
         let copy = array
             .schunk
             .copy_schunk_with_params(lossy.clone(), dparams(true));
-        check(&Schunk::from_contiguous_frame(&copy.unwrap().to_contiguous_frame()).unwrap());
+        check(
+            &Schunk::from_contiguous_frame(&copy.unwrap().to_contiguous_frame().unwrap()).unwrap(),
+        );
         for meta in [array.meta.clone(), meta(500, 50)] {
             PREFILTERED.set(0);
             let copy = array.copy_with_meta(meta, lossy.clone(), dparams(true));
             assert!(PREFILTERED.get() > 0);
-            let frame = copy.unwrap().to_contiguous_frame();
+            let frame = copy.unwrap().to_contiguous_frame().unwrap();
             check(&Schunk::from_contiguous_frame(&frame).unwrap());
         }
     }
@@ -211,7 +213,8 @@ fn large_items_keep_their_size() {
         let array =
             B2ndArray::from_dense_buffer(meta.clone(), &data, cparams.clone(), DParams::default());
         let array = array.unwrap();
-        let frame = B2ndArray::from_contiguous_frame(&array.to_contiguous_frame()).unwrap();
+        let frame =
+            B2ndArray::from_contiguous_frame(&array.to_contiguous_frame().unwrap()).unwrap();
         let schunk = array
             .schunk
             .copy_schunk_with_params(cparams.clone(), DParams::default());

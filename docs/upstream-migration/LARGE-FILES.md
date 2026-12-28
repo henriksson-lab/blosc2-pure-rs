@@ -362,8 +362,11 @@ The scheme of `372328d` stays: new files with new IDs, index replaced by rename,
 7. **Use it for writing** contiguous frames, chunks still in memory. `append_in_place`, `append_to_contiguous_frame`,
    `write_attached_contiguous_delete_frame_at` and most of `persist_attached_frame` go away.
 8. **`Table::Stored`:** opening no longer reads chunks. Views write through by index instead of `persist_view_chunks`, which opens the frame again and compares all.
+   A change first reads the present version of the frame if somebody else changed it, and is refused if a file of over 64 MB would have to be written again.
 9. **Sparse directories** the same way.
 10. **Merge `LazySchunk`**, pins, `compact()`, and cost tests at 1 MB, 1 GB and 1 TB.
+
+Steps 1 to 8 are done.
 
 Steps 1-5 change no files on disk. After 7 the writing goal is reached, after 8 the memory goal.
 
@@ -401,6 +404,20 @@ and reads up to 16 headers.
 - An append also reads as much as it writes for the chunk, because the test reads it back.
 - The aim of 30 ms per edit is met for updates with few gaps, but not always for deletes and appends, the first edit of a handle, or 500,000 gaps.
   Compressing the index takes 9-15 ms of it, the rest is mostly copying tables of 8 MB.
+
+`Schunk` after step 8, in microseconds, chunks of 256 bytes, tmpfs. Before step 8 the open file took as much memory as its chunks.
+
+| chunks | open | update | set_slice | append | insert | delete | get_slice |
+|---|---|---|---|---|---|---|---|
+| 100 | 200 | 62 | 67 | 71 | 82 | 83 | 4 |
+| 10,000 | 100 | 191 | 197 | 228 | 242 | 213 | 4 |
+| 1 million | 4,900 | 13,800 | 13,700 | 17,000 | 16,800 | 15,400 | 5 |
+| 1 million, sizes may differ | 2,490,000 | 14,000 | 14,200 | 17,500 | 19,300 | 17,900 | 6 |
+
+- If chunks may have different sizes and C, or a plain copy, wrote the frame, opening reads the header of each chunk (last row): C leaves a wrong
+  total size behind, and there is no other way to notice. After the first edit by this version it is not needed any more.
+- 1 TB with 1 million chunks of 1 MB at uneven places (test `a_schunk_of_1_tb_is_edited_with_little_memory`): opening 2.5 ms and 19 MB of memory, updates,
+  insertions, appends and deletes 25-60 ms and at most 74 MB, reading a slice 0.03 ms.
 
 ## Risks and open points
 1. **Decision: switch large edits in parts** (64 MB), not as a whole. See above.

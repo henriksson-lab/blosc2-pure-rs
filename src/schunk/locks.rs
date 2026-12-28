@@ -223,6 +223,10 @@ pub(super) const SFRAME_LOCK_TIMEOUT: Duration =
 /// all of that time.
 const SFRAME_LOCK_MIN_TIMEOUT: Duration = Duration::from_millis(100);
 pub(super) const FRAME_LOCKED: &str = "Another process keeps the frame locked";
+pub(super) const FRAME_CHANGED: &str =
+    "Somebody else changed the frame; `refresh` goes on with its present version";
+pub(super) const TOO_LARGE: &str =
+    "This change needs a new file for the whole frame, which is too large for that";
 pub(super) const NO_ROOM: &str =
     "Other data follow the frame in the file, and leave no room for this change";
 

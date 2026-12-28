@@ -20,13 +20,12 @@ pub(in crate::schunk) fn store_sframe(
     old: Option<&StoredFrame>,
     change: &Change<'_>,
 ) -> std::io::Result<StoredFrame> {
-    validate_info(&change.info)?;
     if let Some((old, file)) = old.and_then(|old| Some((old, old.file?))) {
         if let Some(stored) = change_sframe(frame, old, file, change)? {
             return Ok(stored);
         }
     }
-    let parts = FrameParts::new(change.info, change.edit.chunks_after(change.chunks));
+    let parts = FrameParts::new(change.info, change.chunks, Some(change.edit));
     let (stored, file) = replace_sframe(&parts, &frame.path, frame.offset)?;
     Ok(StoredFrame {
         file: file.filter(|_| change.info.nbytes > 0),
@@ -114,6 +113,7 @@ fn change_sframe(
     // What goes, and what is left of the data without it.
     let mut removed = Vec::new();
     let mut data_cbytes = old.data_cbytes;
+    let chunk_of = |chunk| chunks.edited_chunk(chunk).map_err(std::io::Error::other);
     let mut remove = |id: u64, chunk: &ChunkBytes| {
         removed.push(id);
         // C can have put a chunk into a file that needs none.
@@ -126,7 +126,7 @@ fn change_sframe(
     let gone = edit.replaced.iter().map(|&(idx, _)| idx);
     for idx in gone.chain(edit.deleted.iter().copied()) {
         if is_id(old.offsets[idx]) {
-            remove(old.offsets[idx], &chunks[idx]);
+            remove(old.offsets[idx], &chunk_of(EditedChunk::Old(idx))?);
         }
     }
 
@@ -137,7 +137,7 @@ fn change_sframe(
         count_new(&edit.replaced),
         count_new(&edit.inserted),
     );
-    let mut new_chunks: Vec<(u64, Cow<'_, [u8]>)> = Vec::new();
+    let mut new_chunks: Vec<(u64, ChunkBytes)> = Vec::new();
     let mut place = |chunk: &'_ ChunkBytes| match special_offset_for_chunk(chunk, special_typesize)
     {
         Some(special) => Some(special),
@@ -158,14 +158,15 @@ fn change_sframe(
                 return Ok(None);
             };
             *offset = new;
-            if let Some(stored) = stored_frame_chunk(chunk, special_typesize)? {
+            if let Some(stored) = stored_chunk(chunk, special_typesize)? {
                 new_chunks.push((new, stored));
             }
         }
     } else {
         // Chunks that stay may have to be stored now, or not any more.
-        for (chunk, offset) in edit.chunks_after(chunks).zip(&mut offsets) {
-            let stored = stored_frame_chunk(chunk, special_typesize)?;
+        for (chunk, offset) in edit.chunks_after(chunks.len()).zip(&mut offsets) {
+            let chunk = &chunk_of(chunk)?;
+            let stored = stored_chunk(chunk, special_typesize)?;
             if *offset != NEW && is_id(*offset) == stored.is_some() {
                 continue;
             }
@@ -187,13 +188,14 @@ fn change_sframe(
     if new_chunks.is_empty() && old_max.is_some_and(|max| removed.contains(&max)) {
         // Without a new chunk, the largest ID would be free for another one later.
         // Moving any chunk keeps it from being used again, best a small one of the first.
-        let small = edit.chunks_after(chunks).enumerate();
+        let small = edit.chunks_after(chunks.len()).enumerate();
         let small = small.filter(|&(idx, _)| is_id(offsets[idx])).take(1000);
+        let small = small.filter_map(|(idx, chunk)| Some((idx, chunk_of(chunk).ok()?)));
         let small = small.min_by_key(|(_, chunk)| chunk.len());
         let (Some((idx, chunk)), Some(id)) = (small, new_ids.next()) else {
             return Ok(None);
         };
-        let Some(stored) = stored_frame_chunk(chunk, special_typesize)? else {
+        let Some(stored) = stored_chunk(&chunk, special_typesize)? else {
             return Ok(None);
         };
         removed.push(std::mem::replace(&mut offsets[idx], id));
@@ -221,7 +223,6 @@ fn change_sframe(
         offsets,
         data_cbytes,
         is_sparse: true,
-        in_place: None,
         is_only_read: false,
     };
     let file = publish_sframe_change(frame, old, old_file, &new, &new_chunks, &removed, kept)?;
@@ -229,6 +230,19 @@ fn change_sframe(
         file: Some(file),
         ..new
     }))
+}
+
+/// [`stored_frame_chunk`] for a chunk that may be shared.
+fn stored_chunk(
+    chunk: &ChunkBytes,
+    special_typesize: usize,
+) -> std::io::Result<Option<ChunkBytes>> {
+    Ok(
+        stored_frame_chunk(chunk, special_typesize)?.map(|stored| match stored {
+            Cow::Owned(stored) => stored.into(),
+            Cow::Borrowed(_) => chunk.clone(),
+        }),
+    )
 }
 
 /// Add chunk files to the sparse frame described by `old`, then replace its
@@ -246,7 +260,7 @@ fn publish_sframe_change(
     old: &StoredFrame,
     old_file: FileIdentity,
     new: &StoredFrame,
-    chunks: &[(u64, Cow<'_, [u8]>)],
+    chunks: &[(u64, ChunkBytes)],
     removed: &[u64],
     mut kept: std::collections::HashSet<u64>,
 ) -> std::io::Result<Option<FileIdentity>> {
@@ -431,14 +445,14 @@ fn wait_for_sframe_change(deadline: Instant) -> std::io::Result<()> {
 }
 
 fn write_sframe_dir_contents(parts: &FrameParts<'_>, path: &Path) -> std::io::Result<StoredFrame> {
-    let layout = parts.layout(true);
+    let layout = parts.layout(true)?;
     if layout.offsets.len() > u32::MAX as usize {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "too many sparse frame chunks",
         ));
     }
-    for (idx, chunk) in parts.stored_chunks() {
+    for (idx, chunk) in parts.stored_chunks(&layout) {
         let path = sframe_chunk_path_for_id(path, layout.offsets[idx])
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
         std::fs::write(path, &chunk?)?;

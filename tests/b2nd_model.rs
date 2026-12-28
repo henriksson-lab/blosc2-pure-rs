@@ -389,7 +389,7 @@ fn run_seed(seed: u64, dir: &Path) {
                 array = if seed % 4 != 0 {
                     b2nd_open_offset(&path, offset).unwrap()
                 } else {
-                    B2ndArray::from_contiguous_frame(&array.to_contiguous_frame()).unwrap()
+                    B2ndArray::from_contiguous_frame(&array.to_contiguous_frame().unwrap()).unwrap()
                 };
                 assert_eq!(array.schunk.metalayer("user"), Some(&[7u8; 5][..]));
             }

@@ -17,7 +17,7 @@ fn cparams() -> CParams {
 
 /// The same schunk in memory, from a buffer, and attached to files.
 fn in_all_storages(schunk: Schunk, dir: &Path) -> Vec<Schunk> {
-    let frame = schunk.to_contiguous_frame();
+    let frame = schunk.to_contiguous_frame().unwrap();
     let file = dir.join("contiguous");
     schunk.to_file(file.to_str().unwrap()).unwrap();
     let embedded = dir.join("embedded");
@@ -56,7 +56,7 @@ fn frames_in_buffers_of_the_caller() {
         schunk.add_vlmetalayer("vlmeta1", &[7; 1000]).unwrap();
         let dir = tempfile::tempdir().unwrap();
         for schunk in in_all_storages(schunk, dir.path()) {
-            let expected = schunk.to_contiguous_frame();
+            let expected = schunk.to_contiguous_frame().unwrap();
             // A part of the buffer is left.
             let mut out = vec![1; expected.len() + 1];
             let mut asked = Vec::new();
@@ -216,7 +216,8 @@ fn prefilters_get_the_number_of_the_chunk() {
         assert!(blosc2_schunk_append_buffer_c(&mut schunk, &data, -1) < 0);
         assert_eq!(schunk.nchunks(), 7);
         assert_eq!(schunk.nbytes, 7 * data.len() as i64);
-        let reopened = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+        let reopened =
+            Schunk::from_contiguous_frame(&schunk.to_contiguous_frame().unwrap()).unwrap();
         for n in 0..7 {
             holds(&schunk, n, 200_000 + n as i32 * 10, n);
             holds(&reopened, n, 200_000 + n as i32 * 10, n);
