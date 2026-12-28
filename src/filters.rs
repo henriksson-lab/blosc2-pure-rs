@@ -23,9 +23,12 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::constants::*;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::{OnceLock, RwLock};
+
+mod simd;
 
 /// Forward (encoding-side) callback signature for a user-defined filter.
 pub type FilterForwardFn =
@@ -1063,6 +1066,18 @@ pub(crate) fn bytedelta_backward(typesize: usize, src: &[u8], dest: &mut [u8]) {
     bytedelta_backward_core(typesize, src, dest);
 }
 
+/// [`shuffle`] and [`bytedelta_forward`] in one pass, which is about twice as fast. `src` and
+/// `dest` have the same length. Returns `false` and does nothing if there is no such pass for
+/// the typesize. There is one for 2, 4 and 8.
+pub(crate) fn shuffle_bytedelta(typesize: usize, src: &[u8], dest: &mut [u8]) -> bool {
+    simd::shuffle_bytedelta(typesize, src, dest)
+}
+
+/// The other direction of [`shuffle_bytedelta`].
+pub(crate) fn unshuffle_bytedelta(typesize: usize, src: &[u8], dest: &mut [u8]) -> bool {
+    simd::unshuffle_bytedelta(typesize, src, dest)
+}
+
 fn bytedelta_forward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
     if dest.len() < src.len() || !(1..=BLOSC2_MAXTYPESIZE).contains(&typesize) {
         return 1;
@@ -1084,98 +1099,10 @@ fn bytedelta_forward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
         }
     }
 
-    // C leaves the bytes after the last whole element unwritten.
+    // The bytes after the last whole element belong to no plane.
     let tail_start = stream_len * typesize;
     dest[tail_start..src.len()].copy_from_slice(&src[tail_start..]);
     0
-}
-
-/// The first part of [`undo_byte_delta`], for AVX2. Returns how many bytes it did.
-///
-/// # Safety
-///
-/// AVX2 must be available.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn undo_byte_delta_avx2(src: &[u8], dest: &mut [u8]) -> usize {
-    use std::arch::x86_64::*;
-    let last_of_low = _mm256_set1_epi64x(0x0707_0707_0707_0707);
-    // Nothing in the low halves, and in the high halves the last byte of the low ones.
-    let spread = _mm256_unpacklo_epi64(_mm256_set1_epi8(-1), last_of_low);
-    let last = _mm256_set1_epi8(15);
-    let mut sum = _mm256_setzero_si256();
-    for (input, output) in src.chunks_exact(32).zip(dest.chunks_exact_mut(32)) {
-        // SAFETY: `input` has 32 bytes, which need not be aligned.
-        let mut x = unsafe { _mm256_loadu_si256(input.as_ptr().cast()) };
-        x = _mm256_add_epi8(x, _mm256_slli_epi64::<8>(x));
-        x = _mm256_add_epi8(x, _mm256_slli_epi64::<16>(x));
-        x = _mm256_add_epi8(x, _mm256_slli_epi64::<32>(x));
-        x = _mm256_add_epi8(x, _mm256_shuffle_epi8(x, spread));
-        // The sum of each half. Only one addition per round depends on the round before.
-        let sums = _mm256_shuffle_epi8(x, last);
-        x = _mm256_add_epi8(x, _mm256_permute2x128_si256::<0x08>(sums, sums));
-        x = _mm256_add_epi8(x, sum);
-        // SAFETY: `output` has 32 bytes, which need not be aligned.
-        unsafe { _mm256_storeu_si256(output.as_mut_ptr().cast(), x) };
-        let total = _mm256_add_epi8(sums, _mm256_permute2x128_si256::<0x01>(sums, sums));
-        sum = _mm256_add_epi8(sum, total);
-    }
-    src.len().min(dest.len()) / 32 * 32
-}
-
-/// Write the running sums of the bytes of `src` to `dest`, which has the same length.
-fn undo_byte_delta(src: &[u8], dest: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
-    if src.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: just checked.
-        let done = unsafe { undo_byte_delta_avx2(src, dest) };
-        let mut previous = dest[done - 1];
-        for (input, output) in src[done..].iter().zip(&mut dest[done..]) {
-            previous = previous.wrapping_add(*input);
-            *output = previous;
-        }
-        return;
-    }
-    #[cfg(all(
-        any(target_arch = "x86", target_arch = "x86_64"),
-        target_feature = "sse2"
-    ))]
-    let done = {
-        #[cfg(target_arch = "x86")]
-        use std::arch::x86 as arch;
-        #[cfg(target_arch = "x86_64")]
-        use std::arch::x86_64 as arch;
-
-        // SAFETY: SSE2 is enabled for the whole program.
-        let mut last = unsafe { arch::_mm_setzero_si128() };
-        for (input, output) in src.chunks_exact(16).zip(dest.chunks_exact_mut(16)) {
-            // SAFETY: SSE2 is enabled for the whole program, and `input` and `output` have
-            // 16 bytes each, which need not be aligned.
-            unsafe {
-                let mut x = arch::_mm_loadu_si128(input.as_ptr() as *const arch::__m128i);
-                x = arch::_mm_add_epi8(x, arch::_mm_slli_si128::<1>(x));
-                x = arch::_mm_add_epi8(x, arch::_mm_slli_si128::<2>(x));
-                x = arch::_mm_add_epi8(x, arch::_mm_slli_si128::<4>(x));
-                x = arch::_mm_add_epi8(x, arch::_mm_slli_si128::<8>(x));
-                x = arch::_mm_add_epi8(x, last);
-                arch::_mm_storeu_si128(output.as_mut_ptr() as *mut arch::__m128i, x);
-                // Repeat the last byte.
-                last = arch::_mm_shufflehi_epi16::<0xFF>(arch::_mm_unpackhi_epi8(x, x));
-                last = arch::_mm_shuffle_epi32::<0xFF>(last);
-            }
-        }
-        src.len() / 16 * 16
-    };
-    #[cfg(not(all(
-        any(target_arch = "x86", target_arch = "x86_64"),
-        target_feature = "sse2"
-    )))]
-    let done = 0;
-    let mut previous = dest[..done].last().copied().unwrap_or(0);
-    for (input, output) in src[done..].iter().zip(&mut dest[done..]) {
-        previous = previous.wrapping_add(*input);
-        *output = previous;
-    }
 }
 
 fn bytedelta_backward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 {
@@ -1187,10 +1114,10 @@ fn bytedelta_backward_core(typesize: usize, src: &[u8], dest: &mut [u8]) -> i32 
     for channel in 0..typesize {
         let base = channel * stream_len;
         let stream = base..base + stream_len;
-        undo_byte_delta(&src[stream.clone()], &mut dest[stream]);
+        simd::undo_byte_delta(&src[stream.clone()], &mut dest[stream]);
     }
 
-    // C leaves the bytes after the last whole element unwritten.
+    // The bytes after the last whole element belong to no plane.
     let tail_start = stream_len * typesize;
     dest[tail_start..src.len()].copy_from_slice(&src[tail_start..]);
     0
@@ -1257,7 +1184,7 @@ fn bytedelta_buggy_forward_core_with_simd(
         }
     }
 
-    // C leaves the bytes after the last whole element unwritten.
+    // C leaves these bytes unwritten in this old filter, so they are lost there.
     let tail_start = stream_len * typesize;
     dest[tail_start..src.len()].copy_from_slice(&src[tail_start..]);
     0
@@ -1297,11 +1224,11 @@ fn bytedelta_buggy_backward_core_with_simd(
             base..base + vectorizable_len,
             base + vectorizable_len..base + stream_len,
         );
-        undo_byte_delta(&src[main.clone()], &mut dest[main]);
-        undo_byte_delta(&src[tail.clone()], &mut dest[tail]);
+        simd::undo_byte_delta(&src[main.clone()], &mut dest[main]);
+        simd::undo_byte_delta(&src[tail.clone()], &mut dest[tail]);
     }
 
-    // C leaves the bytes after the last whole element unwritten.
+    // C leaves these bytes unwritten in this old filter, so they are lost there.
     let tail_start = stream_len * typesize;
     dest[tail_start..src.len()].copy_from_slice(&src[tail_start..]);
     0
@@ -2060,7 +1987,7 @@ fn is_blosc_defined_filter(filter_id: u8) -> bool {
 ///
 /// Does nothing if `dest` is shorter than `src`.
 ///
-/// Dispatches to SIMD or fixed-width implementations when available.
+/// Uses the vector instructions of the CPU.
 pub fn shuffle(typesize: usize, src: &[u8], dest: &mut [u8]) {
     let blocksize = src.len();
     if dest.len() < blocksize {
@@ -2070,27 +1997,7 @@ pub fn shuffle(typesize: usize, src: &[u8], dest: &mut [u8]) {
         dest[..blocksize].copy_from_slice(&src[..blocksize]);
         return;
     }
-    if simd::try_shuffle(typesize, src, dest) {
-        return;
-    }
-    if shuffle_common_width(typesize, src, dest) {
-        return;
-    }
-
-    let neblock_quot = blocksize / typesize;
-    let neblock_rem = blocksize % typesize;
-
-    for j in 0..typesize {
-        let dest_base = j * neblock_quot;
-        for i in 0..neblock_quot {
-            dest[dest_base + i] = src[i * typesize + j];
-        }
-    }
-
-    if neblock_rem > 0 {
-        let start = blocksize - neblock_rem;
-        dest[start..blocksize].copy_from_slice(&src[start..blocksize]);
-    }
+    simd::shuffle(typesize, src, &mut dest[..blocksize]);
 }
 
 /// Reverse byte-wise shuffle: untranspose bytes back into element-order.
@@ -2107,27 +2014,7 @@ pub fn unshuffle(typesize: usize, src: &[u8], dest: &mut [u8]) {
         dest[..blocksize].copy_from_slice(&src[..blocksize]);
         return;
     }
-    if simd::try_unshuffle(typesize, src, dest) {
-        return;
-    }
-    if unshuffle_common_width(typesize, src, dest) {
-        return;
-    }
-
-    let neblock_quot = blocksize / typesize;
-    let neblock_rem = blocksize % typesize;
-
-    for i in 0..neblock_quot {
-        let dest_base = i * typesize;
-        for j in 0..typesize {
-            dest[dest_base + j] = src[j * neblock_quot + i];
-        }
-    }
-
-    if neblock_rem > 0 {
-        let start = blocksize - neblock_rem;
-        dest[start..blocksize].copy_from_slice(&src[start..blocksize]);
-    }
+    simd::unshuffle(typesize, src, &mut dest[..blocksize]);
 }
 
 fn validate_raw_shuffle_filter_args(
@@ -2200,992 +2087,6 @@ pub fn blosc2_unshuffle(typesize: i32, blocksize: i32, src: &[u8], dest: &mut [u
         };
     unshuffle(typesize as usize, &src[..blocksize], &mut dest[..blocksize]);
     blocksize as i32
-}
-
-/// Fast path for the common element sizes 2, 4, and 8. Returns `false`
-/// otherwise so the caller falls back to the generic implementation.
-fn shuffle_common_width(typesize: usize, src: &[u8], dest: &mut [u8]) -> bool {
-    match typesize {
-        2 => {
-            shuffle2(src, dest);
-            true
-        }
-        4 => {
-            shuffle4(src, dest);
-            true
-        }
-        8 => {
-            shuffle8(src, dest);
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Fast path for the common element sizes 2, 4, and 8 on the decode side.
-fn unshuffle_common_width(typesize: usize, src: &[u8], dest: &mut [u8]) -> bool {
-    match typesize {
-        2 => {
-            unshuffle2(src, dest);
-            true
-        }
-        4 => {
-            unshuffle4(src, dest);
-            true
-        }
-        8 => {
-            unshuffle8(src, dest);
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Scalar shuffle specialized for 2-byte elements.
-fn shuffle2(src: &[u8], dest: &mut [u8]) {
-    let nelements = src.len() / 2;
-    let main_len = nelements * 2;
-    let (d0, d1) = dest[..main_len].split_at_mut(nelements);
-    for (i, element) in src[..main_len].chunks_exact(2).enumerate() {
-        d0[i] = element[0];
-        d1[i] = element[1];
-    }
-    dest[main_len..src.len()].copy_from_slice(&src[main_len..]);
-}
-
-/// Scalar unshuffle specialized for 2-byte elements.
-fn unshuffle2(src: &[u8], dest: &mut [u8]) {
-    let nelements = src.len() / 2;
-    let main_len = nelements * 2;
-    let (s0, s1) = src[..main_len].split_at(nelements);
-    // SAFETY: main_len is derived from src.len() and dest was checked by
-    // unshuffle(), so every unaligned element write lands within dest.
-    unsafe {
-        let out = dest.as_mut_ptr();
-        for i in 0..nelements {
-            let value = u16::from_ne_bytes([s0[i], s1[i]]);
-            std::ptr::write_unaligned(out.add(i * 2).cast::<u16>(), value);
-        }
-    }
-    dest[main_len..src.len()].copy_from_slice(&src[main_len..]);
-}
-
-/// Scalar shuffle specialized for 4-byte elements.
-fn shuffle4(src: &[u8], dest: &mut [u8]) {
-    let nelements = src.len() / 4;
-    let main_len = nelements * 4;
-    let (d0, rest) = dest[..main_len].split_at_mut(nelements);
-    let (d1, rest) = rest.split_at_mut(nelements);
-    let (d2, d3) = rest.split_at_mut(nelements);
-    for (i, element) in src[..main_len].chunks_exact(4).enumerate() {
-        d0[i] = element[0];
-        d1[i] = element[1];
-        d2[i] = element[2];
-        d3[i] = element[3];
-    }
-    dest[main_len..src.len()].copy_from_slice(&src[main_len..]);
-}
-
-/// Scalar unshuffle specialized for 4-byte elements.
-fn unshuffle4(src: &[u8], dest: &mut [u8]) {
-    let nelements = src.len() / 4;
-    let main_len = nelements * 4;
-    let (s0, rest) = src[..main_len].split_at(nelements);
-    let (s1, rest) = rest.split_at(nelements);
-    let (s2, s3) = rest.split_at(nelements);
-    // SAFETY: main_len is derived from src.len() and dest was checked by
-    // unshuffle(), so every unaligned element write lands within dest.
-    unsafe {
-        let out = dest.as_mut_ptr();
-        for i in 0..nelements {
-            let value = u32::from_ne_bytes([s0[i], s1[i], s2[i], s3[i]]);
-            std::ptr::write_unaligned(out.add(i * 4).cast::<u32>(), value);
-        }
-    }
-    dest[main_len..src.len()].copy_from_slice(&src[main_len..]);
-}
-
-/// Scalar shuffle specialized for 8-byte elements.
-fn shuffle8(src: &[u8], dest: &mut [u8]) {
-    let nelements = src.len() / 8;
-    let main_len = nelements * 8;
-    let (d0, rest) = dest[..main_len].split_at_mut(nelements);
-    let (d1, rest) = rest.split_at_mut(nelements);
-    let (d2, rest) = rest.split_at_mut(nelements);
-    let (d3, rest) = rest.split_at_mut(nelements);
-    let (d4, rest) = rest.split_at_mut(nelements);
-    let (d5, rest) = rest.split_at_mut(nelements);
-    let (d6, d7) = rest.split_at_mut(nelements);
-    for (i, element) in src[..main_len].chunks_exact(8).enumerate() {
-        d0[i] = element[0];
-        d1[i] = element[1];
-        d2[i] = element[2];
-        d3[i] = element[3];
-        d4[i] = element[4];
-        d5[i] = element[5];
-        d6[i] = element[6];
-        d7[i] = element[7];
-    }
-    dest[main_len..src.len()].copy_from_slice(&src[main_len..]);
-}
-
-/// Scalar unshuffle specialized for 8-byte elements.
-fn unshuffle8(src: &[u8], dest: &mut [u8]) {
-    let nelements = src.len() / 8;
-    let main_len = nelements * 8;
-    let (s0, rest) = src[..main_len].split_at(nelements);
-    let (s1, rest) = rest.split_at(nelements);
-    let (s2, rest) = rest.split_at(nelements);
-    let (s3, rest) = rest.split_at(nelements);
-    let (s4, rest) = rest.split_at(nelements);
-    let (s5, rest) = rest.split_at(nelements);
-    let (s6, s7) = rest.split_at(nelements);
-    // SAFETY: main_len is derived from src.len() and dest was checked by
-    // unshuffle(), so every unaligned element write lands within dest.
-    unsafe {
-        let out = dest.as_mut_ptr();
-        for i in 0..nelements {
-            let value =
-                u64::from_ne_bytes([s0[i], s1[i], s2[i], s3[i], s4[i], s5[i], s6[i], s7[i]]);
-            std::ptr::write_unaligned(out.add(i * 8).cast::<u64>(), value);
-        }
-    }
-    dest[main_len..src.len()].copy_from_slice(&src[main_len..]);
-}
-
-/// x86/x86_64 SIMD accelerations for byte-wise shuffle/unshuffle.
-///
-/// Each `try_*` entry point checks the runtime feature flags and falls back to
-/// `false` if it cannot handle the given typesize/block-size, in which case
-/// the scalar implementations take over.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-mod simd {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86 as arch;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64 as arch;
-
-    /// Try to run a SIMD shuffle. Returns `true` if `dest` was written.
-    pub fn try_shuffle(typesize: usize, src: &[u8], dest: &mut [u8]) -> bool {
-        if try_shuffle_avx2(typesize, src, dest) || try_shuffle_tiles::<false>(typesize, src, dest)
-        {
-            return true;
-        }
-        if typesize != 4 || src.len() < 64 || dest.len() < src.len() {
-            return false;
-        }
-        if !std::arch::is_x86_feature_detected!("sse2") {
-            return false;
-        }
-
-        // SAFETY: The wrapper checks that src/dest cover src.len(), that the
-        // element width matches this implementation, and that SSE2 is present.
-        unsafe {
-            shuffle4_sse2(src, dest);
-        }
-        true
-    }
-
-    /// SSE2 shuffle (or unshuffle, if `UNDO`) for element sizes without a kernel of
-    /// their own. C has one for 16 bytes and more, and plain loops for the others.
-    pub(super) fn try_shuffle_tiles<const UNDO: bool>(
-        typesize: usize,
-        src: &[u8],
-        dest: &mut [u8],
-    ) -> bool {
-        if matches!(typesize, 0..=2 | 4 | 8) || dest.len() < src.len() {
-            return false;
-        }
-        // Smaller than one tile.
-        if src.len() < 16 * typesize.max(16) {
-            return false;
-        }
-        if !std::arch::is_x86_feature_detected!("sse2") {
-            return false;
-        }
-
-        let nelements = src.len() / typesize;
-        // SAFETY: SSE2 is present, and the lengths and the element width were checked.
-        let done = unsafe { shuffle_tiles_sse2::<UNDO>(typesize, src, dest) };
-        for element in done..nelements {
-            for byte_idx in 0..typesize {
-                let in_element = element * typesize + byte_idx;
-                let in_plane = byte_idx * nelements + element;
-                if UNDO {
-                    dest[in_element] = src[in_plane];
-                } else {
-                    dest[in_plane] = src[in_element];
-                }
-            }
-        }
-
-        let tail_start = nelements * typesize;
-        dest[tail_start..src.len()].copy_from_slice(&src[tail_start..]);
-        true
-    }
-
-    /// SSE2 kernel of [`try_shuffle_tiles`]: transposes 16 bytes of 16 elements at a
-    /// time. As in C, the last 16 bytes of an element can overlap the ones before.
-    /// Of smaller elements the tile holds bytes of the next one too. These are left out
-    /// of the planes, and when undoing they are written again with their own element.
-    /// Returns the number of elements done, a multiple of 16.
-    ///
-    /// # Safety
-    ///
-    /// SSE2 must be available, `typesize > 0` and `dest.len() >= src.len()`.
-    #[target_feature(enable = "sse2")]
-    unsafe fn shuffle_tiles_sse2<const UNDO: bool>(
-        typesize: usize,
-        src: &[u8],
-        dest: &mut [u8],
-    ) -> usize {
-        let nelements = src.len() / typesize;
-        let nplanes = typesize.min(16);
-        let mut element = 0usize;
-
-        // The second condition is that the 16 bytes from the last element of the tile
-        // are inside the buffer. Those of larger elements always are.
-        while element + 16 <= nelements && (element + 15) * typesize + 16 <= nelements * typesize {
-            let mut byte_idx = 0usize;
-            loop {
-                // For `k < 16`, 16 bytes from `in_element` end at or before
-                // `nelements * typesize`: by the condition above if `byte_idx` is 0, and
-                // else because `byte_idx + 16 <= typesize`. So do 16 bytes from `in_plane`
-                // for `k < nplanes`, as `byte_idx + k < typesize`.
-                let in_element = |k: usize| (element + k) * typesize + byte_idx;
-                let in_plane = |k: usize| (byte_idx + k) * nelements + element;
-
-                let mut xmm = [arch::_mm_setzero_si128(); 16];
-                let nloads = if UNDO { nplanes } else { 16 };
-                for (k, reg) in xmm.iter_mut().enumerate().take(nloads) {
-                    let start = if UNDO { in_plane(k) } else { in_element(k) };
-                    // SAFETY: `start + 16 <= nelements * typesize <= src.len()`, see above.
-                    *reg = unsafe {
-                        arch::_mm_loadu_si128(src.as_ptr().add(start) as *const arch::__m128i)
-                    };
-                }
-                // Interleaving the first half with the second half four times transposes.
-                for _ in 0..4 {
-                    let prev = xmm;
-                    for k in 0..8 {
-                        xmm[k * 2] = arch::_mm_unpacklo_epi8(prev[k], prev[k + 8]);
-                        xmm[k * 2 + 1] = arch::_mm_unpackhi_epi8(prev[k], prev[k + 8]);
-                    }
-                }
-                let nstores = if UNDO { 16 } else { nplanes };
-                for (k, reg) in xmm.iter().enumerate().take(nstores) {
-                    let start = if UNDO { in_element(k) } else { in_plane(k) };
-                    // SAFETY: `start + 16 <= nelements * typesize <= src.len()`, see above,
-                    // and `dest` is not shorter than `src`.
-                    unsafe {
-                        arch::_mm_storeu_si128(
-                            dest.as_mut_ptr().add(start) as *mut arch::__m128i,
-                            *reg,
-                        );
-                    }
-                }
-
-                if byte_idx + 16 >= typesize {
-                    break;
-                }
-                byte_idx = (byte_idx + 16).min(typesize - 16);
-            }
-            element += 16;
-        }
-        element
-    }
-
-    /// AVX2 shuffle entry point for the common C-optimized widths.
-    pub(super) fn try_shuffle_avx2(typesize: usize, src: &[u8], dest: &mut [u8]) -> bool {
-        if dest.len() < src.len() || !matches!(typesize, 2 | 4 | 8 | 16) {
-            return false;
-        }
-        if src.len() < typesize * std::mem::size_of::<arch::__m256i>() {
-            return false;
-        }
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return false;
-        }
-
-        // SAFETY: The wrapper checks destination length, supported element
-        // widths, full-element input, and AVX2 availability.
-        unsafe {
-            shuffle_avx2(typesize, src, dest);
-        }
-        true
-    }
-
-    /// Try to run a SIMD unshuffle. Returns `true` if `dest` was written.
-    pub fn try_unshuffle(typesize: usize, src: &[u8], dest: &mut [u8]) -> bool {
-        if try_unshuffle_avx2(typesize, src, dest) || try_shuffle_tiles::<true>(typesize, src, dest)
-        {
-            return true;
-        }
-        if typesize != 4 || src.len() < 64 || dest.len() < src.len() {
-            return false;
-        }
-        if !std::arch::is_x86_feature_detected!("sse2") {
-            return false;
-        }
-
-        // SAFETY: The wrapper checks that src/dest cover src.len(), that the
-        // element width matches this implementation, and that SSE2 is present.
-        unsafe {
-            unshuffle4_sse2(src, dest);
-        }
-        true
-    }
-
-    /// AVX2 unshuffle entry point for the common C-optimized widths.
-    pub(super) fn try_unshuffle_avx2(typesize: usize, src: &[u8], dest: &mut [u8]) -> bool {
-        if dest.len() < src.len() || !matches!(typesize, 2 | 4 | 8 | 16) {
-            return false;
-        }
-        if src.len() < typesize * std::mem::size_of::<arch::__m256i>() {
-            return false;
-        }
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return false;
-        }
-
-        // SAFETY: The wrapper checks destination length, supported element
-        // widths, full-element input, and AVX2 availability.
-        unsafe {
-            unshuffle_avx2(typesize, src, dest);
-        }
-        true
-    }
-
-    /// AVX2 byte-unshuffle dispatcher for the C-optimized widths.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 must be available and `dest.len() >= src.len()`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn unshuffle_avx2(typesize: usize, src: &[u8], dest: &mut [u8]) {
-        match typesize {
-            2 => unsafe { unshuffle2_avx2(src, dest) },
-            4 => unsafe { unshuffle4_avx2(src, dest) },
-            8 => unsafe { unshuffle8_avx2(src, dest) },
-            16 => unsafe { shuffle16_avx2::<true>(src, dest) },
-            _ => unreachable!("try_unshuffle_avx2 filters unsupported widths"),
-        }
-    }
-
-    /// AVX2 byte-shuffle dispatcher for the C-optimized widths.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 must be available and `dest.len() >= src.len()`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn shuffle_avx2(typesize: usize, src: &[u8], dest: &mut [u8]) {
-        match typesize {
-            2 => unsafe { shuffle2_avx2(src, dest) },
-            4 => unsafe { shuffle4_avx2(src, dest) },
-            8 => unsafe { shuffle8_avx2(src, dest) },
-            16 => unsafe { shuffle16_avx2::<false>(src, dest) },
-            _ => unreachable!("try_shuffle_avx2 filters unsupported widths"),
-        }
-    }
-
-    /// AVX2 shuffle (or unshuffle, if `UNDO`) kernel for 16-byte elements: transposes two
-    /// tiles of 16 elements at a time, one in each half of the registers.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 must be available and `dest.len() >= src.len()`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn shuffle16_avx2<const UNDO: bool>(src: &[u8], dest: &mut [u8]) {
-        let nelements = src.len() / 16;
-        let vectorizable = nelements - nelements % 32;
-        for element in (0..vectorizable).step_by(32) {
-            // For `k < 16`, 16 bytes from `in_element` in both halves and 32 bytes from
-            // `in_plane` end at or before `nelements * 16`, as `element + 32 <= nelements`.
-            let in_element = |k: usize| (element + k) * 16;
-            let in_plane = |k: usize| k * nelements + element;
-
-            let mut ymm = [arch::_mm256_setzero_si256(); 16];
-            for (k, reg) in ymm.iter_mut().enumerate() {
-                // SAFETY: the reads end inside `src`, see above.
-                *reg = unsafe {
-                    if UNDO {
-                        arch::_mm256_loadu_si256(src.as_ptr().add(in_plane(k)) as *const _)
-                    } else {
-                        arch::_mm256_loadu2_m128i(
-                            src.as_ptr().add(in_element(k + 16)) as *const _,
-                            src.as_ptr().add(in_element(k)) as *const _,
-                        )
-                    }
-                };
-            }
-            // Interleaving the first half with the second half four times transposes.
-            for _ in 0..4 {
-                let prev = ymm;
-                for k in 0..8 {
-                    ymm[k * 2] = arch::_mm256_unpacklo_epi8(prev[k], prev[k + 8]);
-                    ymm[k * 2 + 1] = arch::_mm256_unpackhi_epi8(prev[k], prev[k + 8]);
-                }
-            }
-            // Taken once: a second call would invalidate the first pointer.
-            let dest_ptr = dest.as_mut_ptr();
-            for (k, reg) in ymm.iter().enumerate() {
-                // SAFETY: the writes end before `src.len() <= dest.len()`, see above.
-                unsafe {
-                    if UNDO {
-                        arch::_mm256_storeu2_m128i(
-                            dest_ptr.add(in_element(k + 16)) as *mut _,
-                            dest_ptr.add(in_element(k)) as *mut _,
-                            *reg,
-                        );
-                    } else {
-                        arch::_mm256_storeu_si256(dest_ptr.add(in_plane(k)) as *mut _, *reg);
-                    }
-                }
-            }
-        }
-        for element in vectorizable..nelements {
-            for byte_idx in 0..16 {
-                let in_element = element * 16 + byte_idx;
-                let in_plane = byte_idx * nelements + element;
-                if UNDO {
-                    dest[in_element] = src[in_plane];
-                } else {
-                    dest[in_plane] = src[in_element];
-                }
-            }
-        }
-        let tail_start = nelements * 16;
-        dest[tail_start..src.len()].copy_from_slice(&src[tail_start..]);
-    }
-
-    /// AVX2 shuffle kernel for 2-byte elements.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 must be available and `dest.len() >= src.len()`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn shuffle2_avx2(src: &[u8], dest: &mut [u8]) {
-        const BYTESOFTYPE: usize = 2;
-        let blocksize = src.len();
-        let vectorized_chunk_size = BYTESOFTYPE * std::mem::size_of::<arch::__m256i>();
-        let vectorizable_bytes = blocksize - (blocksize % vectorized_chunk_size);
-        let vectorizable_elements = vectorizable_bytes / BYTESOFTYPE;
-        let total_elements = blocksize / BYTESOFTYPE;
-
-        let src_ptr = src.as_ptr();
-        let dest_ptr = dest.as_mut_ptr();
-        let shmask = arch::_mm256_set_epi8(
-            0x0f, 0x0d, 0x0b, 0x09, 0x07, 0x05, 0x03, 0x01, 0x0e, 0x0c, 0x0a, 0x08, 0x06, 0x04,
-            0x02, 0x00, 0x0f, 0x0d, 0x0b, 0x09, 0x07, 0x05, 0x03, 0x01, 0x0e, 0x0c, 0x0a, 0x08,
-            0x06, 0x04, 0x02, 0x00,
-        );
-
-        let mut j = 0usize;
-        while j < vectorizable_elements {
-            let ymm0 = [
-                arch::_mm256_loadu_si256(src_ptr.add(j * BYTESOFTYPE) as *const arch::__m256i),
-                arch::_mm256_loadu_si256(
-                    src_ptr.add(j * BYTESOFTYPE + std::mem::size_of::<arch::__m256i>())
-                        as *const arch::__m256i,
-                ),
-            ];
-            let mut ymm1 = [
-                arch::_mm256_shuffle_epi8(ymm0[0], shmask),
-                arch::_mm256_shuffle_epi8(ymm0[1], shmask),
-            ];
-
-            let p0 = arch::_mm256_permute4x64_epi64::<0xD8>(ymm1[0]);
-            let p1 = arch::_mm256_permute4x64_epi64::<0x8D>(ymm1[1]);
-            ymm1[0] = arch::_mm256_blend_epi32::<0xF0>(p0, p1);
-            let mixed = arch::_mm256_blend_epi32::<0x0F>(p0, p1);
-            ymm1[1] = arch::_mm256_permute4x64_epi64::<0x4E>(mixed);
-
-            for (k, reg) in ymm1.iter().enumerate() {
-                arch::_mm256_storeu_si256(
-                    dest_ptr.add(j + k * total_elements) as *mut arch::__m256i,
-                    *reg,
-                );
-            }
-            j += std::mem::size_of::<arch::__m256i>();
-        }
-
-        for byte_idx in 0..BYTESOFTYPE {
-            let dest_base = byte_idx * total_elements;
-            for element in vectorizable_elements..total_elements {
-                dest[dest_base + element] = src[element * BYTESOFTYPE + byte_idx];
-            }
-        }
-
-        let tail_start = total_elements * BYTESOFTYPE;
-        if tail_start < blocksize {
-            dest[tail_start..blocksize].copy_from_slice(&src[tail_start..blocksize]);
-        }
-    }
-
-    /// AVX2 shuffle kernel for 4-byte elements.
-    ///
-    /// Loads four 256-bit vectors at a time, interleaves with `shuffle_epi32`
-    /// and `unpack` instructions to assemble four byte planes, and uses
-    /// `permutevar8x32_epi32` to restore sequential lane order.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 must be available and `dest.len() >= src.len()`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn shuffle4_avx2(src: &[u8], dest: &mut [u8]) {
-        const BYTESOFTYPE: usize = 4;
-        let blocksize = src.len();
-        let vectorized_chunk_size = BYTESOFTYPE * std::mem::size_of::<arch::__m256i>();
-        let vectorizable_bytes = blocksize - (blocksize % vectorized_chunk_size);
-        let vectorizable_elements = vectorizable_bytes / BYTESOFTYPE;
-        let total_elements = blocksize / BYTESOFTYPE;
-
-        let src_ptr = src.as_ptr();
-        let dest_ptr = dest.as_mut_ptr();
-        let mask = arch::_mm256_set_epi32(0x07, 0x03, 0x06, 0x02, 0x05, 0x01, 0x04, 0x00);
-
-        let mut i = 0usize;
-        while i < vectorizable_elements {
-            let mut ymm0 = [arch::_mm256_setzero_si256(); 4];
-            let mut ymm1 = [arch::_mm256_setzero_si256(); 4];
-
-            for j in 0..4 {
-                ymm0[j] = arch::_mm256_loadu_si256(
-                    src_ptr.add(i * BYTESOFTYPE + j * std::mem::size_of::<arch::__m256i>())
-                        as *const arch::__m256i,
-                );
-                ymm1[j] = arch::_mm256_shuffle_epi32::<0xD8>(ymm0[j]);
-                ymm0[j] = arch::_mm256_shuffle_epi32::<0x8D>(ymm0[j]);
-                ymm0[j] = arch::_mm256_unpacklo_epi8(ymm1[j], ymm0[j]);
-                ymm1[j] = arch::_mm256_shuffle_epi32::<0x4E>(ymm0[j]);
-                ymm0[j] = arch::_mm256_unpacklo_epi16(ymm0[j], ymm1[j]);
-            }
-
-            for j in 0..2 {
-                ymm1[j * 2] = arch::_mm256_unpacklo_epi32(ymm0[j * 2], ymm0[j * 2 + 1]);
-                ymm1[j * 2 + 1] = arch::_mm256_unpackhi_epi32(ymm0[j * 2], ymm0[j * 2 + 1]);
-            }
-            for j in 0..2 {
-                ymm0[j * 2] = arch::_mm256_unpacklo_epi64(ymm1[j], ymm1[j + 2]);
-                ymm0[j * 2 + 1] = arch::_mm256_unpackhi_epi64(ymm1[j], ymm1[j + 2]);
-            }
-            for reg in &mut ymm0 {
-                *reg = arch::_mm256_permutevar8x32_epi32(*reg, mask);
-            }
-
-            for (j, reg) in ymm0.iter().enumerate() {
-                arch::_mm256_storeu_si256(
-                    dest_ptr.add(i + j * total_elements) as *mut arch::__m256i,
-                    *reg,
-                );
-            }
-            i += std::mem::size_of::<arch::__m256i>();
-        }
-
-        for byte_idx in 0..BYTESOFTYPE {
-            let dest_base = byte_idx * total_elements;
-            for element in vectorizable_elements..total_elements {
-                dest[dest_base + element] = src[element * BYTESOFTYPE + byte_idx];
-            }
-        }
-
-        let tail_start = total_elements * BYTESOFTYPE;
-        if tail_start < blocksize {
-            dest[tail_start..blocksize].copy_from_slice(&src[tail_start..blocksize]);
-        }
-    }
-
-    /// AVX2 shuffle kernel for 8-byte elements.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 must be available and `dest.len() >= src.len()`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn shuffle8_avx2(src: &[u8], dest: &mut [u8]) {
-        const BYTESOFTYPE: usize = 8;
-        let blocksize = src.len();
-        let vectorized_chunk_size = BYTESOFTYPE * std::mem::size_of::<arch::__m256i>();
-        let vectorizable_bytes = blocksize - (blocksize % vectorized_chunk_size);
-        let vectorizable_elements = vectorizable_bytes / BYTESOFTYPE;
-        let total_elements = blocksize / BYTESOFTYPE;
-
-        let src_ptr = src.as_ptr();
-        let dest_ptr = dest.as_mut_ptr();
-
-        let mut j = 0usize;
-        while j < vectorizable_elements {
-            let mut ymm0 = [arch::_mm256_setzero_si256(); 8];
-            let mut ymm1 = [arch::_mm256_setzero_si256(); 8];
-
-            for k in 0..8 {
-                ymm0[k] = arch::_mm256_loadu_si256(
-                    src_ptr.add(j * BYTESOFTYPE + k * std::mem::size_of::<arch::__m256i>())
-                        as *const arch::__m256i,
-                );
-                ymm1[k] = arch::_mm256_shuffle_epi32::<0x4E>(ymm0[k]);
-                ymm1[k] = arch::_mm256_unpacklo_epi8(ymm0[k], ymm1[k]);
-            }
-            for (k, l) in (0..4).zip((0..8).step_by(2)) {
-                ymm0[k * 2] = arch::_mm256_unpacklo_epi16(ymm1[l], ymm1[l + 1]);
-                ymm0[k * 2 + 1] = arch::_mm256_unpackhi_epi16(ymm1[l], ymm1[l + 1]);
-            }
-            for k in 0..4 {
-                let l = if k < 2 { k } else { k + 2 };
-                ymm1[k * 2] = arch::_mm256_unpacklo_epi32(ymm0[l], ymm0[l + 2]);
-                ymm1[k * 2 + 1] = arch::_mm256_unpackhi_epi32(ymm0[l], ymm0[l + 2]);
-            }
-            for k in 0..4 {
-                ymm0[k * 2] = arch::_mm256_unpacklo_epi64(ymm1[k], ymm1[k + 4]);
-                ymm0[k * 2 + 1] = arch::_mm256_unpackhi_epi64(ymm1[k], ymm1[k + 4]);
-            }
-            for k in 0..8 {
-                ymm1[k] = arch::_mm256_permute4x64_epi64::<0x72>(ymm0[k]);
-                ymm0[k] = arch::_mm256_permute4x64_epi64::<0xD8>(ymm0[k]);
-                ymm0[k] = arch::_mm256_unpacklo_epi16(ymm0[k], ymm1[k]);
-            }
-
-            for (k, reg) in ymm0.iter().enumerate() {
-                arch::_mm256_storeu_si256(
-                    dest_ptr.add(j + k * total_elements) as *mut arch::__m256i,
-                    *reg,
-                );
-            }
-            j += std::mem::size_of::<arch::__m256i>();
-        }
-
-        for byte_idx in 0..BYTESOFTYPE {
-            let dest_base = byte_idx * total_elements;
-            for element in vectorizable_elements..total_elements {
-                dest[dest_base + element] = src[element * BYTESOFTYPE + byte_idx];
-            }
-        }
-
-        let tail_start = total_elements * BYTESOFTYPE;
-        if tail_start < blocksize {
-            dest[tail_start..blocksize].copy_from_slice(&src[tail_start..blocksize]);
-        }
-    }
-
-    /// AVX2 unshuffle kernel for 2-byte elements.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 must be available and `dest.len() >= src.len()`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn unshuffle2_avx2(src: &[u8], dest: &mut [u8]) {
-        const BYTESOFTYPE: usize = 2;
-        let blocksize = src.len();
-        let total_elements = blocksize / BYTESOFTYPE;
-        let vectorizable_elements =
-            total_elements - (total_elements % std::mem::size_of::<arch::__m256i>());
-
-        let src_ptr = src.as_ptr();
-        let dst_ptr = dest.as_mut_ptr();
-
-        let mut i = 0usize;
-        while i < vectorizable_elements {
-            let mut ymm0 = [
-                arch::_mm256_loadu_si256(src_ptr.add(i) as *const arch::__m256i),
-                arch::_mm256_loadu_si256(src_ptr.add(i + total_elements) as *const arch::__m256i),
-            ];
-            for reg in &mut ymm0 {
-                *reg = arch::_mm256_permute4x64_epi64::<0xD8>(*reg);
-            }
-            let out0 = arch::_mm256_unpacklo_epi8(ymm0[0], ymm0[1]);
-            let out1 = arch::_mm256_unpackhi_epi8(ymm0[0], ymm0[1]);
-            arch::_mm256_storeu_si256(dst_ptr.add(i * BYTESOFTYPE) as *mut arch::__m256i, out0);
-            arch::_mm256_storeu_si256(
-                dst_ptr.add(i * BYTESOFTYPE + std::mem::size_of::<arch::__m256i>())
-                    as *mut arch::__m256i,
-                out1,
-            );
-            i += std::mem::size_of::<arch::__m256i>();
-        }
-
-        for element in vectorizable_elements..total_elements {
-            let dest_base = element * BYTESOFTYPE;
-            dest[dest_base] = src[element];
-            dest[dest_base + 1] = src[element + total_elements];
-        }
-
-        let tail_start = total_elements * BYTESOFTYPE;
-        if tail_start < blocksize {
-            dest[tail_start..blocksize].copy_from_slice(&src[tail_start..blocksize]);
-        }
-    }
-
-    /// AVX2 unshuffle kernel for 4-byte elements.
-    ///
-    /// Loads 32 bytes from each of the four byte planes, interleaves them with
-    /// `unpacklo/unpackhi_epi8` and `_epi16`, then permutes 128-bit lanes to
-    /// produce 128 bytes of element-ordered output per iteration.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 must be available and `dest.len() >= src.len()`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn unshuffle4_avx2(src: &[u8], dest: &mut [u8]) {
-        const BYTESOFTYPE: usize = 4;
-        let blocksize = src.len();
-        let total_elements = blocksize / BYTESOFTYPE;
-        // AVX2 path processes 32 elements (128 bytes output) per iteration.
-        let vectorizable_elements = total_elements - (total_elements % 32);
-
-        let src_ptr = src.as_ptr();
-        let dst_ptr = dest.as_mut_ptr();
-        let dst_aligned = (dst_ptr as usize & 31) == 0;
-
-        // SAFETY: vectorizable_elements is a multiple of 32; loop reads
-        // `total_elements` bytes from each of 4 planes, all within src, and
-        // writes `vectorizable_elements * 4` bytes to dest from the start.
-        unsafe {
-            let mut i = 0usize;
-            while i < vectorizable_elements {
-                let pf = i + 64;
-                if pf < vectorizable_elements {
-                    arch::_mm_prefetch(src_ptr.add(pf) as *const i8, arch::_MM_HINT_T0);
-                    arch::_mm_prefetch(
-                        src_ptr.add(pf + total_elements) as *const i8,
-                        arch::_MM_HINT_T0,
-                    );
-                    arch::_mm_prefetch(
-                        src_ptr.add(pf + 2 * total_elements) as *const i8,
-                        arch::_MM_HINT_T0,
-                    );
-                    arch::_mm_prefetch(
-                        src_ptr.add(pf + 3 * total_elements) as *const i8,
-                        arch::_MM_HINT_T0,
-                    );
-                }
-
-                // Load 32 bytes from each of 4 byte-planes.
-                let ymm0_0 = arch::_mm256_loadu_si256(src_ptr.add(i) as *const arch::__m256i);
-                let ymm0_1 = arch::_mm256_loadu_si256(
-                    src_ptr.add(i + total_elements) as *const arch::__m256i
-                );
-                let ymm0_2 = arch::_mm256_loadu_si256(
-                    src_ptr.add(i + 2 * total_elements) as *const arch::__m256i
-                );
-                let ymm0_3 = arch::_mm256_loadu_si256(
-                    src_ptr.add(i + 3 * total_elements) as *const arch::__m256i
-                );
-
-                // Interleave bytes from adjacent planes (byte-level transpose step 1).
-                let ymm1_0 = arch::_mm256_unpacklo_epi8(ymm0_0, ymm0_1);
-                let ymm1_1 = arch::_mm256_unpacklo_epi8(ymm0_2, ymm0_3);
-                let ymm1_2 = arch::_mm256_unpackhi_epi8(ymm0_0, ymm0_1);
-                let ymm1_3 = arch::_mm256_unpackhi_epi8(ymm0_2, ymm0_3);
-
-                // Interleave 2-byte words (byte-level transpose step 2).
-                let y0 = arch::_mm256_unpacklo_epi16(ymm1_0, ymm1_1);
-                let y1 = arch::_mm256_unpacklo_epi16(ymm1_2, ymm1_3);
-                let y2 = arch::_mm256_unpackhi_epi16(ymm1_0, ymm1_1);
-                let y3 = arch::_mm256_unpackhi_epi16(ymm1_2, ymm1_3);
-
-                // Re-order 128-bit lanes to restore sequential element order.
-                let out0 = arch::_mm256_permute2x128_si256::<0x20>(y0, y2);
-                let out1 = arch::_mm256_permute2x128_si256::<0x20>(y1, y3);
-                let out2 = arch::_mm256_permute2x128_si256::<0x31>(y0, y2);
-                let out3 = arch::_mm256_permute2x128_si256::<0x31>(y1, y3);
-
-                let dst_base = dst_ptr.add(i * BYTESOFTYPE);
-                if dst_aligned {
-                    arch::_mm256_store_si256(dst_base as *mut arch::__m256i, out0);
-                    arch::_mm256_store_si256(dst_base.add(32) as *mut arch::__m256i, out1);
-                    arch::_mm256_store_si256(dst_base.add(64) as *mut arch::__m256i, out2);
-                    arch::_mm256_store_si256(dst_base.add(96) as *mut arch::__m256i, out3);
-                } else {
-                    arch::_mm256_storeu_si256(dst_base as *mut arch::__m256i, out0);
-                    arch::_mm256_storeu_si256(dst_base.add(32) as *mut arch::__m256i, out1);
-                    arch::_mm256_storeu_si256(dst_base.add(64) as *mut arch::__m256i, out2);
-                    arch::_mm256_storeu_si256(dst_base.add(96) as *mut arch::__m256i, out3);
-                }
-
-                i += 32;
-            }
-        }
-
-        // Scalar tail for any leftover elements (< 32).
-        for element in vectorizable_elements..total_elements {
-            let dest_base = element * BYTESOFTYPE;
-            dest[dest_base] = src[element];
-            dest[dest_base + 1] = src[element + total_elements];
-            dest[dest_base + 2] = src[element + 2 * total_elements];
-            dest[dest_base + 3] = src[element + 3 * total_elements];
-        }
-
-        let tail_start = total_elements * BYTESOFTYPE;
-        if tail_start < blocksize {
-            dest[tail_start..blocksize].copy_from_slice(&src[tail_start..blocksize]);
-        }
-    }
-
-    /// AVX2 unshuffle kernel for 8-byte elements.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 must be available and `dest.len() >= src.len()`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn unshuffle8_avx2(src: &[u8], dest: &mut [u8]) {
-        const BYTESOFTYPE: usize = 8;
-        let blocksize = src.len();
-        let total_elements = blocksize / BYTESOFTYPE;
-        let vectorizable_elements =
-            total_elements - (total_elements % std::mem::size_of::<arch::__m256i>());
-
-        let src_ptr = src.as_ptr();
-        let dst_ptr = dest.as_mut_ptr();
-
-        let mut i = 0usize;
-        while i < vectorizable_elements {
-            let mut ymm0 = [arch::_mm256_setzero_si256(); 8];
-            let mut ymm1 = [arch::_mm256_setzero_si256(); 8];
-            for j in 0..8 {
-                ymm0[j] = arch::_mm256_loadu_si256(
-                    src_ptr.add(i + j * total_elements) as *const arch::__m256i
-                );
-            }
-            for j in 0..4 {
-                ymm1[j] = arch::_mm256_unpacklo_epi8(ymm0[j * 2], ymm0[j * 2 + 1]);
-                ymm1[4 + j] = arch::_mm256_unpackhi_epi8(ymm0[j * 2], ymm0[j * 2 + 1]);
-            }
-            for j in 0..4 {
-                ymm0[j] = arch::_mm256_unpacklo_epi16(ymm1[j * 2], ymm1[j * 2 + 1]);
-                ymm0[4 + j] = arch::_mm256_unpackhi_epi16(ymm1[j * 2], ymm1[j * 2 + 1]);
-            }
-            for reg in &mut ymm0 {
-                *reg = arch::_mm256_permute4x64_epi64::<0xD8>(*reg);
-            }
-            for j in 0..4 {
-                ymm1[j] = arch::_mm256_unpacklo_epi32(ymm0[j * 2], ymm0[j * 2 + 1]);
-                ymm1[4 + j] = arch::_mm256_unpackhi_epi32(ymm0[j * 2], ymm0[j * 2 + 1]);
-            }
-
-            let order = [0usize, 2, 1, 3, 4, 6, 5, 7];
-            for (store_idx, &reg_idx) in order.iter().enumerate() {
-                arch::_mm256_storeu_si256(
-                    dst_ptr.add(i * BYTESOFTYPE + store_idx * std::mem::size_of::<arch::__m256i>())
-                        as *mut arch::__m256i,
-                    ymm1[reg_idx],
-                );
-            }
-            i += std::mem::size_of::<arch::__m256i>();
-        }
-
-        for element in vectorizable_elements..total_elements {
-            let dest_base = element * BYTESOFTYPE;
-            for byte_idx in 0..BYTESOFTYPE {
-                dest[dest_base + byte_idx] = src[byte_idx * total_elements + element];
-            }
-        }
-
-        let tail_start = total_elements * BYTESOFTYPE;
-        if tail_start < blocksize {
-            dest[tail_start..blocksize].copy_from_slice(&src[tail_start..blocksize]);
-        }
-    }
-
-    /// SSE2 shuffle kernel for 4-byte elements, processing 16 input bytes
-    /// (4 elements) per iteration and scattering them across 4 byte planes.
-    ///
-    /// # Safety
-    ///
-    /// SSE2 must be available and `dest.len() >= src.len()`.
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn shuffle4_sse2(src: &[u8], dest: &mut [u8]) {
-        let blocksize = src.len();
-        let nelements = blocksize / 4;
-        let simd_elements = nelements - (nelements % 4);
-
-        for group in 0..(simd_elements / 4) {
-            let src_base = group * 16;
-            let vec = unsafe {
-                arch::_mm_loadu_si128(src.as_ptr().add(src_base) as *const arch::__m128i)
-            };
-            let mut bytes = [0u8; 16];
-            unsafe {
-                arch::_mm_storeu_si128(bytes.as_mut_ptr() as *mut arch::__m128i, vec);
-            }
-            let elem_base = group * 4;
-            for lane in 0..4 {
-                dest[elem_base + lane] = bytes[lane * 4];
-                dest[nelements + elem_base + lane] = bytes[lane * 4 + 1];
-                dest[nelements * 2 + elem_base + lane] = bytes[lane * 4 + 2];
-                dest[nelements * 3 + elem_base + lane] = bytes[lane * 4 + 3];
-            }
-        }
-
-        for element in simd_elements..nelements {
-            let src_base = element * 4;
-            dest[element] = src[src_base];
-            dest[nelements + element] = src[src_base + 1];
-            dest[nelements * 2 + element] = src[src_base + 2];
-            dest[nelements * 3 + element] = src[src_base + 3];
-        }
-
-        let tail_start = nelements * 4;
-        if tail_start < blocksize {
-            dest[tail_start..blocksize].copy_from_slice(&src[tail_start..blocksize]);
-        }
-    }
-
-    /// SSE2 unshuffle kernel for 4-byte elements, gathering one byte from
-    /// each of the 4 planes into 16-byte vectors and storing them back as
-    /// element-ordered output.
-    ///
-    /// # Safety
-    ///
-    /// SSE2 must be available and `dest.len() >= src.len()`.
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn unshuffle4_sse2(src: &[u8], dest: &mut [u8]) {
-        let blocksize = src.len();
-        let nelements = blocksize / 4;
-        let simd_elements = nelements - (nelements % 4);
-
-        for group in 0..(simd_elements / 4) {
-            let elem_base = group * 4;
-            let mut bytes = [0u8; 16];
-            for lane in 0..4 {
-                bytes[lane * 4] = src[elem_base + lane];
-                bytes[lane * 4 + 1] = src[nelements + elem_base + lane];
-                bytes[lane * 4 + 2] = src[nelements * 2 + elem_base + lane];
-                bytes[lane * 4 + 3] = src[nelements * 3 + elem_base + lane];
-            }
-            let vec = unsafe { arch::_mm_loadu_si128(bytes.as_ptr() as *const arch::__m128i) };
-            unsafe {
-                arch::_mm_storeu_si128(
-                    dest.as_mut_ptr().add(group * 16) as *mut arch::__m128i,
-                    vec,
-                );
-            }
-        }
-
-        for element in simd_elements..nelements {
-            let dest_base = element * 4;
-            dest[dest_base] = src[element];
-            dest[dest_base + 1] = src[nelements + element];
-            dest[dest_base + 2] = src[nelements * 2 + element];
-            dest[dest_base + 3] = src[nelements * 3 + element];
-        }
-
-        let tail_start = nelements * 4;
-        if tail_start < blocksize {
-            dest[tail_start..blocksize].copy_from_slice(&src[tail_start..blocksize]);
-        }
-    }
-}
-
-/// SIMD shim used on non-x86 targets: all entry points decline so the scalar
-/// implementations run.
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-mod simd {
-    pub fn try_shuffle(_typesize: usize, _src: &[u8], _dest: &mut [u8]) -> bool {
-        false
-    }
-
-    pub fn try_unshuffle(_typesize: usize, _src: &[u8], _dest: &mut [u8]) -> bool {
-        false
-    }
 }
 
 /// Pure-scalar bitshuffle used as a reference implementation in tests so that
@@ -3271,6 +2172,7 @@ fn bitunshuffle_scalar_with_scratch(
 }
 
 /// Transpose bytes within elements (step 1 of bitshuffle).
+#[cfg(test)]
 fn trans_byte_elem(src: &[u8], dest: &mut [u8], size: usize, elem_size: usize) {
     let mut ii = 0;
     while ii + 7 < size {
@@ -3305,7 +2207,7 @@ fn trans_bit_8x8(mut x: u64) -> u64 {
 
 /// Big-endian counterpart of [`trans_bit_8x8`], matching C-Blosc2's scalar path.
 #[inline]
-#[cfg(target_endian = "big")]
+#[cfg(all(test, target_endian = "big"))]
 fn trans_bit_8x8_be(mut x: u64) -> u64 {
     let mut t: u64;
     t = (x ^ (x >> 9)) & 0x0055005500550055;
@@ -3317,6 +2219,7 @@ fn trans_bit_8x8_be(mut x: u64) -> u64 {
 }
 
 #[inline]
+#[cfg(test)]
 fn trans_bit_8x8_native(x: u64) -> u64 {
     #[cfg(target_endian = "little")]
     {
@@ -3329,6 +2232,7 @@ fn trans_bit_8x8_native(x: u64) -> u64 {
 }
 
 /// Transpose bits within bytes (step 2 of bitshuffle).
+#[cfg(test)]
 fn trans_bit_byte(src: &[u8], dest: &mut [u8], size: usize, elem_size: usize) {
     let nbyte = elem_size * size;
     let nbyte_bitrow = nbyte / 8;
@@ -3350,6 +2254,7 @@ fn trans_bit_byte(src: &[u8], dest: &mut [u8], size: usize, elem_size: usize) {
 }
 
 /// Transpose rows of shuffled bits within groups of 8 (step 3 of bitshuffle).
+#[cfg(test)]
 fn trans_bitrow_eight(src: &[u8], dest: &mut [u8], size: usize, elem_size: usize) {
     let nbyte_row = size / 8;
 
@@ -3361,6 +2266,36 @@ fn trans_bitrow_eight(src: &[u8], dest: &mut [u8], size: usize, elem_size: usize
             dest[dst_off..dst_off + nbyte_row].copy_from_slice(&src[src_off..src_off + nbyte_row]);
         }
     }
+}
+
+/// Larger scratch buffers are not kept.
+const MAX_KEPT_SCRATCH: usize = 1 << 20;
+
+/// Run `f` with the first `len` bytes of `given`, or of a buffer of this thread, because a
+/// new one for every block is slow. The content is left over from earlier uses.
+///
+/// Returns `false` without a call if `given` is too short.
+fn with_scratch(given: Option<&mut [u8]>, len: usize, f: impl FnOnce(&mut [u8])) -> bool {
+    thread_local! {
+        static SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    }
+    if let Some(given) = given {
+        let Some(scratch) = given.get_mut(..len) else {
+            return false;
+        };
+        f(scratch);
+        return true;
+    }
+    // There is no buffer any more in code that runs while the thread ends.
+    let mut scratch = SCRATCH.try_with(Cell::take).unwrap_or_default();
+    if scratch.len() < len {
+        scratch = vec![0; len];
+    }
+    f(&mut scratch[..len]);
+    if scratch.len() <= MAX_KEPT_SCRATCH {
+        let _ = SCRATCH.try_with(|kept| kept.set(scratch));
+    }
+    true
 }
 
 /// Apply bit-wise shuffle to a block of `typesize`-sized elements.
@@ -3392,37 +2327,37 @@ pub fn bitshuffle_with_scratch(
         return 0;
     }
 
-    let size = blocksize / typesize;
-    let size8 = size - (size % 8);
+    let size8 = blocksize / typesize / 8 * 8;
     let nbyte8 = size8 * typesize;
+    let (main, rest) = src.split_at(nbyte8);
+    let (dest_main, dest_rest) = dest[..blocksize].split_at_mut(nbyte8);
 
-    if size8 > 0 {
-        let mut owned_tmp;
-        let tmp = if let Some(s) = scratch {
-            if s.len() < nbyte8 {
-                return 0;
-            }
-            &mut s[..nbyte8]
-        } else {
-            owned_tmp = vec![0u8; nbyte8];
-            &mut owned_tmp[..]
-        };
-
-        if !bitshuffle_simd::try_bitshuffle(typesize, &src[..nbyte8], dest, tmp, size8) {
-            trans_byte_elem(&src[..nbyte8], dest, size8, typesize);
-            trans_bit_byte(&dest[..nbyte8], tmp, size8, typesize);
-            trans_bitrow_eight(&tmp[..nbyte8], dest, size8, typesize);
+    // C transposes the bytes of the elements, then the bits of the bytes, and then moves
+    // the bit rows to their place. Here the last two steps are one, for each byte plane.
+    if !with_scratch(scratch, nbyte8, |scratch| {
+        if nbyte8 == 0 {
+            return;
         }
+        let planes = if typesize == 1 {
+            main
+        } else {
+            simd::shuffle(typesize, main, scratch);
+            scratch
+        };
+        let planes = planes.chunks_exact(size8);
+        for (plane, rows) in planes.zip(dest_main.chunks_exact_mut(size8)) {
+            simd::plane_to_bitrows(plane, rows);
+        }
+    }) {
+        return 0;
     }
-
-    if nbyte8 < blocksize {
-        dest[nbyte8..blocksize].copy_from_slice(&src[nbyte8..blocksize]);
-    }
+    dest_rest.copy_from_slice(rest);
 
     blocksize as i64
 }
 
 /// Transpose bytes for each bit row (step 1 of untranspose).
+#[cfg(test)]
 fn trans_byte_bitrow(src: &[u8], dest: &mut [u8], size: usize, elem_size: usize) {
     let nbyte_row = size / 8;
 
@@ -3436,6 +2371,7 @@ fn trans_byte_bitrow(src: &[u8], dest: &mut [u8], size: usize, elem_size: usize)
 }
 
 /// Shuffle bits within eight-element groups (step 2 of untranspose).
+#[cfg(test)]
 fn shuffle_bit_eightelem(src: &[u8], dest: &mut [u8], size: usize, elem_size: usize) {
     let nbyte = elem_size * size;
 
@@ -3457,309 +2393,6 @@ fn shuffle_bit_eightelem(src: &[u8], dest: &mut [u8], size: usize, elem_size: us
             }
             ii += 8 * elem_size;
         }
-    }
-}
-
-/// x86/x86_64 SSE2 bitshuffle. The entry points decline when their preconditions
-/// are not met so callers fall back to the scalar path.
-///
-/// C transposes the bytes of the elements, then the bits of the bytes, and then moves
-/// the bit rows to their place. Here the last two steps are one, for each byte plane.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-mod bitshuffle_simd {
-    use super::trans_bit_8x8;
-
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86 as arch;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64 as arch;
-
-    /// Try a SIMD-accelerated bitshuffle of `size8` elements, a multiple of 8.
-    /// Returns `true` if successful.
-    pub fn try_bitshuffle(
-        typesize: usize,
-        src: &[u8],
-        dest: &mut [u8],
-        scratch: &mut [u8],
-        size8: usize,
-    ) -> bool {
-        let nbyte8 = size8 * typesize;
-        if nbyte8 < 128 || dest.len() < nbyte8 || scratch.len() < nbyte8 {
-            return false;
-        }
-        if !std::arch::is_x86_feature_detected!("sse2") {
-            return false;
-        }
-
-        let planes = if typesize == 1 {
-            &src[..nbyte8]
-        } else {
-            super::shuffle(typesize, &src[..nbyte8], &mut scratch[..nbyte8]);
-            &scratch[..nbyte8]
-        };
-        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
-        let planes = planes.chunks_exact(size8);
-        for (plane, rows) in planes.zip(dest[..nbyte8].chunks_exact_mut(size8)) {
-            // SAFETY: the features are present, and both slices have `size8` bytes, a
-            // multiple of 8.
-            unsafe {
-                if has_avx2 {
-                    plane_to_bitrows_avx2(plane, rows);
-                } else {
-                    plane_to_bitrows_sse2(plane, rows);
-                }
-            }
-        }
-        true
-    }
-
-    /// Try a SIMD-accelerated bitunshuffle of `size8` elements, a multiple of 8.
-    /// Returns `true` if successful.
-    pub fn try_bitunshuffle(
-        typesize: usize,
-        src: &[u8],
-        dest: &mut [u8],
-        scratch: &mut [u8],
-        size8: usize,
-    ) -> bool {
-        let nbyte8 = size8 * typesize;
-        if nbyte8 < 128 || dest.len() < nbyte8 || scratch.len() < nbyte8 {
-            return false;
-        }
-        if !std::arch::is_x86_feature_detected!("sse2") {
-            return false;
-        }
-
-        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
-        let planes = if typesize == 1 {
-            &mut dest[..nbyte8]
-        } else {
-            &mut scratch[..nbyte8]
-        };
-        let planes = planes.chunks_exact_mut(size8);
-        for (plane, rows) in planes.zip(src[..nbyte8].chunks_exact(size8)) {
-            // SAFETY: the features are present, and both slices have `size8` bytes, a
-            // multiple of 8.
-            unsafe {
-                if has_avx2 {
-                    bitrows_to_plane_avx2(rows, plane);
-                } else {
-                    bitrows_to_plane_sse2(rows, plane);
-                }
-            }
-        }
-        if typesize > 1 {
-            super::unshuffle(typesize, &scratch[..nbyte8], &mut dest[..nbyte8]);
-        }
-        true
-    }
-
-    /// Split a plane of bytes into eight rows with one bit of every byte.
-    ///
-    /// # Safety
-    ///
-    /// SSE2 must be available, and both lengths the same multiple of 8.
-    #[target_feature(enable = "sse2")]
-    unsafe fn plane_to_bitrows_sse2(plane: &[u8], rows: &mut [u8]) {
-        let nrow = plane.len() / 8;
-        for (ii, bytes) in plane.chunks_exact(16).enumerate() {
-            // SAFETY: `bytes` has 16 bytes, and the load need not be aligned.
-            let mut x = unsafe { arch::_mm_loadu_si128(bytes.as_ptr() as *const arch::__m128i) };
-            for kk in (0..8usize).rev() {
-                let bits = arch::_mm_movemask_epi8(x) as u16;
-                rows[kk * nrow + ii * 2..][..2].copy_from_slice(&bits.to_le_bytes());
-                // Move the next lower bit of every byte to the top.
-                x = arch::_mm_add_epi8(x, x);
-            }
-        }
-        if !nrow.is_multiple_of(2) {
-            let bytes = std::array::from_fn(|kk| plane[(nrow - 1) * 8 + kk]);
-            let bits = trans_bit_8x8(u64::from_le_bytes(bytes)).to_le_bytes();
-            for (kk, byte) in bits.into_iter().enumerate() {
-                rows[kk * nrow + nrow - 1] = byte;
-            }
-        }
-    }
-
-    /// [`plane_to_bitrows_sse2`] for AVX2.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 must be available, and both lengths the same multiple of 8.
-    #[target_feature(enable = "avx2")]
-    unsafe fn plane_to_bitrows_avx2(plane: &[u8], rows: &mut [u8]) {
-        let nrow = plane.len() / 8;
-        let mut rest = rows;
-        let mut rows: [&mut [u8]; 8] = std::array::from_fn(|_| {
-            let (row, tail) = std::mem::take(&mut rest).split_at_mut(nrow);
-            rest = tail;
-            row
-        });
-        for (ii, bytes) in plane.chunks_exact(32).enumerate() {
-            // SAFETY: `bytes` has 32 bytes, and the load need not be aligned.
-            let mut x = unsafe { arch::_mm256_loadu_si256(bytes.as_ptr().cast()) };
-            for row in rows.iter_mut().rev() {
-                let bits = arch::_mm256_movemask_epi8(x);
-                row[ii * 4..][..4].copy_from_slice(&bits.to_le_bytes());
-                x = arch::_mm256_add_epi8(x, x);
-            }
-        }
-        for ii in nrow / 4 * 4..nrow {
-            let bytes = std::array::from_fn(|kk| plane[ii * 8 + kk]);
-            let bits = trans_bit_8x8(u64::from_le_bytes(bytes)).to_le_bytes();
-            for (row, byte) in rows.iter_mut().zip(bits) {
-                row[ii] = byte;
-            }
-        }
-    }
-
-    /// [`bitrows_to_plane_sse2`] for AVX2.
-    ///
-    /// # Safety
-    ///
-    /// AVX2 must be available, and both lengths the same multiple of 8.
-    #[target_feature(enable = "avx2")]
-    unsafe fn bitrows_to_plane_avx2(rows: &[u8], plane: &mut [u8]) {
-        let nrow = rows.len() / 8;
-        let vectorizable = nrow - (nrow % 32);
-        let row_at = |kk: usize| &rows[kk * nrow..][..nrow];
-        let row: [&[u8]; 8] = std::array::from_fn(row_at);
-
-        for (ii, dest) in plane.chunks_exact_mut(256).enumerate() {
-            let mut ymm = [arch::_mm256_setzero_si256(); 8];
-            for (reg, row) in ymm.iter_mut().zip(row) {
-                let row = &row[ii * 32..][..32];
-                // SAFETY: `row` has 32 bytes, and the load need not be aligned.
-                *reg = unsafe { arch::_mm256_loadu_si256(row.as_ptr().cast()) };
-            }
-            // As in the SSE2 version, for each half of the registers.
-            for _ in 0..3 {
-                let prev = ymm;
-                for k in 0..4 {
-                    ymm[k * 2] = arch::_mm256_unpacklo_epi8(prev[k], prev[k + 4]);
-                    ymm[k * 2 + 1] = arch::_mm256_unpackhi_epi8(prev[k], prev[k + 4]);
-                }
-            }
-            let (low, high) = dest.split_at_mut(128);
-            let halves = low.chunks_exact_mut(16).zip(high.chunks_exact_mut(16));
-            for ((low, high), reg) in halves.zip(ymm) {
-                let x = trans_bit_8x8_avx2(reg);
-                // SAFETY: both parts have 16 bytes, and the store need not be aligned.
-                unsafe {
-                    arch::_mm256_storeu2_m128i(
-                        high.as_mut_ptr().cast(),
-                        low.as_mut_ptr().cast(),
-                        x,
-                    );
-                }
-            }
-        }
-        for ii in vectorizable..nrow {
-            let bits = std::array::from_fn(|kk| rows[kk * nrow + ii]);
-            let bytes = trans_bit_8x8(u64::from_le_bytes(bits)).to_le_bytes();
-            plane[ii * 8..][..8].copy_from_slice(&bytes);
-        }
-    }
-
-    /// [`trans_bit_8x8`] for four words.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn trans_bit_8x8_avx2(mut x: arch::__m256i) -> arch::__m256i {
-        use arch::*;
-        let mask = _mm256_set1_epi64x(0x00AA00AA00AA00AA);
-        let mut t = _mm256_and_si256(_mm256_xor_si256(x, _mm256_srli_epi64::<7>(x)), mask);
-        x = _mm256_xor_si256(_mm256_xor_si256(x, t), _mm256_slli_epi64::<7>(t));
-        let mask = _mm256_set1_epi64x(0x0000CCCC0000CCCC);
-        t = _mm256_and_si256(_mm256_xor_si256(x, _mm256_srli_epi64::<14>(x)), mask);
-        x = _mm256_xor_si256(_mm256_xor_si256(x, t), _mm256_slli_epi64::<14>(t));
-        let mask = _mm256_set1_epi64x(0x00000000F0F0F0F0);
-        t = _mm256_and_si256(_mm256_xor_si256(x, _mm256_srli_epi64::<28>(x)), mask);
-        _mm256_xor_si256(_mm256_xor_si256(x, t), _mm256_slli_epi64::<28>(t))
-    }
-
-    /// Inverse of [`plane_to_bitrows_sse2`].
-    ///
-    /// # Safety
-    ///
-    /// SSE2 must be available, and both lengths the same multiple of 8.
-    #[target_feature(enable = "sse2")]
-    unsafe fn bitrows_to_plane_sse2(rows: &[u8], plane: &mut [u8]) {
-        let nrow = rows.len() / 8;
-        let vectorizable = nrow - (nrow % 16);
-
-        for ii in (0..vectorizable).step_by(16) {
-            let mut xmm = [arch::_mm_setzero_si128(); 8];
-            for (kk, reg) in xmm.iter_mut().enumerate() {
-                let row = &rows[kk * nrow + ii..][..16];
-                // SAFETY: `row` has 16 bytes, and the load need not be aligned.
-                *reg = unsafe { arch::_mm_loadu_si128(row.as_ptr() as *const arch::__m128i) };
-            }
-            // Interleaving the first half with the second half three times transposes, so
-            // that every 8 bytes hold one byte of each row.
-            for _ in 0..3 {
-                let prev = xmm;
-                for k in 0..4 {
-                    xmm[k * 2] = arch::_mm_unpacklo_epi8(prev[k], prev[k + 4]);
-                    xmm[k * 2 + 1] = arch::_mm_unpackhi_epi8(prev[k], prev[k + 4]);
-                }
-            }
-            let dest = &mut plane[ii * 8..][..128];
-            for (bytes, reg) in dest.chunks_exact_mut(16).zip(xmm) {
-                // SAFETY: SSE2 is available by this function's contract.
-                let x = unsafe { trans_bit_8x8_sse2(reg) };
-                // SAFETY: `bytes` has 16 bytes, and the store need not be aligned.
-                unsafe { arch::_mm_storeu_si128(bytes.as_mut_ptr() as *mut arch::__m128i, x) };
-            }
-        }
-        for ii in vectorizable..nrow {
-            let bits = std::array::from_fn(|kk| rows[kk * nrow + ii]);
-            let bytes = trans_bit_8x8(u64::from_le_bytes(bits)).to_le_bytes();
-            plane[ii * 8..][..8].copy_from_slice(&bytes);
-        }
-    }
-
-    /// [`trans_bit_8x8`] for two words.
-    ///
-    /// # Safety
-    ///
-    /// SSE2 must be available.
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    unsafe fn trans_bit_8x8_sse2(mut x: arch::__m128i) -> arch::__m128i {
-        let mask = arch::_mm_set1_epi64x(0x00AA00AA00AA00AA);
-        let mut t = arch::_mm_and_si128(arch::_mm_xor_si128(x, arch::_mm_srli_epi64::<7>(x)), mask);
-        x = arch::_mm_xor_si128(arch::_mm_xor_si128(x, t), arch::_mm_slli_epi64::<7>(t));
-        let mask = arch::_mm_set1_epi64x(0x0000CCCC0000CCCC);
-        t = arch::_mm_and_si128(arch::_mm_xor_si128(x, arch::_mm_srli_epi64::<14>(x)), mask);
-        x = arch::_mm_xor_si128(arch::_mm_xor_si128(x, t), arch::_mm_slli_epi64::<14>(t));
-        let mask = arch::_mm_set1_epi64x(0x00000000F0F0F0F0);
-        t = arch::_mm_and_si128(arch::_mm_xor_si128(x, arch::_mm_srli_epi64::<28>(x)), mask);
-        arch::_mm_xor_si128(arch::_mm_xor_si128(x, t), arch::_mm_slli_epi64::<28>(t))
-    }
-}
-
-/// Bitshuffle SIMD shim used on non-x86 targets: every entry point declines so
-/// the scalar transpose runs.
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-mod bitshuffle_simd {
-    pub fn try_bitshuffle(
-        _typesize: usize,
-        _src: &[u8],
-        _dest: &mut [u8],
-        _scratch: &mut [u8],
-        _size8: usize,
-    ) -> bool {
-        false
-    }
-
-    pub fn try_bitunshuffle(
-        _typesize: usize,
-        _src: &[u8],
-        _dest: &mut [u8],
-        _scratch: &mut [u8],
-        _size8: usize,
-    ) -> bool {
-        false
     }
 }
 
@@ -3855,28 +2488,28 @@ fn bitunshuffle_with_scratch_and_format_version(
     }
     let size8 = size - (size % 8);
     let nbyte8 = size8 * typesize;
+    let (main, rest) = src.split_at(nbyte8);
+    let (dest_main, dest_rest) = dest[..blocksize].split_at_mut(nbyte8);
 
-    if size8 > 0 {
-        let mut owned_tmp;
-        let tmp = if let Some(s) = scratch {
-            if s.len() < nbyte8 {
-                return 0;
-            }
-            &mut s[..nbyte8]
-        } else {
-            owned_tmp = vec![0u8; nbyte8];
-            &mut owned_tmp[..]
-        };
-
-        if !bitshuffle_simd::try_bitunshuffle(typesize, &src[..nbyte8], dest, tmp, size8) {
-            trans_byte_bitrow(&src[..nbyte8], tmp, size8, typesize);
-            shuffle_bit_eightelem(&tmp[..nbyte8], dest, size8, typesize);
+    if !with_scratch(scratch, nbyte8, |scratch| {
+        if nbyte8 == 0 {
+            return;
         }
+        if typesize == 1 {
+            simd::bitrows_to_plane(main, dest_main);
+        } else {
+            for (rows, plane) in main
+                .chunks_exact(size8)
+                .zip(scratch.chunks_exact_mut(size8))
+            {
+                simd::bitrows_to_plane(rows, plane);
+            }
+            simd::unshuffle(typesize, scratch, dest_main);
+        }
+    }) {
+        return 0;
     }
-
-    if nbyte8 < blocksize {
-        dest[nbyte8..blocksize].copy_from_slice(&src[nbyte8..blocksize]);
-    }
+    dest_rest.copy_from_slice(rest);
 
     blocksize as i64
 }
@@ -5994,9 +4627,9 @@ mod tests {
 
     #[cfg(feature = "plugin-bytedelta")]
     #[test]
-    fn test_bytedelta_rejects_c_incompatible_metadata_and_leaves_partial_tails_unwritten() {
+    fn test_bytedelta_rejects_c_incompatible_metadata_and_keeps_partial_tails() {
         let src: Vec<u8> = (0..130)
-            .flat_map(|idx| (idx as u32).wrapping_mul(17).to_ne_bytes())
+            .flat_map(|idx| (idx as u32).wrapping_mul(0x0123_4567).to_ne_bytes())
             .collect();
         let filters = [0, 0, 0, 0, 0, BLOSC_FILTER_BYTEDELTA];
         let mut filters_meta = [0; BLOSC2_MAX_FILTERS];
@@ -6063,7 +4696,8 @@ mod tests {
         } else {
             &scratch[..src_with_tail.len()]
         };
-        assert_eq!(encoded[src_with_tail.len() - 1], 0);
+        let main_len = src_with_tail.len() - 3;
+        assert_eq!(encoded[main_len..], src_with_tail[main_len..]);
 
         let mut decoded = encoded.to_vec();
         let mut scratch = vec![0u8; src_with_tail.len()];
@@ -6081,7 +4715,7 @@ mod tests {
         );
         assert_ne!(current, 0);
         let decoded = if current == 1 { decoded } else { scratch };
-        assert_eq!(decoded[src_with_tail.len() - 1], 0);
+        assert_eq!(decoded, src_with_tail);
     }
 
     #[cfg(feature = "plugin-bytedelta")]
@@ -7598,88 +6232,51 @@ mod tests {
         }
     }
 
-    /// The scalar loops are several times slower than C.
     #[test]
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    fn test_typesizes_without_own_kernel_use_simd_shuffle() {
-        if !std::arch::is_x86_feature_detected!("sse2") {
-            return;
+    fn test_shuffle_with_bytedelta_equals_both_filters() {
+        for typesize in [2usize, 4, 8] {
+            let lens = (0..70 * typesize).chain([2000 * typesize + 1]);
+            for len in lens.step_by(if cfg!(miri) { 97 } else { 1 }) {
+                let mut data = mixed_bytes(len + 1);
+                if len % 2 == 0 {
+                    for element in data[1..].chunks_exact_mut(typesize) {
+                        element[typesize / 2..].fill(7);
+                    }
+                }
+                let src = &data[1..];
+                let mut shuffled = vec![0; len];
+                let mut expected = vec![0; len];
+                shuffle(typesize, src, &mut shuffled);
+                bytedelta_forward(typesize, &shuffled, &mut expected);
+                let mut dest = vec![0xA5; len];
+                assert!(shuffle_bytedelta(typesize, src, &mut dest));
+                assert!(dest == expected, "{typesize} {len}");
+                dest.fill(0xA5);
+                assert!(unshuffle_bytedelta(typesize, &expected, &mut dest));
+                assert!(dest == src, "{typesize} {len}");
+            }
         }
-        for typesize in [3usize, 12, 16, 17, 32, 300] {
-            let src = mixed_bytes(24 * typesize.max(12));
-            let mut dest = vec![0; src.len()];
-            assert!(simd::try_shuffle(typesize, &src, &mut dest));
-            assert!(simd::try_unshuffle(typesize, &src, &mut dest));
+        for typesize in [1, 3, 16] {
+            let mut dest = [1; 64];
+            assert!(!shuffle_bytedelta(typesize, &[0; 64], &mut dest));
+            assert!(!unshuffle_bytedelta(typesize, &[0; 64], &mut dest));
+            assert_eq!(dest, [1; 64]);
         }
     }
 
+    /// From test_bitshuffle_scratch.c of C-Blosc2, which has a short cut for these.
     #[test]
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    fn test_sse2_kernels_match_scalar_when_avx2_would_be_picked() {
-        if !std::arch::is_x86_feature_detected!("sse2") {
-            return;
-        }
-        let data: Vec<u8> = (0..4200u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
-            .collect();
-        for len in (0..300).chain([511, 512, 513, 1000, 2051, 4096, 4197]) {
-            for offset in [0usize, 1, 3] {
-                let src = &data[offset..offset + len.min(data.len() - offset)];
-                let len = src.len();
-                let mut simd_out = vec![0xAAu8; len + 32];
-                let mut scalar_out = vec![0xAAu8; len + 32];
-                unsafe { simd::shuffle4_sse2(src, &mut simd_out) };
-                shuffle4(src, &mut scalar_out);
-                assert_eq!(simd_out, scalar_out, "shuffle4 len {len} offset {offset}");
-                simd_out.fill(0xAA);
-                scalar_out.fill(0xAA);
-                unsafe { simd::unshuffle4_sse2(src, &mut simd_out) };
-                unshuffle4(src, &mut scalar_out);
-                assert_eq!(simd_out, scalar_out, "unshuffle4 len {len} offset {offset}");
-
-                simd_out.fill(0xAA);
-                if simd::try_shuffle_tiles::<false>(16, src, &mut simd_out) {
-                    let mut expected = vec![0xAAu8; len + 32];
-                    scalar_shuffle_for_test(16, src, &mut expected[..len]);
-                    assert_eq!(simd_out, expected, "tiles len {len} offset {offset}");
-                    let mut restored = vec![0u8; len];
-                    assert!(simd::try_shuffle_tiles::<true>(
-                        16,
-                        &expected[..len],
-                        &mut restored
-                    ));
-                    assert_eq!(restored, src, "undo tiles len {len} offset {offset}");
-                } else {
-                    assert!(len < 256);
-                }
-
-                for typesize in [1usize, 2, 3, 4, 7, 8, 12, 16, 24, 32, 255, 300] {
-                    let size8 = len / typesize / 8 * 8;
-                    let nbyte8 = size8 * typesize;
-                    let mut scratch = vec![0u8; nbyte8];
-                    let mut expected = vec![0u8; len];
-                    let mut out = vec![0u8; len];
-                    if bitshuffle_simd::try_bitshuffle(
-                        typesize,
-                        &src[..nbyte8],
-                        &mut out,
-                        &mut scratch,
-                        size8,
-                    ) {
-                        bitshuffle_scalar_with_scratch(typesize, src, &mut expected, None);
-                        assert_eq!(out[..nbyte8], expected[..nbyte8], "{typesize} {len}");
-                    } else {
-                        assert!(nbyte8 < 128, "SSE2 bitshuffle declined {typesize} {len}");
-                    }
-                    if bitshuffle_simd::try_bitunshuffle(
-                        typesize,
-                        &src[..nbyte8],
-                        &mut out,
-                        &mut scratch,
-                        size8,
-                    ) {
-                        bitunshuffle_scalar_with_scratch(typesize, src, &mut expected, None);
-                        assert_eq!(out[..nbyte8], expected[..nbyte8], "{typesize} {len}");
+    fn test_bitshuffle_of_constant_byte_planes() {
+        for typesize in [1usize, 2, 4, 8, 12] {
+            for size in [8, 64, 1016, 2048] {
+                for value in [0u8, 0xFF, 0x80, 0x55] {
+                    let mut src = vec![value; size * typesize];
+                    // Without a change, and with one at the start, in the middle or at the end.
+                    for change in [None, Some(0), Some(size / 3), Some(size - 1)] {
+                        if let Some(element) = change {
+                            src[element * typesize] ^= 0x21;
+                        }
+                        check_shuffles_against_scalar(typesize, &src, 1);
                     }
                 }
             }
@@ -7687,17 +6284,31 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    fn test_common_typesizes_use_avx2() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        for typesize in [2usize, 4, 8, 16] {
-            let src = mixed_bytes(33 * typesize);
-            let mut dest = vec![0; src.len()];
-            assert!(simd::try_shuffle_avx2(typesize, &src, &mut dest));
-            assert!(simd::try_unshuffle_avx2(typesize, &src, &mut dest));
-        }
+    fn test_scratch_buffers() {
+        // A short one is refused, and no buffer is kept that is very large.
+        let src = mixed_bytes(64);
+        let mut dest = [0; 64];
+        assert_eq!(
+            bitshuffle_with_scratch(4, &src, &mut dest, Some(&mut [0; 63])),
+            0
+        );
+        assert_eq!(
+            bitunshuffle_with_scratch(4, &src, &mut dest, Some(&mut [0; 63])),
+            0
+        );
+        assert!(with_scratch(None, 10, |scratch| assert_eq!(
+            scratch.len(),
+            10
+        )));
+        assert!(with_scratch(None, MAX_KEPT_SCRATCH + 1, |scratch| {
+            // Used while another one is.
+            assert!(with_scratch(None, 20, |inner| inner.fill(1)));
+            assert!(scratch.iter().all(|&byte| byte == 0));
+        }));
+        assert!(with_scratch(None, 20, |scratch| assert_eq!(
+            scratch,
+            [1; 20]
+        )));
     }
 
     #[test]
