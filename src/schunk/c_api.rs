@@ -820,37 +820,21 @@ fn schunk_c_slice_nchunks(schunk: &Schunk, start: usize, stop: usize) -> (i64, O
         Some(byte_stop) => byte_stop,
         None => return (i64::from(BLOSC2_ERROR_INVALID_PARAM), None),
     };
-    let nchunk_start = byte_start / schunk.chunksize;
-    let mut nchunk_stop = byte_stop / schunk.chunksize;
-    if !byte_stop.is_multiple_of(schunk.chunksize) {
-        nchunk_stop = match nchunk_stop.checked_add(1) {
-            Some(nchunk_stop) => nchunk_stop,
-            None => return (i64::from(BLOSC2_ERROR_2GB_LIMIT), None),
-        };
+    // C counts on after the last chunk. A damaged frame can have so large items that
+    // this list would take gigabytes, and nobody can use it.
+    let first = byte_start / schunk.chunksize;
+    let stop = byte_stop
+        .div_ceil(schunk.chunksize)
+        .min(schunk.nchunks() as usize);
+    if first >= stop {
+        return (0, None);
     }
-    let nchunks = match nchunk_stop.checked_sub(nchunk_start) {
-        Some(nchunks) => nchunks,
-        None => return (i64::from(BLOSC2_ERROR_2GB_LIMIT), None),
-    };
-    // Like C, count on after the last chunk, but not without a limit.
-    if nchunks > i32::MAX as usize && nchunks as i64 > schunk.nchunks() {
-        return (i64::from(BLOSC2_ERROR_2GB_LIMIT), None);
-    }
-    let mut chunks = Vec::new();
-    if chunks.try_reserve_exact(nchunks).is_err() {
-        return (i64::from(BLOSC2_ERROR_MEMORY_ALLOC), None);
-    }
-    for idx in nchunk_start..nchunk_stop {
-        let idx = match i64::try_from(idx) {
-            Ok(idx) => idx,
-            Err(_) => return (i64::from(BLOSC2_ERROR_2GB_LIMIT), None),
-        };
-        chunks.push(idx);
-    }
-    (nchunks as i64, Some(chunks))
+    let chunks: Vec<i64> = (first as i64..stop as i64).collect();
+    (chunks.len() as i64, Some(chunks))
 }
 
-/// C-name adapter for [`Schunk::get_slice_nchunks`].
+/// C-name adapter for [`Schunk::get_slice_nchunks`]. Unlike C, it only returns chunks
+/// that exist.
 pub fn blosc2_schunk_get_slice_nchunks(
     schunk: &Schunk,
     start: usize,

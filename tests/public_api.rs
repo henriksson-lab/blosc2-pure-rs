@@ -441,10 +441,7 @@ fn public_b2nd_slice_count_aliases_match_current_c_source_expectations() {
         b2nd_get_slice_nchunks(&array, &[1, 2], &[4, 6]),
         (4, Some(vec![0, 1, 2, 3]))
     );
-    assert_eq!(
-        b2nd_get_slice_nchunks(&array, &[1, 2], &[1, 2]),
-        (1, Some(vec![0]))
-    );
+    assert_eq!(b2nd_get_slice_nchunks(&array, &[1, 2], &[1, 2]), (0, None));
     assert_eq!(b2nd_get_slice_nchunks(&array, &[2, 3], &[2, 3]), (0, None));
 
     let empty_meta = B2ndMeta::new(

@@ -1,11 +1,13 @@
 //! Reading must not cost much more than the data in a file justify. This counts
 //! allocated bytes and decoded blocks instead of taking the time.
 
-use blosc2_pure_rs::b2nd::{B2ndArray, B2ndMeta};
+use blosc2_pure_rs::b2nd::{b2nd_get_slice_nchunks, B2ndArray, B2ndMeta};
 use blosc2_pure_rs::compress::{decompress, CContext, CParams, DParams, PostfilterParams};
-use blosc2_pure_rs::constants::{BLOSC_LZ4, BLOSC_SHUFFLE, BLOSC_TRUNC_PREC, BLOSC_ZLIB};
+use blosc2_pure_rs::constants::{
+    BLOSC2_ERROR_INVALID_PARAM, BLOSC_LZ4, BLOSC_SHUFFLE, BLOSC_TRUNC_PREC, BLOSC_ZLIB,
+};
 use blosc2_pure_rs::header::ChunkHeader;
-use blosc2_pure_rs::schunk::Schunk;
+use blosc2_pure_rs::schunk::*;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -129,6 +131,48 @@ fn reads_with_a_damaged_typesize_do_not_allocate_their_output() {
     }
     let (frame, _) = frame_with_typesize(size, Some(size));
     assert!(B2ndArray::from_contiguous_frame(&frame).is_err());
+}
+
+/// With huge items or shapes, a slice could seem to touch millions of chunks.
+#[test]
+fn slices_only_list_chunks_that_exist() {
+    let _lock = COUNTERS.lock().unwrap_or_else(|err| err.into_inner());
+    let invalid = i64::from(BLOSC2_ERROR_INVALID_PARAM);
+    let mut plain = Schunk::new(cparams(4), DParams::default());
+    for _ in 0..5 {
+        plain.append_buffer(&[1; 40]).unwrap();
+    }
+    let list = |start, stop| blosc2_schunk_get_slice_nchunks(&plain, start, stop);
+    assert_eq!(list(9, 21), (3, Some(vec![0, 1, 2])));
+    assert_eq!(list(35, 50), (2, Some(vec![3, 4])));
+    assert_eq!(list(35, 1 << 60), (2, Some(vec![3, 4])));
+    assert_eq!(list(50, 60), (0, None));
+    assert_eq!(list((1 << 62) - 1, (1 << 62) - 1), (0, None));
+    assert_eq!(list(21, 9), (invalid, None));
+
+    let size = 0x1300_0001;
+    for chunksize in [None, Some(0)] {
+        let (frame, _) = frame_with_typesize(size, chunksize);
+        let schunk = Schunk::from_contiguous_frame(&frame).unwrap();
+        let ((count, _), mb) = allocated_mb(|| blosc2_schunk_get_slice_nchunks(&schunk, 1, 500));
+        assert!(count <= 30 && mb < 4, "{count} chunks, {mb} MB");
+    }
+
+    // The metadata ask for a million chunks, but there is one.
+    let cparams = cparams(1);
+    let mut schunk = Schunk::new(cparams.clone(), DParams::default());
+    schunk.append_buffer(&[1]).unwrap();
+    let meta = B2ndMeta::new(vec![1 << 20], vec![1], vec![1], "|u1", 0).unwrap();
+    schunk
+        .add_metalayer("b2nd", &meta.serialize().unwrap())
+        .unwrap();
+    let (result, mb) = allocated_mb(|| blosc2_get_slice_nchunks(&schunk, &[0], &[1 << 20]));
+    assert_eq!(result, (invalid, None));
+    assert!(mb < 4, "{mb} MB");
+    let array = B2ndArray::zeros(meta, cparams, DParams::default()).unwrap();
+    let (count, chunks) = b2nd_get_slice_nchunks(&array, &[5], &[i64::MAX / 2]);
+    assert_eq!(count, (1 << 20) - 5);
+    assert_eq!(chunks.unwrap(), (5..1 << 20).collect::<Vec<i64>>());
 }
 
 /// The output may well be much larger than the frame.

@@ -1159,14 +1159,8 @@ fn test_b2nd_zero_extent_slice_and_nchunk_edges_match_c() {
     );
     assert_eq!(array.to_dense_buffer().unwrap(), before);
 
-    assert_eq!(
-        b2nd_get_slice_nchunks(&array, &[1, 2], &[1, 2]),
-        (1, Some(vec![0]))
-    );
-    assert_eq!(
-        b2nd_get_slice_nchunks(&array, &[3, 4], &[3, 4]),
-        (1, Some(vec![3]))
-    );
+    assert_eq!(b2nd_get_slice_nchunks(&array, &[1, 2], &[1, 2]), (0, None));
+    assert_eq!(b2nd_get_slice_nchunks(&array, &[3, 4], &[3, 4]), (0, None));
     assert_eq!(b2nd_get_slice_nchunks(&array, &[2, 3], &[2, 3]), (0, None));
     assert_eq!(b2nd_get_slice_nchunks(&array, &[4, 6], &[4, 6]), (0, None));
 

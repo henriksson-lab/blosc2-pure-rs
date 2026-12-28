@@ -1305,9 +1305,10 @@ mod tests {
             blosc2_schunk_get_slice_nchunks(&typed, 4, 5),
             (1, Some(vec![1]))
         );
+        // C lists chunk 2 as well, which does not exist.
         assert_eq!(
             blosc2_schunk_get_slice_nchunks_c(&typed, 7, 10),
-            (2, Some(vec![1, 2]))
+            (1, Some(vec![1]))
         );
         assert_eq!(
             blosc2_get_slice_nchunks(&typed, &[4], &[5]),
@@ -1315,7 +1316,7 @@ mod tests {
         );
         assert_eq!(
             blosc2_get_slice_nchunks(&typed, &[7], &[10]),
-            (2, Some(vec![1, 2]))
+            (1, Some(vec![1]))
         );
         let (code, offsets) = blosc2_frame_get_offsets(&typed);
         assert_ne!(code, BLOSC2_ERROR_SUCCESS);

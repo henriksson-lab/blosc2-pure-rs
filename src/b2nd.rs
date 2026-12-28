@@ -1462,33 +1462,34 @@ fn slice_nchunks(
     if meta.nitems()? == 0 {
         return Ok(Vec::new());
     }
-    let slice = validate_slice_bounds(meta, start, stop)?;
+    for dim in 0..ndim {
+        if start[dim] < 0 || stop[dim] < 0 {
+            return Err("Invalid B2ND slice bounds");
+        }
+        if start[dim] >= stop[dim] || start[dim] >= meta.shape[dim] {
+            return Ok(Vec::new());
+        }
+    }
     // Damaged metadata may claim far more chunks than there are.
     preflight_chunk_count(meta, schunk)?;
     let chunk_grid = chunk_grid(meta)?;
     let mut first = vec![0usize; ndim];
-    let mut shape = vec![0usize; ndim];
-    for dim in 0..meta.ndim() {
+    let mut counts = vec![0usize; ndim];
+    for dim in 0..ndim {
         let chunk = meta.chunkshape[dim] as usize;
-        let slice_stop = slice.starts[dim]
-            .checked_add(slice.extents[dim])
-            .ok_or("Invalid B2ND slice bounds")?;
-        first[dim] = slice.starts[dim] / chunk;
-        shape[dim] = slice_stop.div_ceil(chunk).max(first[dim] + 1) - first[dim];
+        first[dim] = start[dim] as usize / chunk;
+        counts[dim] = (stop[dim].min(meta.shape[dim]) as usize).div_ceil(chunk) - first[dim];
     }
-    product_usize(&shape)?;
-    let mut out = Vec::new();
-    collect_slice_chunks_c_filtered(
-        0,
-        &first,
-        &shape,
-        &mut vec![0usize; ndim],
-        &chunk_grid,
-        meta,
-        &slice,
-        &mut out,
-    )?;
-    Ok(out)
+    (0..product_usize(&counts)?)
+        .map(|nth| {
+            let mut index = unravel_index(nth, &counts);
+            index
+                .iter_mut()
+                .zip(&first)
+                .for_each(|(i, first)| *i += first);
+            Ok(ravel_index(&index, &chunk_grid)? as i64)
+        })
+        .collect()
 }
 
 /// Number of chunks that `meta` asks for, all of which `schunk` has.
@@ -3091,7 +3092,8 @@ impl B2ndArray {
     }
 
     /// Return the linear chunk indexes touched by the half-open item slice
-    /// `start..stop`, matching C-Blosc2 `b2nd_get_slice_nchunks`.
+    /// `start..stop`, matching C-Blosc2 `b2nd_get_slice_nchunks`: there are none for a
+    /// slice without items, and `stop` may be past the end.
     pub fn get_slice_nchunks(&self, start: &[i64], stop: &[i64]) -> Result<Vec<i64>, &'static str> {
         slice_nchunks(&self.meta, &self.schunk, start, stop)
     }
@@ -4967,62 +4969,6 @@ fn validate_slice_buffershape(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_slice_chunks_c_filtered(
-    dim: usize,
-    first: &[usize],
-    shape: &[usize],
-    chunk_index: &mut [usize],
-    chunk_grid: &[usize],
-    meta: &B2ndMeta,
-    slice: &B2ndSlice,
-    out: &mut Vec<i64>,
-) -> Result<(), &'static str> {
-    if dim < chunk_index.len() {
-        for offset in 0..shape[dim] {
-            chunk_index[dim] = first[dim]
-                .checked_add(offset)
-                .ok_or("B2ND chunk index overflow")?;
-            collect_slice_chunks_c_filtered(
-                dim + 1,
-                first,
-                shape,
-                chunk_index,
-                chunk_grid,
-                meta,
-                slice,
-                out,
-            )?;
-        }
-        return Ok(());
-    }
-
-    let mut chunk_empty = false;
-    for dim in 0..chunk_index.len() {
-        let chunk_start = chunk_index[dim]
-            .checked_mul(meta.chunkshape[dim] as usize)
-            .ok_or("B2ND chunk index overflow")?;
-        let chunk_stop = chunk_start
-            .checked_add(meta.chunkshape[dim] as usize)
-            .ok_or("B2ND chunk index overflow")?
-            .min(meta.shape[dim] as usize);
-        let slice_stop = slice.starts[dim]
-            .checked_add(slice.extents[dim])
-            .ok_or("Invalid B2ND slice bounds")?;
-        chunk_empty |= chunk_stop <= slice.starts[dim] || chunk_start >= slice_stop;
-    }
-    if !chunk_empty {
-        if chunk_index
-            .iter()
-            .zip(chunk_grid)
-            .any(|(&chunk_index, &grid)| chunk_index >= grid)
-        {
-            return Err("B2ND chunk index out of bounds");
-        }
-        out.push(ravel_index(chunk_index, chunk_grid)? as i64);
-    }
-    Ok(())
-}
-
 fn validate_orthogonal_selection(
     meta: &B2ndMeta,
     selection: &[Vec<i64>],
@@ -9352,21 +9298,23 @@ mod tests {
             array.get_slice_nchunks(&[1, 2], &[4, 6]).unwrap(),
             vec![0, 1, 2, 3]
         );
-        assert_eq!(array.get_slice_nchunks(&[1, 2], &[1, 2]).unwrap(), vec![0]);
-        assert_eq!(array.get_slice_nchunks(&[4, 5], &[4, 5]).unwrap(), vec![3]);
+        for (start, stop) in [
+            ([1, 2], [1, 2]),
+            ([4, 5], [4, 5]),
+            ([1, 0], [1, 7]),
+            ([3, 4], [3, 4]),
+            ([4, 5], [3, 6]),
+            ([5, 7], [5, 7]),
+            ([5, 0], [6, 1]),
+        ] {
+            assert_eq!(array.get_slice_nchunks(&start, &stop), Ok(vec![]));
+        }
         assert_eq!(
-            array.get_slice_nchunks(&[1, 0], &[1, 7]).unwrap(),
-            vec![0, 1]
+            array.get_slice_nchunks(&[3, 0], &[6, i64::MAX]),
+            Ok(vec![2, 3])
         );
-        assert!(array
-            .get_slice_nchunks(&[3, 4], &[3, 4])
-            .unwrap()
-            .is_empty());
-        assert!(array
-            .get_slice_nchunks(&[5, 7], &[5, 7])
-            .unwrap()
-            .is_empty());
-        assert!(array.get_slice_nchunks(&[0, 0], &[6, 1]).is_err());
+        assert!(array.get_slice_nchunks(&[-1, 0], &[6, 1]).is_err());
+        assert!(array.get_slice_nchunks(&[0, 0], &[1, -1]).is_err());
 
         let replacement: Vec<u16> = (1000..1012).collect();
         array
@@ -9992,14 +9940,8 @@ mod tests {
             (4, Some(vec![0, 1, 2, 3]))
         );
         assert_eq!(b2nd_get_slice_nchunks(&array, &[0, 0], &[0, 0]), (0, None));
-        assert_eq!(
-            b2nd_get_slice_nchunks(&array, &[1, 2], &[1, 2]),
-            (1, Some(vec![0]))
-        );
-        assert_eq!(
-            b2nd_get_slice_nchunks(&array, &[3, 4], &[3, 4]),
-            (1, Some(vec![3]))
-        );
+        assert_eq!(b2nd_get_slice_nchunks(&array, &[1, 2], &[1, 2]), (0, None));
+        assert_eq!(b2nd_get_slice_nchunks(&array, &[3, 4], &[3, 4]), (0, None));
         assert_eq!(b2nd_get_slice_nchunks(&array, &[2, 3], &[2, 3]), (0, None));
         assert_eq!(b2nd_get_slice_nchunks(&array, &[4, 6], &[4, 6]), (0, None));
         let empty_array = B2ndArray::from_dense_buffer(
