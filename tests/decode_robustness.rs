@@ -3,6 +3,7 @@
 use blosc2_pure_rs::codecs::register_codec;
 use blosc2_pure_rs::compress::*;
 use blosc2_pure_rs::constants::*;
+use blosc2_pure_rs::filters::register_filter;
 use blosc2_pure_rs::schunk::Schunk;
 
 fn ramp(len: usize) -> Vec<u8> {
@@ -550,4 +551,135 @@ fn fifos_in_place_of_frame_files_are_refused() {
         attached
     });
     assert_eq!(attached.decompress_all().unwrap(), data);
+}
+
+/// From test_getitem_overflow.c of C-Blosc2: the size of the items does not fit in i32.
+#[test]
+fn getitem_of_more_than_2_gb_is_refused() {
+    let mut chunk = vec![0u8; BLOSC_MIN_HEADER_LENGTH];
+    chunk[..4].copy_from_slice(&[2, 1, BLOSC_MEMCPYED | BLOSC_DOSHUFFLE, 2]);
+    for (pos, value) in [(4, i32::MAX), (8, 16), (12, BLOSC_MIN_HEADER_LENGTH as i32)] {
+        chunk[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut dest = [0u8; 16];
+    let srcsize = chunk.len() as i32;
+    assert!(blosc2_getitem_c(&chunk, srcsize, 0, 1 << 30, &mut dest, 16) < 0);
+    assert!(blosc2_getitem_c(&chunk, srcsize, 1 << 30, 1 << 30, &mut dest, 16) < 0);
+    assert!(getitem(&chunk, 0, 1 << 30).is_err());
+}
+
+/// From test_special_zero_nonmultiple.c of C-Blosc2.
+#[test]
+fn zero_chunks_may_end_in_the_middle_of_an_item() {
+    for (nbytes, typesize) in [
+        (707_658i32, 8i32),
+        (80_001, 8),
+        (80_007, 8),
+        (101, 4),
+        (103, 4),
+        (51, 2),
+        (707_656, 8),
+        (100, 4),
+        (50, 2),
+    ] {
+        let blocksize = (nbytes.min(1024) / typesize * typesize).max(typesize);
+        let mut chunk = vec![0u8; BLOSC_EXTENDED_HEADER_LENGTH];
+        let flags = BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE | (BLOSC_LZ4_FORMAT << 5);
+        let version = BLOSC2_VERSION_FORMAT_STABLE;
+        chunk[..4].copy_from_slice(&[version, 1, flags, typesize as u8]);
+        let cbytes = BLOSC_EXTENDED_HEADER_LENGTH as i32;
+        for (pos, value) in [(4, nbytes), (8, blocksize), (12, cbytes)] {
+            chunk[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        chunk[BLOSC2_CHUNK_BLOSC2_FLAGS] = BLOSC2_SPECIAL_ZERO << 4;
+        let sizes = chunk_sizes(&chunk).unwrap();
+        assert_eq!(
+            sizes,
+            (nbytes as usize, cbytes as usize, blocksize as usize)
+        );
+
+        let mut dest = vec![0xccu8; nbytes as usize + 1];
+        let len = decompress_into(&chunk, &mut dest[..nbytes as usize]).unwrap();
+        assert_eq!(len, nbytes as usize);
+        assert_eq!(dest.pop(), Some(0xcc));
+        assert!(dest.iter().all(|&byte| byte == 0));
+        assert!(decompress(&chunk).unwrap() == dest);
+
+        // The chunk that we write for such data.
+        let cparams = CParams {
+            typesize,
+            ..Default::default()
+        };
+        let chunk = compress(&dest, &cparams).unwrap();
+        assert_eq!(chunk.len(), BLOSC_EXTENDED_HEADER_LENGTH);
+        assert!(decompress(&chunk).unwrap() == dest);
+    }
+}
+
+/// From test_vl_block_overflow.c of C-Blosc2: the sizes of the blocks add up to 2^32
+/// plus the size of the chunk.
+#[test]
+fn vl_blocks_larger_than_the_chunk_are_refused() {
+    const BLOCK: usize = 1024 * 1024;
+    const NBLOCKS: usize = 4097;
+    let cparams = CParams {
+        typesize: 1,
+        clevel: 9,
+        ..Default::default()
+    };
+    let block = vec![0u8; BLOCK];
+    let template = compress_vl_blocks(&[&block], &cparams).unwrap();
+    let header = BLOSC_EXTENDED_HEADER_LENGTH;
+    let start = i32::from_le_bytes(template[header..header + 4].try_into().unwrap()) as usize;
+    let span = &template[start..];
+    let data_start = header + 4 * NBLOCKS;
+    let cbytes = data_start + NBLOCKS * span.len();
+
+    let mut chunk = template[..header].to_vec();
+    for (pos, value) in [(4, BLOCK), (8, NBLOCKS), (12, cbytes)] {
+        chunk[pos..pos + 4].copy_from_slice(&(value as i32).to_le_bytes());
+    }
+    for idx in 0..NBLOCKS {
+        chunk.extend_from_slice(&((data_start + idx * span.len()) as i32).to_le_bytes());
+    }
+    for _ in 0..NBLOCKS {
+        chunk.extend_from_slice(span);
+    }
+    assert!(decompress(&template).unwrap() == block);
+    assert!(decompress(&chunk).is_err());
+    assert!(decompress_vl_blocks(&chunk).is_err());
+    assert!(decompress_into(&chunk, &mut vec![0; BLOCK]).is_err());
+}
+
+/// From test_urfilter_delta.c of C-Blosc2.
+#[test]
+fn delta_after_a_filter_of_the_user_round_trips() {
+    const ID: u8 = 250;
+    fn forward(_: u8, _: usize, _: usize, src: &[u8], dest: &mut [u8]) {
+        dest.iter_mut()
+            .zip(src)
+            .for_each(|(d, s)| *d = s.wrapping_add(17));
+    }
+    fn backward(_: u8, _: usize, _: usize, src: &[u8], dest: &mut [u8]) {
+        dest.iter_mut()
+            .zip(src)
+            .for_each(|(d, s)| *d = s.wrapping_sub(17));
+    }
+    register_filter(ID, forward, backward).unwrap();
+    let data: Vec<u8> = (0..3 * 1024).map(|i| (i * 31 + 17) as u8).collect();
+    for filter in [ID, BLOSC_SHUFFLE, BLOSC_BITSHUFFLE] {
+        for blocksize in [data.len() as i32, 512] {
+            let cparams = CParams {
+                compcode: BLOSC_ZSTD,
+                typesize: 4,
+                blocksize,
+                filters: filters(&[(0, filter), (1, BLOSC_DELTA)]),
+                ..Default::default()
+            };
+            let mut schunk = Schunk::new(cparams, DParams::default());
+            schunk.append_buffer(&data).unwrap();
+            let schunk = Schunk::from_contiguous_frame(&schunk.to_contiguous_frame()).unwrap();
+            assert!(schunk.decompress_chunk(0).unwrap() == data);
+        }
+    }
 }
