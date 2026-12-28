@@ -563,9 +563,17 @@ impl Version {
             // It belongs together if the header is still the same afterwards. The parts of
             // the version before the present one are never overwritten by us.
             if let Ok((version, _)) = &result {
-                let header = read_part(store, base, version.header.len() as u64)?;
-                if header == version.header && version.has_stamp(store, base)? != Some(false) {
-                    return result;
+                let is_same = || {
+                    let header = read_part(store, base, version.header.len() as u64)?;
+                    let is_same = header == version.header;
+                    Ok(is_same && version.has_stamp(store, base)? != Some(false))
+                };
+                match is_same() {
+                    Ok(true) => return result,
+                    Ok(false) => {}
+                    // It got shorter just now.
+                    Err(FrameError::Io(err)) if err.kind() == ErrorKind::UnexpectedEof => {}
+                    Err(err) => return Err(err),
                 }
             } else if attempt >= 3 && start() == before {
                 // Not because somebody keeps changing it.
@@ -575,7 +583,11 @@ impl Version {
             before = start();
             result = load();
         }
-        Err(result.err().unwrap_or(FrameError::Changed))
+        match result {
+            Err(FrameError::Io(err)) if err.kind() != ErrorKind::UnexpectedEof => Err(err.into()),
+            // Whatever is wrong with it, somebody was changing it each time.
+            _ => Err(FrameError::Changed),
+        }
     }
 
     fn load_once<S: Storage>(

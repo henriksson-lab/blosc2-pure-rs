@@ -673,3 +673,65 @@ fn a_file_with_the_inode_of_another_frame_in_use_is_a_new_one() {
         assert!(lazy.last().unwrap().decompress_chunk(0).is_err());
     }
 }
+
+/// A file that ends too early for one of the reads, as if somebody made it shorter just then.
+struct Shrinking {
+    file: DiskFile,
+    /// Reads until then.
+    left: AtomicU64,
+}
+
+impl Storage for Shrinking {
+    fn read_at(&self, buf: &mut [u8], pos: u64) -> std::io::Result<()> {
+        let left = self.left.load(Ordering::Relaxed);
+        self.left.store(left.wrapping_sub(1), Ordering::Relaxed);
+        match left {
+            0 => Err(std::io::ErrorKind::UnexpectedEof.into()),
+            _ => self.file.read_at(buf, pos),
+        }
+    }
+
+    fn write_at(&self, buf: &[u8], pos: u64) -> std::io::Result<()> {
+        self.file.write_at(buf, pos)
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        self.file.size()
+    }
+
+    fn set_size(&self, size: u64) -> std::io::Result<()> {
+        self.file.set_size(size)
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        self.file.sync()
+    }
+}
+
+#[test]
+fn frames_that_get_shorter_are_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame.b2frame");
+    let mut schunk = Schunk::new(cparams(), DParams::default());
+    for id in 0..3 {
+        schunk.append_buffer(&data(id, 400)).unwrap();
+    }
+    schunk.to_file(&path).unwrap();
+    // Now it has a stamp, which is looked at, too.
+    let mut frame = FrameFile::with_storage(DiskFile::open(&path, true).unwrap(), 0).unwrap();
+    frame.commit(&replace(1, chunk(7, 400))).unwrap();
+    drop(frame);
+    for nth in 0.. {
+        let store = Shrinking {
+            file: DiskFile::open(&path, true).unwrap(),
+            left: AtomicU64::new(nth),
+        };
+        let (version, _) = Version::load(&store, 0).unwrap();
+        assert_eq!(version.offsets.len(), 3);
+        // Not reached any more.
+        if store.left.load(Ordering::Relaxed) < u64::MAX / 2 {
+            assert!(nth > 3, "{nth}");
+            break;
+        }
+    }
+}
