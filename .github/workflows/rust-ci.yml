@@ -36,3 +36,55 @@ jobs:
 
       - name: Check
         run: cargo check --all-targets
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # The ARM and macOS machines run the NEON code.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Cache downloaded crates
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-test-${{ hashFiles('Cargo.toml') }}
+
+      - name: Build
+        run: cargo test --no-run --features cli
+
+      - name: Test
+        run: cargo test --no-fail-fast --features cli
+
+  # The SIMD code is chosen at runtime. This emulates a CPU without AVX2 and BMI2, which the
+  # machines above have, to test the code for those that do not.
+  test-old-cpu:
+    name: Test (x86-64 without AVX2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: qemu-x86_64 -cpu Nehalem
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install QEMU
+        run: sudo apt-get update && sudo apt-get install -y qemu-user
+
+      - name: Test filters and codecs
+        run: |
+          cargo test --lib -- filters:: codecs::
+
+      - name: Test Blizz
+        run: cargo test --test blizz
