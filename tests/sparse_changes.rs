@@ -48,15 +48,19 @@ fn chunks_of(schunk: &Schunk) -> Vec<Vec<u8>> {
 
 /// Names of all files with something that differs for a file written later.
 fn files(path: &Path) -> BTreeMap<String, (u64, Option<std::time::SystemTime>)> {
-    let entries = std::fs::read_dir(path).unwrap().map(|entry| {
+    let entries = std::fs::read_dir(path).unwrap().filter_map(|entry| {
         let entry = entry.unwrap();
-        let metadata = entry.metadata().unwrap();
+        let metadata = match entry.metadata() {
+            // Another thread has just stopped to use an old version.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            metadata => metadata.unwrap(),
+        };
         #[cfg(unix)]
         let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
         #[cfg(not(unix))]
         let inode = 0;
         let name = entry.file_name().into_string().unwrap();
-        (name, (inode, metadata.modified().ok()))
+        Some((name, (inode, metadata.modified().ok())))
     });
     entries.collect()
 }
@@ -319,7 +323,8 @@ fn small_frames_seldom_start_ids_again() {
                 }
             }
             if is_new || n % 100 == 0 {
-                check(&path, &chunks);
+                // The readers can be about to open the version before, which keeps its files.
+                check_chunks(&path, &chunks);
             }
             opened.truncate(1 + (n % 4) as usize);
             opened.push((Schunk::open_lazy_frame(&path).unwrap(), chunks.clone()));
@@ -329,6 +334,8 @@ fn small_frames_seldom_start_ids_again() {
             assert!(reader.join().unwrap() > 0);
         }
     });
+    // Now nobody does, and no change was needed to remove them.
+    check(&path, &chunks);
     if cfg!(unix) {
         // An ID must be smaller than the size of the three chunks by 32.
         let ids = schunk.cbytes as usize - 32;
