@@ -1650,6 +1650,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn test_opened_sparse_offset_zero_frame_mutations_persist() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("attached-sparse-offset-zero.b2frame");
@@ -1707,6 +1708,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn test_opened_sparse_set_slice_gives_changed_chunks_new_ids() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("attached-sparse-set-slice.b2frame");

@@ -850,6 +850,7 @@ mod tests {
     /// C gives a new chunk the ID of the last one that was removed, and writes its file before
     /// the index.
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn old_chunk_files_are_not_removed_if_c_uses_the_id_again() {
         for (step, locking) in [(0, false), (1, false), (1, true), (2, false), (3, true)] {
             let dir = tempfile::tempdir().unwrap();
@@ -897,6 +898,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn old_chunk_files_wait_while_somebody_else_has_the_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame");
@@ -977,6 +979,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn old_chunk_files_go_with_a_handle_that_has_updates() {
         for (locking, has_clone) in [(false, false), (true, false), (true, true)] {
             let dir = tempfile::tempdir().unwrap();

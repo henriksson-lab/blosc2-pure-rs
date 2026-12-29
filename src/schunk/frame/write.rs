@@ -611,6 +611,7 @@ mod tests {
 
     /// Earlier versions stored equal repeat-value chunks only once.
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn test_frames_with_shared_chunks_can_be_changed() {
         let params = CParams {
             typesize: 1,

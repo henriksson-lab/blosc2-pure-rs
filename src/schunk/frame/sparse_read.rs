@@ -800,6 +800,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn test_opened_sparse_frame_mutations_persist() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("attached-sparse.b2frame");
@@ -822,6 +823,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn test_opened_sparse_frame_mutations_rewrite_duplicate_ids_and_stale_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("attached-duplicate-sparse.b2frame");

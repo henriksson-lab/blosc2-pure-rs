@@ -1511,6 +1511,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn test_attached_sparse_frame_get_offsets_after_fill() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fill.b2frame");

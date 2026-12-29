@@ -70,7 +70,8 @@ jobs:
   # machines above have, to test the code for those that do not.
   test-old-cpu:
     name: Test (x86-64 without AVX2)
-    runs-on: ubuntu-latest
+    # The C library of newer images can need AVX2 itself.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: qemu-x86_64 -cpu Nehalem

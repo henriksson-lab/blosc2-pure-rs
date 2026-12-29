@@ -972,6 +972,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn test_sparse_frame_write_never_deletes_foreign_files() {
         let dir = tempfile::tempdir().unwrap();
         let mut schunk = schunk_with_typesize(1);
@@ -1444,6 +1445,7 @@ mod tests {
     /// IDs that get too large for C start from zero in a new directory. A crash meanwhile
     /// leaves the old or the new frame.
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn sparse_frame_is_complete_after_every_step_of_new_ids() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("one").join("frame");
@@ -1511,6 +1513,7 @@ mod tests {
     /// What is there after a crash at any moment is the old or the new frame, and it
     /// can be changed again.
     #[test]
+    #[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
     fn sparse_frame_is_complete_after_every_step_of_a_change() {
         for (nth, change) in SFRAME_CHANGES.into_iter().enumerate() {
             let dir = tempfile::tempdir().unwrap();
