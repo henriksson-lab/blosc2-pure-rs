@@ -41,11 +41,14 @@ use crate::schunk::{
 };
 use crate::utils::normalized_path;
 use build::{build_array, schunk_for_array, NewFile, Part, StoredChunks};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Bytes of a chunk from which on several threads fill it. For less, waking them takes longer.
+const MIN_THREADED_COPY: usize = 256 * 1024;
 /// Name of the fixed-size metalayer that carries the b2nd shape descriptor.
 pub const B2ND_METALAYER_NAME: &str = "b2nd";
 const CHUNK_COUNT_MISMATCH: Error = Error::Frame("B2ND chunk count does not match metadata");
@@ -3001,7 +3004,8 @@ impl B2ndArray {
         for linear_chunk in 0..product_usize(&chunk_grid)? {
             let chunk_index = unravel_index(linear_chunk, &chunk_grid);
             let mut chunk = vec![0u8; chunk_nbytes];
-            copy_dense_to_chunk(&meta, data, &layout, &chunk_index, &mut chunk)?;
+            let nthreads = writer.nthreads();
+            copy_dense_to_chunk(&meta, data, &layout, &chunk_index, &mut chunk, nthreads)?;
             array.append(writer.compress(linear_chunk, &chunk)?.into())?;
         }
         Ok(Self::from_parts(meta, array.finish()?))
@@ -4971,6 +4975,7 @@ impl B2ndArray {
                 &mut chunk,
                 &chunk_local_start,
                 &extents,
+                writer.nthreads(),
             )?;
             let chunk = writer.compress(linear_chunk, &chunk)?;
             nbytes += chunk.len();
@@ -6464,6 +6469,7 @@ fn copy_dense_to_chunk(
     layout: &B2ndLayout,
     chunk_index: &[usize],
     chunk: &mut [u8],
+    nthreads: i16,
 ) -> Result<(), Error> {
     let (starts, extents) = chunk_logical_region(meta, chunk_index)?;
     copy_dense_region_to_chunk(
@@ -6475,6 +6481,7 @@ fn copy_dense_to_chunk(
         chunk,
         &vec![0; starts.len()],
         &extents,
+        nthreads,
     )
 }
 
@@ -6533,6 +6540,33 @@ fn copy_chunk_region_to_dense(
     )
 }
 
+/// The part of the chunk-local region `local_start..local_start + extents` in one block: its
+/// start in the chunk, its extents, and its start in a dense buffer that has the region at
+/// `dense_start`. `None` if the block has nothing of the region.
+fn part_in_block(
+    meta: &B2ndMeta,
+    layout: &B2ndLayout,
+    nblock: usize,
+    local_start: &[usize],
+    extents: &[usize],
+    dense_start: &[usize],
+) -> Option<[[usize; B2ND_MAX_DIM]; 3]> {
+    let mut start = [0; B2ND_MAX_DIM];
+    let mut part = [0; B2ND_MAX_DIM];
+    let mut dense = [0; B2ND_MAX_DIM];
+    let mut rest = nblock;
+    for dim in (0..extents.len()).rev() {
+        let block = meta.blockshape[dim] as usize;
+        let first = rest % layout.blocks_in_chunk[dim] * block;
+        rest /= layout.blocks_in_chunk[dim];
+        start[dim] = first.max(local_start[dim]);
+        let stop = (first + block).min(local_start[dim] + extents[dim]);
+        part[dim] = stop.checked_sub(start[dim]).filter(|&len| len > 0)?;
+        dense[dim] = dense_start[dim] + start[dim] - local_start[dim];
+    }
+    Some([start, part, dense])
+}
+
 /// The part of [`copy_chunk_region_to_dense`] in one block.
 ///
 /// # Safety
@@ -6549,23 +6583,11 @@ unsafe fn copy_block_to_dense(
     dst_strides: &[usize],
 ) -> Result<(), Error> {
     let ndim = extents.len();
-    let mut start = [0; B2ND_MAX_DIM];
-    let mut part = [0; B2ND_MAX_DIM];
-    let mut dst = [0; B2ND_MAX_DIM];
-    let mut rest = nblock;
-    for dim in (0..ndim).rev() {
-        let block = meta.blockshape[dim] as usize;
-        let first = rest % layout.blocks_in_chunk[dim] * block;
-        rest /= layout.blocks_in_chunk[dim];
-        start[dim] = first.max(local_start[dim]);
-        let stop = (first + block).min(local_start[dim] + extents[dim]);
-        // Nothing of the slice if the mask was not used.
-        let Some(len) = stop.checked_sub(start[dim]).filter(|&len| len > 0) else {
-            return Ok(());
-        };
-        part[dim] = len;
-        dst[dim] = dst_start[dim] + start[dim] - local_start[dim];
-    }
+    let part = part_in_block(meta, layout, nblock, local_start, extents, dst_start);
+    // Nothing of the slice if the mask was not used.
+    let Some([start, part, dst]) = part else {
+        return Ok(());
+    };
     let block_at = nblock * layout.block_nitems * layout.typesize;
     for_each_block_box(
         meta,
@@ -6592,7 +6614,7 @@ unsafe fn copy_block_to_dense(
 }
 
 /// Copy the region at `src_start` in a dense buffer to the chunk-local item
-/// region `local_start..local_start + extents`.
+/// region `local_start..local_start + extents`, with up to `nthreads` threads.
 #[allow(clippy::too_many_arguments)]
 fn copy_dense_region_to_chunk(
     meta: &B2ndMeta,
@@ -6603,28 +6625,61 @@ fn copy_dense_region_to_chunk(
     chunk: &mut [u8],
     local_start: &[usize],
     extents: &[usize],
+    nthreads: i16,
 ) -> Result<(), Error> {
-    for_each_block_box(
-        meta,
-        layout,
-        local_start,
-        extents,
-        src_start,
-        src_strides,
-        |dst, block_strides, src, extents| {
-            let src = Strided {
-                data,
-                start: src,
-                strides: src_strides,
-            };
-            let dst = Strided {
-                data: &mut *chunk,
-                start: dst,
-                strides: block_strides,
-            };
-            copy_box(src, dst, extents, layout.typesize)
-        },
-    )
+    // `part` starts at byte `part_at` of the chunk.
+    let copy = |part: &mut [u8], part_at, local_start: &_, extents: &_, src_start: &_| {
+        for_each_block_box(
+            meta,
+            layout,
+            local_start,
+            extents,
+            src_start,
+            src_strides,
+            |dst, block_strides, src, extents| {
+                let src = Strided {
+                    data,
+                    start: src,
+                    strides: src_strides,
+                };
+                let dst = Strided {
+                    data: &mut *part,
+                    start: dst - part_at,
+                    strides: block_strides,
+                };
+                copy_box(src, dst, extents, layout.typesize)
+            },
+        )
+    };
+
+    let ndim = extents.len();
+    let block_nbytes = layout.block_nitems * layout.typesize;
+    let nbytes = extents.iter().product::<usize>() * layout.typesize;
+    let is_in_chunk = (local_start.iter().zip(extents).zip(&layout.extchunkshape))
+        .all(|((start, len), &chunk)| start + len <= chunk as usize);
+    // Bad arguments get their error from the path for one thread.
+    let pool = match nbytes >= MIN_THREADED_COPY && is_in_chunk && ndim <= B2ND_MAX_DIM {
+        true => compress::thread_pool_for_jobs(nthreads, chunk.len() / block_nbytes),
+        false => None,
+    };
+    let Some((pool, _)) = pool else {
+        return copy(chunk, 0, local_start, extents, src_start);
+    };
+    // The other threads would wait for one to do this, before they can compress the chunk.
+    pool.install(|| {
+        chunk
+            .par_chunks_mut(block_nbytes)
+            .with_min_len((MIN_THREADED_COPY / 4).div_ceil(block_nbytes))
+            .enumerate()
+            .try_for_each(|(nblock, block)| {
+                let part = part_in_block(meta, layout, nblock, local_start, extents, src_start);
+                let Some([start, part, src]) = part else {
+                    return Ok(());
+                };
+                let block_at = nblock * block_nbytes;
+                copy(block, block_at, &start[..ndim], &part[..ndim], &src[..ndim])
+            })
+    })
 }
 
 /// Visit the chunk-local item region `local_start..local_start + extents` block by block.

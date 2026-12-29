@@ -614,6 +614,11 @@ pub(crate) struct ChunkWriter {
 }
 
 impl ChunkWriter {
+    /// How many threads compress a chunk.
+    pub(crate) fn nthreads(&self) -> i16 {
+        self.cparams.nthreads
+    }
+
     /// Compress `data` like [`Schunk::update_buffer`] would for chunk `nchunk`.
     pub(crate) fn compress(&mut self, nchunk: usize, data: &[u8]) -> Result<Vec<u8>, Error> {
         self.cparams.nchunk = nchunk as i64;

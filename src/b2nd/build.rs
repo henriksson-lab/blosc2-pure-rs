@@ -350,6 +350,7 @@ pub(super) fn build_array(
                 &mut chunk,
                 &origin,
                 &extents,
+                writer.nthreads(),
             )?;
             array.append(writer.compress(idx, &chunk)?.into())?;
         }

@@ -146,8 +146,8 @@ Versions since `680ccb7` use LZ4 1.11.1 instead of 1.10.0. That changes the byte
 Functions of C that are missing are in the [README](../../README.md#current-limitations): own functions for files, tuners and threads, mapped files, and lazy chunks
 for functions that decompress a chunk. Of the changes in C since `22e744e0`, these are missing too:
 
-- Writing array slices without a buffer for each chunk, and touching new memory before threads fill it (`1aae9481`). Only its reads are ported, for several
-  threads. This is about speed.
+- Writing array slices without a buffer for each chunk, and touching new memory before threads fill it (`1aae9481`). Its reads are ported for several
+  threads. For writes there still is a buffer, but the threads fill it together. This is about speed.
 - Bitshuffle leaves out bit planes that are constant only as a whole, not up to the place where they change (`ccca6ad4`). This is about speed.
 - BloscLZ has portable code instead of that for ARM NEON (`9f72da1d`, `84eca99e`). Its speed on ARM was not measured.
 - The state of LZ4 is not used again, and the calling thread does no share of the work (`bd4f49c0`, `fd14eee7`). We measured both, and gains came with losses.

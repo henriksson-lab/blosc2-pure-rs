@@ -422,3 +422,63 @@ fn threads_write_large_blocks_side_by_side() {
         assert!(array.to_dense_buffer().unwrap() == data);
     }
 }
+
+#[test]
+fn threads_fill_chunks_like_one_thread() {
+    let mut rng = Rng(6);
+    let shape = [90, 110, 100];
+    // Above and below the size from which threads share the copy, with and without padding.
+    for (codec, chunks, blocks, size) in [
+        (BLOSC_LZ4, vec![80, 90, 80], vec![16, 32, 30], 4),
+        (BLOSC_BLOSCLZ, vec![90, 55, 100], vec![90, 1, 100], 1),
+        (BLOSC_ZSTD, vec![64, 64, 64], vec![5, 7, 9], 3),
+        (BLOSC_LZ4, vec![20, 110, 100], vec![20, 110, 100], 2),
+        (BLOSC_LZ4, vec![16, 16, 16], vec![8, 8, 8], 4),
+    ] {
+        let bytes = |rng: &mut Rng, len: usize| -> Vec<u8> {
+            (0..len * size)
+                .map(|i| (i / 100) as u8 ^ (rng.below(20) == 0) as u8)
+                .collect()
+        };
+        let data = bytes(&mut rng, len_of(&shape));
+        let mut arrays = [1, 4].map(|nthreads| {
+            let meta =
+                B2ndMeta::with_default_dtype(shape.to_vec(), chunks.clone(), blocks.clone(), size);
+            let cparams = CParams {
+                typesize: size as i32,
+                compcode: codec,
+                clevel: 1,
+                nthreads,
+                ..Default::default()
+            };
+            B2ndArray::from_dense_buffer(meta.unwrap(), &data, cparams, DParams::default()).unwrap()
+        });
+        let mut expected = data;
+        for round in 0..4 {
+            let (start, stop) = match round {
+                0 => (vec![0; 3], shape.to_vec()),
+                _ => random_slice(&shape, &mut rng),
+            };
+            let extents: Vec<i64> = start.iter().zip(&stop).map(|(a, b)| b - a).collect();
+            let items = bytes(&mut rng, len_of(&extents));
+            let to = (&mut expected[..], &shape[..], &start[..]);
+            copy_items((&items, &extents, &[0; 3]), to, &extents, size);
+            for array in &mut arrays {
+                array.set_slice(&start, &stop, &items).unwrap();
+            }
+            let [one, four] = &arrays;
+            assert!(four.to_dense_buffer().unwrap() == expected);
+            for idx in 0..one.schunk.nchunks() {
+                // Also the padding.
+                assert!(one.schunk.chunk(idx).unwrap() == four.schunk.chunk(idx).unwrap());
+            }
+        }
+        let [one, four] = arrays.map(|array| {
+            let slice = array.slice(&[3, 5, 7], &[89, 105, 95]).unwrap();
+            (0..slice.schunk.nchunks())
+                .map(|idx| slice.schunk.decompress_chunk(idx).unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(one == four);
+    }
+}
