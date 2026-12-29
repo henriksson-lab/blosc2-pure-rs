@@ -494,6 +494,10 @@ mod tests {
         let url_file = dir.path().join("url-file");
         std::fs::write(&url_file, b"x").unwrap();
         let prefixed = format!("file:///{}", url_file.display());
+        // Windows says that the name is not valid, not that there is no such file.
+        #[cfg(windows)]
+        assert_eq!(blosc2_remove_urlpath(prefixed), BLOSC2_ERROR_FAILURE);
+        #[cfg(not(windows))]
         assert_eq!(blosc2_remove_urlpath(prefixed), BLOSC2_ERROR_SUCCESS);
         assert!(url_file.exists());
         assert_eq!(blosc2_remove_urlpath(&url_file), BLOSC2_ERROR_SUCCESS);

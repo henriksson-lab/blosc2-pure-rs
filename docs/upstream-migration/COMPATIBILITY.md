@@ -188,6 +188,6 @@ Compared with `372328d`. There is no compatibility layer.
 The new functions are listed in the README under "What is new".
 
 ## Not tested
-- Changing files on network file systems, and running on Windows and big-endian machines. The code for Windows was only compiled.
+- Changing files on network file systems, and running on big-endian machines. On Windows only the tests in `src/` run regularly; see "Windows" in the README for what does not work.
 - A power failure.
 - C versions between 3.1.5 and current C were not run with the files of the DELTA tests. That 3.4.1 has all corrections is from the history of C.
