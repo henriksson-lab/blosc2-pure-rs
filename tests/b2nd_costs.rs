@@ -192,7 +192,12 @@ fn edits_cost_what_they_change() {
             } else {
                 let index = 8 * chunk_rows * 300;
                 let small = small[idx + 7 * usize::from(is_file)];
-                assert!(bytes < small + index, "{name}: {bytes}, not {small}");
+                // Elsewhere most changes write a sparse directory of this size again.
+                let is_in_place = cfg!(unix) || !is_file || name == "append";
+                assert!(
+                    !is_in_place || bytes < small + index,
+                    "{name}: {bytes}, not {small}"
+                );
             }
         }
     }

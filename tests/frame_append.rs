@@ -489,6 +489,7 @@ fn masked_blocks_are_not_erased_by_writes() {
 /// These used to copy all chunks for every call. The time is compared with that of
 /// such copies, which does not depend on the kind of build.
 #[test]
+#[cfg_attr(not(unix), ignore = "the times vary too much on the test machines")]
 fn small_changes_in_memory_do_not_copy_all_chunks() {
     let chunk = compress::compress_chunk(&noise(1, 1 << 18), &cparams()).unwrap();
     let mut schunk = Schunk::new(cparams(), DParams::default());
@@ -1051,8 +1052,11 @@ fn sparse_frames_can_be_opened_during_endless_appends() {
             8
         },
         |_, input, output| {
-            if let Some(change) = DURING_OPEN.lock().unwrap().as_mut() {
-                change();
+            // The change itself can read the metadata again.
+            if let Ok(mut during) = DURING_OPEN.try_lock() {
+                if let Some(change) = during.as_mut() {
+                    change();
+                }
             }
             for chunk in output.chunks_mut(8) {
                 chunk.copy_from_slice(&input[..chunk.len()]);

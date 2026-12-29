@@ -205,8 +205,8 @@ the whole directory again. A replaced chunk gets a new file, and the old one is 
 reading a removed chunk is an error until `refresh()`. Programs with this crate also lock the index file while they change a directory (Unix only), and get an error
 if that lock is not free after about 10 seconds. C-Blosc2 does not know that lock, so use `BLOSC_LOCKING=1` together with it.
 
-**Windows.** Changing a sparse directory with locking on fails with "No permission to change the frame", except for appended chunks and above 64 MB. So several
-processes should not change the same sparse directory there.
+**Windows.** After somebody else changed a frame, an older handle can give a "frame was changed" error where it still reads the old chunks on Unix. Open the frame
+again, or use `refresh()`. Use locking if several processes change the same frame.
 
 **Slow storage.** `blosc2_set_prefetch` or the environment variable `BLOSC_PREFETCH=4` lets four threads read the next chunks of a slice. This helps on network
 file systems and SSDs, and makes a single hard disk slower. It is off by default.

@@ -575,6 +575,10 @@ fn move_foreign_entries(from: &Path, to: &Path) -> std::io::Result<()> {
             let entry = entry?;
             let name = entry.file_name();
             if !is_sframe_file_name(&name) || entry.file_type()?.is_dir() {
+                // Windows would replace a chunk by a directory of that name.
+                if std::fs::symlink_metadata(to.join(&name)).is_ok() {
+                    return Err(std::io::ErrorKind::AlreadyExists.into());
+                }
                 std::fs::rename(entry.path(), to.join(&name))?;
                 moved.push(name);
             }
@@ -611,6 +615,53 @@ pub(super) fn remove_sframe_dir(path: &Path) {
         }
     }
     let _ = std::fs::remove_dir(path);
+}
+
+/// Names of the index and the chunk files in `dir`, without the lock file.
+fn sframe_files(dir: &Path) -> std::io::Result<std::collections::BTreeSet<std::ffi::OsString>> {
+    let mut names = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_file = || Ok::<_, std::io::Error>(!entry.file_type()?.is_dir());
+        if is_sframe_file_name(&name) && name != frame_lock::SUFFIX && is_file()? {
+            names.insert(name);
+        }
+    }
+    Ok(names)
+}
+
+/// Give the frame in `from` second names in `to`, the index last.
+fn link_files(from: &Path, to: &Path) -> std::io::Result<()> {
+    let link = |name: &std::ffi::OsStr| {
+        let (from, to) = (from.join(name), to.join(name));
+        // Not all file systems have links.
+        std::fs::hard_link(&from, &to).or_else(|_| std::fs::copy(&from, &to).map(|_| ()))
+    };
+    let index = std::ffi::OsStr::new("chunks.b2frame");
+    let names = sframe_files(from)?;
+    for name in names.iter().filter(|name| *name != index) {
+        link(name)?;
+    }
+    match names.contains(index) {
+        true => link(index),
+        false => Ok(()),
+    }
+}
+
+fn remove_if_there(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// For tests on other systems than Windows.
+fn is_refusing_moves() -> bool {
+    #[cfg(test)]
+    return REFUSE_MOVES.get();
+    #[cfg(not(test))]
+    false
 }
 
 struct SframeStagingDir {
@@ -794,7 +845,20 @@ impl SframeStagingDir {
 
         let mut old_lock = None;
         let moved = match lock {
-            SframeLock::Unsupported => Some(Self::move_to_backup(target)?),
+            _ if is_refusing_moves() => {
+                self.replace_files(target, old_dir)?;
+                return Ok(Some(identity));
+            }
+            SframeLock::Unsupported => match Self::move_to_backup(target) {
+                Ok(backup) => Some(backup),
+                // Windows does not rename a directory while anybody has a file in it open, and
+                // who uses locks always has the lock file open.
+                Err(_) if cfg!(windows) => {
+                    self.replace_files(target, old_dir)?;
+                    return Ok(Some(identity));
+                }
+                Err(err) => return Err(err),
+            },
             SframeLock::Locked(file) => match Self::move_locked_to_backup(target) {
                 Ok(backup) => {
                     old_lock = Some(file);
@@ -849,6 +913,81 @@ impl SframeStagingDir {
                 Err(err)
             }
         }
+    }
+
+    /// Put the files in the place of those of the frame in `target`, and leave everything else
+    /// there. Like after [`Self::move_to_backup`], the old frame is complete under the name of
+    /// a backup before `target` stops being one, and stays there after a crash.
+    fn replace_files(&self, target: &Path, old_dir: Option<OldSparseDir>) -> std::io::Result<()> {
+        let backup = Self::link_to_backup(target)?;
+        after_sframe_step("linked");
+        let index = |dir: &Path| dir.join("chunks.b2frame");
+        let fill = || -> std::io::Result<()> {
+            remove_if_there(&index(target))?;
+            after_sframe_step("no index");
+            let new = sframe_files(&self.path)?;
+            for name in new.iter().filter(|name| *name != "chunks.b2frame") {
+                std::fs::rename(self.path.join(name), target.join(name))?;
+            }
+            for name in sframe_files(&backup)? {
+                if !new.contains(&name) {
+                    remove_if_there(&target.join(name))?;
+                }
+            }
+            after_sframe_step("new chunks");
+            std::fs::rename(index(&self.path), index(target))
+        };
+        if let Err(err) = fill() {
+            Self::restore_files(&backup, target).map_err(|rollback_err| {
+                std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to replace the files of a sparse frame: {err}; failed to restore them from {}: {rollback_err}",
+                        backup.display()
+                    ),
+                )
+            })?;
+            remove_sframe_dir(&backup);
+            return Err(err);
+        }
+        after_sframe_step("directory");
+        FrameVersion::publish(&std::fs::metadata(target)?, target);
+        save_sframe_chunks(old_dir, &backup);
+        remove_sframe_dir(&backup);
+        remove_sframe_dir(&self.path);
+        Ok(())
+    }
+
+    /// Give the files of the frame in `target` second names in a new directory.
+    fn link_to_backup(target: &Path) -> std::io::Result<PathBuf> {
+        for attempt in 0..1000u32 {
+            let backup = sframe_backup_path(target, attempt);
+            match std::fs::create_dir(&backup) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+            return match link_files(target, &backup) {
+                Ok(()) => Ok(backup),
+                Err(err) => {
+                    remove_sframe_dir(&backup);
+                    Err(err)
+                }
+            };
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create unique sparse frame backup directory",
+        ))
+    }
+
+    /// Undo a part of [`Self::replace_files`].
+    fn restore_files(backup: &Path, target: &Path) -> std::io::Result<()> {
+        remove_if_there(&target.join("chunks.b2frame"))?;
+        for name in sframe_files(target)? {
+            remove_if_there(&target.join(name))?;
+        }
+        link_files(backup, target)
     }
 
     /// Undo [`Self::move_to_backup`] because of `err`.
@@ -1270,6 +1409,81 @@ mod tests {
             assert_eq!(sframe_filling(&path, HowToRead::Open), Ok((3, vec![value])));
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         }
+    }
+
+    /// What Windows does if somebody has a file in the directory open.
+    #[test]
+    fn files_are_replaced_if_the_directory_cannot_be_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let [path, new] = ["frame", "new"].map(|name| dir.path().join(name));
+        write_filled_sframe(&path, 1, 5);
+        write_filled_sframe(&new, 2, 3);
+        std::fs::write(path.join("notes"), "text").unwrap();
+        std::fs::write(path.join(".b2lock"), "lock").unwrap();
+        let replacement = Schunk::open_sparse_frame(&new).unwrap();
+        let old = Schunk::open_sparse_frame(&path).unwrap();
+        let old_content = old.decompress_all().unwrap();
+
+        // Something in the way: everything is as before.
+        let names = || {
+            let entries = std::fs::read_dir(&path).unwrap();
+            let names = entries.map(|entry| entry.unwrap().file_name());
+            names.collect::<std::collections::BTreeSet<_>>()
+        };
+        std::fs::remove_file(path.join("00000002.chunk")).unwrap();
+        std::fs::create_dir(path.join("00000002.chunk")).unwrap();
+        std::fs::write(path.join("00000002.chunk").join("inner"), "keep").unwrap();
+        let before = names();
+        REFUSE_MOVES.set(true);
+        assert!(replacement.write_sparse_frame_dir(&path).is_err());
+        assert_eq!(names(), before);
+        assert_eq!(old.decompress_chunk(4), Ok(old_content[4 * 400..].to_vec()));
+        std::fs::remove_dir_all(path.join("00000002.chunk")).unwrap();
+        let chunk = old.chunk(1).unwrap();
+        std::fs::write(path.join("00000002.chunk"), chunk).unwrap();
+        let old_content = old.decompress_all().unwrap();
+
+        // After a crash at any step, there is the old or the new frame.
+        let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (seen, target, copies) = (steps.clone(), path.clone(), dir.path().to_path_buf());
+        AFTER_SFRAME_STEP.set(Some(Box::new(move |step| {
+            let backup = sframe_backup_path(&target, 0);
+            if backup.exists() {
+                let mut seen = seen.borrow_mut();
+                for (name, from) in [("target", &target), ("backup", &backup)] {
+                    copy_dir(from, &copies.join(format!("{name}{}", seen.len())));
+                }
+                seen.push(step.to_string());
+            }
+        })));
+        let result = replacement.write_sparse_frame_dir(&path);
+        AFTER_SFRAME_STEP.set(None);
+        REFUSE_MOVES.set(false);
+        result.unwrap();
+        let steps = steps.borrow();
+        assert_eq!(*steps, ["linked", "no index", "new chunks", "directory"]);
+        let content = |name: &str, idx: usize| {
+            let path = dir.path().join(format!("{name}{idx}"));
+            Schunk::open_sparse_frame(path).map(|schunk| schunk.decompress_all().unwrap())
+        };
+        let new_content = replacement.decompress_all().unwrap();
+        for idx in 0..steps.len() {
+            assert_eq!(content("backup", idx).unwrap(), old_content);
+            match idx {
+                0 => assert_eq!(content("target", idx).unwrap(), old_content),
+                3 => assert_eq!(content("target", idx).unwrap(), new_content),
+                _ => assert!(content("target", idx).is_err()),
+            }
+        }
+
+        let present = Schunk::open_sparse_frame(&path).unwrap();
+        assert_eq!(present.decompress_all().unwrap(), new_content);
+        // Those who have the old one open keep it, and others keep their files.
+        assert_eq!(old.decompress_all().unwrap(), old_content);
+        assert_eq!(std::fs::read(path.join("notes")).unwrap(), b"text");
+        assert_eq!(std::fs::read(path.join(".b2lock")).unwrap(), b"lock");
+        assert_eq!(chunks_on_disk(&path).len(), 3);
+        assert!(!sframe_backup_path(&path, 0).exists());
     }
 
     /// Until then the new directory may be moved away again.

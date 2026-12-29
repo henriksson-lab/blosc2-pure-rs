@@ -358,10 +358,9 @@ impl FrameLock {
 
     /// Remember that this thread is going to have the lock, unless it would never get it.
     fn note(&self, file: &File, is_exclusive: bool) -> io::Result<()> {
-        if !cfg!(unix) {
+        let Some(file) = super::locks::file_id(file)? else {
             return Ok(());
-        }
-        let file = super::locks::inode_of(&file.metadata()?);
+        };
         let thread = std::thread::current().id();
         let process = process_id();
         let mut held = lock(&HELD);
@@ -445,11 +444,11 @@ pub(in crate::schunk) fn try_to_keep_writers_out(dir: &Path) -> Option<impl Drop
         file => file.ok()?,
     };
     let is_own = {
-        let id = super::locks::inode_of(&file.metadata().ok()?);
+        let id = super::locks::file_id(&file).ok()?;
         let thread = std::thread::current().id();
         let is_own = |held: &Held| {
             let is_here = held.process == process_id() && held.thread == thread;
-            cfg!(unix) && held.is_exclusive && is_here && held.file == id
+            held.is_exclusive && is_here && Some(held.file) == id
         };
         lock(&HELD).iter().any(is_own)
     };
@@ -471,12 +470,10 @@ pub(in crate::schunk) fn before_release<F: FnOnce() + Send + 'static>(
     dir: &Path,
     left: F,
 ) -> Result<(), F> {
-    let metadata = std::fs::metadata(dir.join(SUFFIX));
-    // Elsewhere nobody notes who has it.
-    let Some(metadata) = metadata.ok().filter(|_| cfg!(unix)) else {
+    let Ok(Some(id)) = super::locks::file_id_at(&dir.join(SUFFIX)) else {
+        // Nobody notes who has it.
         return Err(left);
     };
-    let id = super::locks::inode_of(&metadata);
     let mut held = lock(&HELD);
     let holder = held.iter_mut().find(|held| {
         held.process == process_id() && held.is_exclusive && held.has_it && held.file == id

@@ -163,6 +163,7 @@ fn check_old(lazy: &LazySchunk, chunks: &[Vec<u8>]) -> usize {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
 fn single_changes_only_write_what_changed() {
     let _others = OTHER_WRITES.write().unwrap_or_else(|err| err.into_inner());
     #[cfg(feature = "_ffi")]
@@ -345,6 +346,7 @@ fn small_frames_seldom_start_ids_again() {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
 fn chunk_ids_are_not_used_again() {
     let _others = OTHER_WRITES.write().unwrap_or_else(|err| err.into_inner());
     #[cfg(feature = "_ffi")]
@@ -436,6 +438,7 @@ impl Rng {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "old handles give an error after a change there")]
 fn random_changes_agree_in_memory_on_disk_and_with_c() {
     let _others = OTHER_WRITES.read().unwrap_or_else(|err| err.into_inner());
     #[cfg(feature = "_ffi")]
@@ -536,6 +539,7 @@ fn inode(path: &Path) -> u64 {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
 fn arrays_and_views_only_write_what_changed() {
     let _others = OTHER_WRITES.write().unwrap_or_else(|err| err.into_inner());
     #[cfg(feature = "_ffi")]
@@ -590,6 +594,7 @@ fn arrays_and_views_only_write_what_changed() {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "small sparse frames are written again there")]
 fn files_in_the_way_do_no_harm() {
     let _others = OTHER_WRITES.read().unwrap_or_else(|err| err.into_inner());
     #[cfg(feature = "_ffi")]

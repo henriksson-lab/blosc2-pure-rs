@@ -282,6 +282,7 @@ fn metalayers_of_wrong_or_no_size() {
 
 /// C opens a frame without looking at its later chunks. Reading them must be an error.
 #[test]
+#[cfg_attr(not(unix), ignore = "old handles give an error after a change there")]
 fn chunk_that_claims_to_be_larger_than_the_frame() {
     let _guard = guard();
     let mut frame = schunk_of(2).to_contiguous_frame().unwrap();

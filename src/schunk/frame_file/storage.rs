@@ -21,7 +21,7 @@ pub(super) const CLOCK_STEP: Duration = Duration::from_millis(20);
 /// Tells files apart.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FileKey {
-    /// Device and inode.
+    /// Device and inode, or on Windows the numbers of the volume and the file.
     Inode(u64, u64),
     /// Where the system has no such numbers.
     Path(PathBuf),
@@ -336,6 +336,15 @@ impl Storage for DiskFile {
         }
         #[cfg(not(unix))]
         {
+            #[cfg(windows)]
+            if let (Some(own), Ok(there)) = (
+                crate::schunk::locks::windows_file_id(&self.file),
+                File::open(&self.path),
+            ) {
+                if crate::schunk::locks::windows_file_id(&there) != Some(own) {
+                    return false;
+                }
+            }
             own.created().ok() == there.created().ok()
                 && own.len() == there.len()
                 && own.modified().ok() == there.modified().ok()
@@ -414,6 +423,10 @@ impl Storage for DiskFile {
             use std::os::unix::fs::MetadataExt;
             let metadata = self.file.metadata()?;
             Ok(Some(FileKey::Inode(metadata.dev(), metadata.ino())))
+        }
+        #[cfg(windows)]
+        if let Some((volume, number)) = crate::schunk::locks::windows_file_id(&self.file) {
+            return Ok(Some(FileKey::Inode(volume, number)));
         }
         #[cfg(not(unix))]
         {

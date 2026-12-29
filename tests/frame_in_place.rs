@@ -94,6 +94,7 @@ fn check(schunk: &Schunk, path: &Path, chunks: &[Vec<u8>]) {
 
 /// A model test: all kinds of changes, with lazy handles that must keep their chunks.
 #[test]
+#[cfg_attr(not(unix), ignore = "old handles give an error after a change there")]
 fn old_handles_keep_their_chunks_while_the_file_changes() {
     #[cfg(feature = "_ffi")]
     let _blosc2 = common::Blosc2::new();

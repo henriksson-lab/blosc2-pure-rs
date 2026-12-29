@@ -221,6 +221,54 @@ pub(super) fn inode_of(metadata: &std::fs::Metadata) -> (u64, u64) {
     }
 }
 
+/// Numbers of the volume and the file, which no other file has while this one is open.
+#[cfg(windows)]
+pub(super) fn windows_file_id(file: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    /// `BY_HANDLE_FILE_INFORMATION`
+    #[repr(C)]
+    #[derive(Default)]
+    struct Information {
+        attributes: u32,
+        times: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(file: RawHandle, information: *mut Information) -> i32;
+    }
+
+    let mut found = Information::default();
+    // SAFETY: the handle is open, and `found` has the layout that the call fills.
+    let is_ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut found) } != 0;
+    let number = u64::from(found.index_high) << 32 | u64::from(found.index_low);
+    // Some file systems have no such numbers.
+    (is_ok && number != 0 && number != u64::MAX).then_some((u64::from(found.volume), number))
+}
+
+/// Tells which file `path` is, where that can be known.
+pub(super) fn file_id_at(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    #[cfg(windows)]
+    return std::fs::File::open(path).map(|file| windows_file_id(&file));
+    #[cfg(not(windows))]
+    std::fs::metadata(path).map(|metadata| cfg!(unix).then(|| inode_of(&metadata)))
+}
+
+/// [`file_id_at`] for an open file.
+pub(super) fn file_id(file: &std::fs::File) -> std::io::Result<Option<(u64, u64)>> {
+    #[cfg(windows)]
+    return Ok(windows_file_id(file));
+    #[cfg(not(windows))]
+    file.metadata()
+        .map(|metadata| cfg!(unix).then(|| inode_of(&metadata)))
+}
+
 /// How long to wait while another process changes the same sparse frame. This includes
 /// the time that other threads of this process wait for it.
 pub(super) const SFRAME_LOCK_TIMEOUT: Duration =
@@ -300,9 +348,8 @@ pub(super) fn open_frame_file_for_change(
         }
         let file = options.open(path)?;
         let guard = lock_recovering(&FRAME_FILE_WRITERS.get()[frame_file_slot(&file)]);
-        let id = |m: std::fs::Metadata| FileIdentity::of(&m).map(|identity| identity.file);
-        let opened = id(file.metadata()?);
-        if std::fs::metadata(path).is_ok_and(|metadata| id(metadata) == opened) {
+        let opened = file_id(&file)?;
+        if file_id_at(path).is_ok_and(|now| now == opened) {
             return Ok((file, guard));
         }
     }
@@ -449,6 +496,8 @@ thread_local! {
     pub(super) static SFRAME_BACKUP_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Acts like a file system that does not rename directories with open files.
     pub(super) static REFUSE_LOCKED_MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Acts like Windows if another process has a file open in the directory.
+    pub(super) static REFUSE_MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Called after each step of [`frame::publish_sframe_change`], and of replacing a
     /// sparse frame, on this thread.
     pub(super) static AFTER_SFRAME_STEP: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> =
