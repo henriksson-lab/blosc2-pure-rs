@@ -137,7 +137,8 @@ fn insertions_of_several_processes_are_all_kept() {
 fn an_array_grows_and_shrinks_at_the_same_time() {
     let (_dir, paths) = both();
     for path in &paths {
-        create(path, vec![200], vec![80], vec![10], -1);
+        // Enough to shrink even if nothing is appended before that.
+        create(path, vec![210], vec![80], vec![10], -1);
         let mut children: Vec<(&str, Child)> = (1..4)
             .map(|n| ("append", spawn("append", path, n, true)))
             .collect();
@@ -151,7 +152,7 @@ fn an_array_grows_and_shrinks_at_the_same_time() {
         }
         finish(children);
         check_runs(&reader);
-        assert_eq!(open(path).shape(), [200 + 3 * 40 * 10 - 30 * 7]);
+        assert_eq!(open(path).shape(), [210 + 3 * 40 * 10 - 30 * 7]);
     }
 }
 
@@ -159,7 +160,7 @@ fn an_array_grows_and_shrinks_at_the_same_time() {
 fn check_runs(array: &B2ndArray) {
     let runs = runs(&items(&array.to_dense_buffer().unwrap()));
     let is_right = |&(item, len): &(i32, usize)| match item {
-        -1 => len <= 200,
+        -1 => len <= 210,
         _ => (1..4).contains(&(item / 1000)) && item % 1000 < 40 && len <= 10,
     };
     assert!(runs.iter().all(is_right), "{runs:?}");
