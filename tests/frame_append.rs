@@ -7,6 +7,7 @@ use blosc2_pure_rs::b2nd::{B2ndArray, B2ndMeta};
 use blosc2_pure_rs::compress::{self, CParams, DParams};
 use blosc2_pure_rs::constants::*;
 use blosc2_pure_rs::schunk::Schunk;
+use blosc2_pure_rs::Error;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -332,7 +333,11 @@ fn frames_can_be_opened_while_two_handles_append() {
                                 std::thread::sleep(Duration::from_millis(3));
                             }
                         }
-                        chunks_of(&schunk)
+                        // On Windows the handle cannot read a version that the other replaced.
+                        match schunk.decompress_all() {
+                            Err(Error::Changed(_)) if cfg!(windows) => None,
+                            _ => Some(chunks_of(&schunk)),
+                        }
                     })
                 })
                 .collect();
@@ -345,7 +350,7 @@ fn frames_can_be_opened_while_two_handles_append() {
             writers.into_iter().map(|w| w.join().unwrap()).collect()
         });
         let saved = chunks_of(&Schunk::open(path).unwrap());
-        assert!(results.contains(&saved));
+        assert!(results.contains(&Some(saved.clone())));
         // Nothing that one of them appended is lost, and each kept its order.
         assert_eq!(saved.len(), 122);
         for writer in 0..2 {

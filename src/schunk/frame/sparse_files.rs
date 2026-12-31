@@ -377,19 +377,15 @@ pub(super) fn save_sframe_chunks(dir: Option<OldSparseDir>, backup: &Path) {
     let Some(OldSparseDir(dir)) = dir else {
         return;
     };
-    // Dropping an old version removes its files meanwhile. Nobody needs them.
-    fn if_there<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
-        match result {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            result => result.map(Some),
-        }
-    }
     let read = || -> std::io::Result<HashMap<u64, ChunkBytes>> {
         let mut files = Vec::new();
         let mut size = 0;
         for entry in std::fs::read_dir(backup)? {
             let entry = entry?;
-            let Some(metadata) = if_there(entry.metadata())? else {
+            // Dropping an old version removes its files meanwhile. Nobody needs them. Windows
+            // refuses access to a file that is about to go, so the kind of error does not tell.
+            // If a file is needed, reading its chunk is an error, but the others are still saved.
+            let Ok(metadata) = entry.metadata() else {
                 continue;
             };
             if let (Some(id), true) = (sframe_chunk_id(&entry.file_name()), metadata.is_file()) {
@@ -402,7 +398,7 @@ pub(super) fn save_sframe_chunks(dir: Option<OldSparseDir>, backup: &Path) {
         }
         let mut chunks = HashMap::new();
         for (id, path) in files {
-            if let Some(chunk) = if_there(std::fs::read(path))? {
+            if let Ok(chunk) = std::fs::read(path) {
                 chunks.insert(id, ChunkBytes::from(chunk));
             }
         }
