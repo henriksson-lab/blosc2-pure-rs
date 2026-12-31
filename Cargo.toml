@@ -74,7 +74,7 @@ clap = { version = "4.6.10", features = ["derive"], optional = true }
 rayon = "1"
 lz4-pure = { package = "lz4-pure-rs", version = "0.1.2", git = "https://github.com/henriksson-lab/lz4-pure-rs", rev = "08c1c8172362e44afd5bec0421e8206c952f14c5" }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
-zstd-pure-rs = { version = "0.3.0", git = "https://github.com/henriksson-lab/zstd-pure-rs", rev = "2d5d785a30b3f17197db6ebacf49a29f511bdd69" }
+zstd-pure-rs = { version = "0.3.0", git = "https://github.com/henriksson-lab/zstd-pure-rs", rev = "acea1c9e36a919d18f7dc7d9c672f45c5cee5c12" }
 zfp-rs = { version = "1.0.1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
