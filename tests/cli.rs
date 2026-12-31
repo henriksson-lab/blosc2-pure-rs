@@ -1122,7 +1122,8 @@ fn commands_skip_stale_first_temp_sibling() {
     assert_eq!(fs::read(restored).unwrap(), data);
 }
 
-#[cfg(unix)]
+// The file system of macOS refuses such names.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn compression_accepts_non_utf8_output_paths() {
     use std::os::unix::ffi::OsStringExt;
@@ -1142,7 +1143,8 @@ fn compression_accepts_non_utf8_output_paths() {
     assert!(output.exists());
 }
 
-#[cfg(unix)]
+// The file system of macOS refuses such names.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn decompression_accepts_non_utf8_input_paths() {
     use std::os::unix::ffi::OsStringExt;

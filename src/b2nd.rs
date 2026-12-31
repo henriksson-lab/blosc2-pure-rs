@@ -7906,7 +7906,8 @@ mod tests {
         assert_eq!(restored.to_dense_buffer().unwrap(), data);
     }
 
-    #[cfg(unix)]
+    // The file system of macOS refuses such names.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn test_b2nd_contiguous_paths_preserve_non_utf8_bytes() {
         use std::ffi::OsString;

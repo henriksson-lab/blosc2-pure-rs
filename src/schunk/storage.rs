@@ -1235,7 +1235,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // The file system of macOS refuses such names.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn test_schunk_save_preserves_non_utf8_contiguous_paths() {
         use std::ffi::OsString;

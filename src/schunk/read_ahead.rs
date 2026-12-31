@@ -659,9 +659,12 @@ mod tests {
         };
         let start = Instant::now();
         read_with_threads(limits(8, 1 << 30, 1000), 2, fetch, |_, _| Ok(())).unwrap();
+        let together = start.elapsed();
         assert_eq!(count.load(Ordering::SeqCst), 2 * 61);
-        // One by one they take 366.
-        assert!(start.elapsed() < Duration::from_millis(300));
+        // Some systems sleep much longer than they are asked to.
+        let start = Instant::now();
+        (0..2 * 61).for_each(|_| slow(&mut [0; 1000], 0).unwrap());
+        assert!(together < start.elapsed() * 4 / 5);
         let result = read_with_threads(limits(8, 1 << 30, 1000), 9, fetch, |_, _| Ok(()));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
