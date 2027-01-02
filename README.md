@@ -287,8 +287,7 @@ commit `ac69a07b19679b3eefcc1e7ab8a3da5a47a8a18a`, using the quick
 C-Blosc2 matrix over staged publish-local manifest inputs. All 384 trial rows
 completed with status `ok`; the aggregate excludes pairs where one wall time
 rounded to zero and reports mean C/Rust speedup 0.90x and mean Rust/C RSS ratio
-1.31 across 94 comparable nonzero paired rows. The raw rows are tracked in
-`pres_rustification/benchmarks/blosc2-rs.tsv`.
+1.31 across 94 comparable nonzero paired rows.
 
 Use `tools/bench_against_c_blosc2.py` to compare this Rust CLI against original
 C-Blosc2 on real files. The harness measures process wall time and max RSS with
@@ -674,7 +673,7 @@ version 1.0.0beta1, so the format may still change there.
 ## Building
 
 The default `plugin-zfp` feature requires Rust 1.89 or newer.
-Cargo fetches the pinned `lz4-pure-rs` and `zstd-pure-rs` revisions from GitHub on the first build.
+Cargo fetches the pinned `lz4-pure-rs` revision from GitHub on the first build.
 
 ```bash
 cargo build --release                              # Library only
